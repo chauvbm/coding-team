@@ -14,7 +14,7 @@ Rules for every run:
 From a clean checkout of the commit under test (record `git rev-parse HEAD`):
 
 1. Copy [result-template.json](result-template.json) to a scratch location and fill `platform`, `runtime_version` (the runtime's own version output), `date` (`YYYY-MM-DD`) and `source_commit`.
-2. Create a throwaway project and install into it with project scope. Project scope writes the skill and the agents into that project, plus a lock file (`install.lock.lock`) under `<config_root>/coding-team/`, and a backup directory only when an existing file is replaced; no state file or rules file is touched, so it never changes your global default:
+2. Create a temporary project and install the skill and agents into that project. The installer uses its normal locks and backups under the app's data directory.
 
    ```sh
    mkdir /tmp/ct-smoke && cd /tmp/ct-smoke && git init
@@ -24,8 +24,7 @@ From a clean checkout of the commit under test (record `git rev-parse HEAD`):
    ```
 
    Use any empty directory; on Windows use a path under `%TEMP%` and the PowerShell call operator. Record `doctor`'s `healthy` value and the guarantee matrix it prints for each agent: the checks below compare the runtime against that matrix.
-3. ON/OFF state is always user-level and project scope does not create it. If `status` reports missing state, either say explicitly in the prompts "use coding-team for this task" (an explicit request authorizes it for that task) or run a user-scope `install` you are prepared to keep. Write which one you used in `notes`.
-4. Open a **fresh** session of the runtime with `/tmp/ct-smoke` as the workspace, so it loads the project skill and agents.
+3. Open a fresh session of the runtime with `/tmp/ct-smoke` as the workspace. Check that the host exposes the installed skill and agents. Record the result in `install.skill_discovery`.
 
 ## 2. Checks
 

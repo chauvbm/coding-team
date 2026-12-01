@@ -1,10 +1,9 @@
-"""Shared storage primitives: OS lock, atomic write, shell quoting, link guard."""
+"""Shared storage primitives: OS lock, atomic write and link guard."""
 from __future__ import annotations
 
 from contextlib import contextmanager
 import os
 from pathlib import Path
-import shlex
 import stat
 import tempfile
 import time
@@ -62,13 +61,6 @@ def atomic_write(path, payload):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-
-
-def shell_argument(value):
-    """Quote one literal argument for the bootstrap's host shell."""
-    if os.name == 'nt':
-        return "'" + str(value).replace("'", "''") + "'"
-    return shlex.quote(str(value))
 
 
 def _reject_link(path):

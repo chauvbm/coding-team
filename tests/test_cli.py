@@ -67,37 +67,24 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, data)
         return data
 
-    def test_install_writes_rules_block_by_default(self):
+    def test_install_uses_host_skill_without_global_rules_or_policy_file(self):
         data = self.install()
-        self.assertIn('rules_file', data)
-        text = Path(data['rules_file']).read_text(encoding='utf-8')
-        self.assertIn('coding-team-policy:start', text)
+        self.assertFalse(data['rules_removed'])
+        self.assertIsNone(data.get('rules_file'))
+        self.assertTrue((self.skill / 'SKILL.md').is_file())
+        self.assertFalse((self.config_root / 'CLAUDE.md').exists())
+        self.assertFalse(self.state.exists())
 
-    def test_install_no_global_rules_opt_out(self):
-        data = self.install('--no-global-rules')
-        self.assertIsNone(data['rules_file'])
-
-    def test_install_status_command_roundtrip(self):
-        data = self.install('--default', 'on')
-        self.assertEqual(data['state']['global_policy'], 'ON')
+    def test_status_reports_runtime_chat_without_legacy_policy(self):
         session = {'CLAUDE_CODE_SESSION_ID': 's1'}
-        code, data, _ = self.run_cli('status', '--platform', 'claude-code', env=session)
-        self.assertEqual(code, 0, data)
-        self.assertEqual((data['chat_id'], data['effective_policy']), ('s1', 'ON'))
-        self.assertEqual(data['state_path'], self.state.as_posix())
-        code, data, _ = self.run_cli('command', '/coding-team off', '--platform', 'claude-code', env=session)
-        self.assertEqual(code, 0, data)
-        self.assertEqual(data['effective_policy'], 'OFF')
-        code, data, _ = self.run_cli('command', '/coding-team on all', '--platform', 'claude-code', env=session)
-        self.assertEqual(code, 2, data)
-        self.assertEqual(data['hint'], 'use /coding-team on --global')
-        # --chat-id wins over the runtime variable; --state selects another file.
-        code, data, _ = self.run_cli('status', '--platform', 'claude-code', '--chat-id', 'other',
-                                     '--state', self.state, env=session)
-        self.assertEqual((code, data['chat_id'], data['effective_policy']), (0, 'other', 'ON'))
+        for args in (('status',), ('command', '$coding-team status')):
+            code, data, _ = self.run_cli(*args, '--platform', 'claude-code', env=session)
+            self.assertEqual(code, 0, data)
+            self.assertEqual(data, {'platform': 'claude-code', 'chat_id': 's1', 'external_workers': {}})
+        self.assertFalse(self.state.exists())
 
     def test_codex_agy_controls_scope_to_chat_and_workspace(self):
-        code, installed, _ = self.run_cli('install', '--platform', 'codex', '--no-global-rules')
+        code, installed, _ = self.run_cli('install', '--platform', 'codex')
         self.assertEqual(code, 0, installed)
         script = self.home / '.agents/skills/coding-team/scripts/coding_team.py'
         workspace, other = self.root / 'workspace', self.root / 'other'
@@ -137,6 +124,8 @@ class CliTests(unittest.TestCase):
         help_text = '\n'.join(data['help'])
         self.assertIn('/coding-team agy on|off', help_text)
         self.assertNotIn('auto on|off', help_text)
+        for removed in ('/coding-team on', '/coding-team off', '/coding-team reset'):
+            self.assertNotIn(removed, help_text)
 
     def test_relative_project_dir_is_stored_absolute(self):
         work, other = self.root / 'work', self.root / 'other'
@@ -171,7 +160,7 @@ class CliTests(unittest.TestCase):
         code, data, _ = self.run_cli('status', script=installed)
         self.assertEqual(code, 0, data)
         self.assertEqual(data['platform'], 'claude-code')
-        self.assertEqual(data['chat_policy'], 'UNKNOWN')
+        self.assertEqual(data['chat_id'], 'UNKNOWN')
         code, data, _ = self.run_cli('doctor', script=installed)
         self.assertEqual(code, 0, data)
         self.assertEqual(data['platform'], 'claude-code')
@@ -181,25 +170,24 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, data)
         self.assertFalse(self.skill.exists())
 
-    def test_chat_unknown_status_and_global_still_works(self):
-        self.install()
-        code, data, _ = self.run_cli('status', '--platform', 'claude-code')
-        self.assertEqual(code, 0, data)
-        self.assertEqual((data['chat_id'], data['chat_policy'], data['effective_policy']),
-                         (None, 'UNKNOWN', None))
-        code, data, _ = self.run_cli('command', '/coding-team off --global', '--platform', 'claude-code')
-        self.assertEqual((code, data['global_policy'], data['chat_policy']), (0, 'OFF', 'UNKNOWN'))
-        before = self.state.read_bytes()
-        code, data, _ = self.run_cli('command', '/coding-team on', '--platform', 'claude-code')
-        self.assertEqual(code, 2, data)
-        self.assertIn('chat id', data['error'])
-        self.assertEqual(self.state.read_bytes(), before)
-        # A blank runtime variable is not a chat id.
-        code, data, _ = self.run_cli('status', '--platform', 'claude-code', env={'CLAUDE_CODE_SESSION_ID': ' '})
-        self.assertEqual((code, data['chat_policy']), (0, 'UNKNOWN'))
+    def test_help_and_status_without_chat_id(self):
+        for target in ('codex', 'claude-code', 'antigravity'):
+            with self.subTest(platform=target):
+                code, data, _ = self.run_cli('command', '/coding-team status', '--platform', target,
+                                             env={'CODEX_THREAD_ID': ' '})
+                self.assertEqual(code, 0, data)
+                self.assertEqual((data['platform'], data['chat_id']), (target, 'UNKNOWN'))
+                if target == 'codex':
+                    self.assertEqual(data['external_workers']['reason'], 'TRUSTED_CHAT_REQUIRED')
+                else:
+                    self.assertEqual(data['external_workers'], {})
+                code, data, _ = self.run_cli('command', '/coding-team help', '--platform', target)
+                self.assertEqual(code, 0, data)
+                self.assertEqual('/coding-team agy on|off' in '\n'.join(data['help']), target == 'codex')
 
     def test_doctor_reports_guarantees_force_env_and_journal(self):
         self.install()
+        self.state.write_bytes(b'old invalid policy')
         code, data, _ = self.run_cli('doctor', '--platform', 'claude-code')
         self.assertEqual(code, 0, data)
         self.assertTrue(data['healthy'])
@@ -208,7 +196,9 @@ class CliTests(unittest.TestCase):
         self.assertEqual((data['modified_files'], data['missing_files']), ([], []))
         self.assertFalse(data['journal_present'])
         self.assertEqual(data['force_model_env_active'], [])
-        self.assertEqual(data['state'], 'ok')
+        self.assertNotIn('state', data)
+        self.assertEqual(data['rules_block'], 'absent')
+        self.assertEqual(self.state.read_bytes(), b'old invalid policy')
         architect = data['agents']['ct-architect']
         self.assertEqual((architect['present'], architect['requested_tier'], architect['model_in_file']),
                          (True, 'strong', 'opus'))
@@ -274,36 +264,26 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 2, data)
         self.assertIn('error', data)
 
-    def test_status_and_command_fail_closed_on_missing_or_corrupt_state(self):
-        for args in (('status',), ('command', '/coding-team off --global'), ('command', '/coding-team status')):
-            with self.subTest(state='missing', args=args):
-                code, data, _ = self.run_cli(*args, '--platform', 'claude-code')
-                self.assertEqual(code, 2, data)
-                self.assertIs(data['automatic_use_allowed'], False)
-                self.assertIn('error', data)
-                self.assertFalse(self.state.exists())
-        self.state.parent.mkdir(parents=True, exist_ok=True)  # a lock side-file may exist
-        for corrupt in (b'{not json', b'{"schema_version": 1, "global_policy": "MAYBE", "chat_policies": {}}'):
-            self.state.write_bytes(corrupt)
-            for args in (('status',), ('command', '/coding-team off --global'),
-                         ('command', '/coding-team on', '--chat-id', 'c1')):
-                with self.subTest(state=corrupt, args=args):
-                    code, data, _ = self.run_cli(*args, '--platform', 'claude-code')
-                    self.assertEqual(code, 2, data)
-                    self.assertIs(data['automatic_use_allowed'], False)
-                    self.assertEqual(self.state.read_bytes(), corrupt)
-        # Argument errors of status/command fail closed too.
-        code, data, _ = self.run_cli('status', '--platform', 'claude-code', '--bogus')
-        self.assertEqual((code, data['automatic_use_allowed']), (2, False))
+    def test_retired_controls_explain_host_skill_and_preserve_legacy_data(self):
+        self.state.parent.mkdir(parents=True)
+        legacy = b'{"schema_version": 1, "global_policy": "ON", "chat_policies": {}}'
+        self.state.write_bytes(legacy)
+        for command in ('on', 'off', 'on --global', 'off --global', 'reset'):
+            with self.subTest(command=command):
+                code, data, _ = self.run_cli('command', '/coding-team ' + command, '--platform', 'claude-code',
+                                             env={'CLAUDE_CODE_SESSION_ID': 'runtime'})
+                self.assertEqual((code, data['reason']), (2, 'CONTROL_REMOVED'))
+                self.assertIn('skill settings', data['hint'])
+                self.assertEqual(self.state.read_bytes(), legacy)
+        self.assertEqual(list(self.state.parent.iterdir()), [self.state])
 
-    def test_command_chat_id_option(self):
-        self.install()
-        code, data, _ = self.run_cli('command', '/coding-team off', '--platform', 'claude-code',
-                                     '--chat-id', 'c1', env={'CLAUDE_CODE_SESSION_ID': 'runtime'})
-        self.assertEqual(code, 0, data)
-        self.assertEqual((data['chat_id'], data['chat_policy'], data['effective_policy']), ('c1', 'OFF', 'OFF'))
-        state = json.loads(self.state.read_text(encoding='utf-8'))
-        self.assertEqual(state['chat_policies'], {'c1': 'OFF'})
+    def test_quoted_or_multiline_text_is_not_a_command(self):
+        for command in ('"/coding-team help"', '/coding-team agy on\n/coding-team help'):
+            with self.subTest(command=command):
+                code, data, _ = self.run_cli('command', command, '--platform', 'codex',
+                                             env={'CODEX_THREAD_ID': 'runtime'})
+                self.assertEqual((code, data['reason']), (2, 'UNKNOWN_COMMAND'))
+        self.assertFalse((self.home / '.codex/coding-team').exists())
 
     def test_help_is_one_json_object(self):
         for args in (('-h',), ('--help',), ('install', '--help'), ('orchestrator', '-h'), ('status', '-h')):
@@ -329,7 +309,7 @@ class CliTests(unittest.TestCase):
         self.install()
         journal = self.state.parent / 'install-journal.json'
         journal.write_text('{}', encoding='utf-8')
-        for flags in (('--dry-run',), ('--default', 'on'), ('--global-rules',), ('--docs-mcp', 'ctx'),
+        for flags in (('--dry-run',), ('--docs-mcp', 'ctx'),
                       ('--replace-unmanaged',), ('--overwrite-modified',)):
             with self.subTest(flags=flags):
                 code, data, _ = self.run_cli('install', '--platform', 'claude-code', '--recover', *flags)

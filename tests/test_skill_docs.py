@@ -13,7 +13,6 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 import ct_roles  # noqa: E402
 
-LEGACY_BLOCK = re.compile(r'<!--\s*legacy-migration\s*-->.*?<!--\s*/legacy-migration\s*-->', re.S)
 LINK = re.compile(r'(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
 FENCE = re.compile(r'^(```|~~~).*?^\1[^\n]*$', re.S | re.M)
 CODE_SPAN = re.compile(r'`[^`\n]*`')
@@ -48,20 +47,15 @@ class SkillDocsTests(unittest.TestCase):
                     self.assertIn(variant, contracts)
 
     def test_no_legacy_command_syntax(self):
-        """(a) docs: old command syntax appears only inside the legacy-migration block."""
+        """(a) docs: installed guidance uses the host skill and CLI worker controls."""
         files = doc_files(include_readme=True)
         self.assertGreater(len(files), 5)
-        saw_block = False
         for path in files:
-            raw = read(path)
-            saw_block = saw_block or bool(LEGACY_BLOCK.search(raw))
-            text = LEGACY_BLOCK.sub('', raw)
-            self.assertNotIn('<!-- legacy-migration', text, '%s: unbalanced legacy-migration markers' % path.name)
-            self.assertNotIn('<!-- /legacy-migration', text, '%s: unbalanced legacy-migration markers' % path.name)
-            for needle in ('/coding team ', 'on all', 'off all', '`inherit`'):
+            text = read(path)
+            for needle in ('/coding team ', '/coding-team on', '/coding-team off', '/coding-team reset',
+                           '--default on', '--global-rules', '--no-global-rules'):
                 with self.subTest(file=path.name, needle=needle):
                     self.assertNotIn(needle, text)
-        self.assertTrue(saw_block, 'the legacy-migration block was not found in any doc')
 
     def test_skill_is_platform_neutral(self):
         """(a) docs: SKILL.md names no platform or platform-only tool; platform detail lives in references."""
@@ -106,7 +100,8 @@ class SkillDocsTests(unittest.TestCase):
         self.assertTrue(adaptive.is_file())
         text = read(adaptive)
         for phrase in ('Leader personally writes and revises both', 'reviewers independently assess',
-                       'user approval', 'OFF', 'SOLO', 'FULL_TEAM', 'do not intercept runtime tool calls'):
+                       'user approval', 'available in the session', 'SOLO', 'FULL_TEAM',
+                       'do not intercept runtime tool calls'):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase.lower(), text.lower())
         for path in (ROOT / 'SKILL.md', ROOT / 'README.md'):
@@ -126,7 +121,7 @@ class SkillDocsTests(unittest.TestCase):
         for platform in ('claude-code', 'codex', 'antigravity'):
             with self.subTest(platform=platform):
                 self.assertIn('install --platform %s --dry-run' % platform, text)
-                self.assertIn('install --platform %s --default on' % platform, text)
+                self.assertIn('install --platform %s\n' % platform, text)
         self.assertNotIn('| verified |', text.lower(), 'no platform may be claimed verified without a smoke record')
 
     def test_smoke_result_template_shape(self):

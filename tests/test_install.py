@@ -16,9 +16,8 @@ sys.path.insert(0, str(SCRIPTS))
 
 import ct_install  # noqa: E402
 import ct_platform  # noqa: E402
-import ct_policy  # noqa: E402
 import ct_rules  # noqa: E402
-from ct_storage import LinkedPathError, shell_argument  # noqa: E402
+from ct_storage import LinkedPathError  # noqa: E402
 
 AGENT_REL = {
     'claude-code': 'ct-architect.md',
@@ -34,7 +33,7 @@ sys.path.insert(0, args['scripts'])
 import ct_install, ct_platform
 cfg = ct_platform.load_platform(args['platform'])
 plan = ct_install.build_plan(Path(args['source']), cfg, scope='user', env={}, home=Path(args['home']),
-                             project_dir=None, default=None, global_rules=True, python=sys.executable)
+                             project_dir=None)
 dests = {os.path.abspath(Path(plan.paths[label]) / rel) for label, rel, _ in plan.files}
 real = ct_install.atomic_write
 count = [0]
@@ -96,12 +95,10 @@ class InstallTests(unittest.TestCase):
     def paths(self, name='claude-code', scope='user', home=None):
         return ct_platform.target_paths(self.cfg(name), scope, self.env, home or self.home, self.project)
 
-    def plan(self, name='claude-code', source=ROOT, scope='user', home=None, default=None,
-             global_rules=False, docs_mcp=()):
+    def plan(self, name='claude-code', source=ROOT, scope='user', home=None, docs_mcp=()):
         return ct_install.build_plan(source, self.cfg(name), scope=scope, env=self.env,
                                      home=home or self.home, project_dir=self.project,
-                                     default=default, global_rules=global_rules,
-                                     python=sys.executable, docs_mcp=docs_mcp)
+                                     docs_mcp=docs_mcp)
 
     def apply(self, plan, replace_unmanaged=False, overwrite_modified=False):
         return ct_install.apply_plan(plan, dry_run=False, replace_unmanaged=replace_unmanaged,
@@ -156,7 +153,7 @@ class InstallTests(unittest.TestCase):
                 home = self.tmp / f'empty-{name}'
                 home.mkdir()
                 before = snapshot(self.tmp)
-                result = ct_install.apply_plan(self.plan(name, home=home, default='off', global_rules=True),
+                result = ct_install.apply_plan(self.plan(name, home=home),
                                                dry_run=True, replace_unmanaged=False, overwrite_modified=False)
                 self.assertTrue(result['dry_run'])
                 self.assertTrue(result['would_write'])
@@ -169,11 +166,11 @@ class InstallTests(unittest.TestCase):
             with self.subTest(platform=name, case='installed and modified'):
                 home = self.tmp / f'installed-{name}'
                 home.mkdir()
-                self.apply(self.plan(name, home=home, global_rules=True))
+                self.apply(self.plan(name, home=home))
                 agent = self.paths(name, home=home)['agents_dir'] / AGENT_REL[name]
                 agent.write_bytes(agent.read_bytes() + b'\nuser edit\n')
                 before = snapshot(self.tmp)
-                result = ct_install.apply_plan(self.plan(name, home=home, default='on', global_rules=True),
+                result = ct_install.apply_plan(self.plan(name, home=home),
                                                dry_run=True, replace_unmanaged=False, overwrite_modified=False)
                 self.assertIn(agent.as_posix(), result['conflicts']['modified'])
                 self.assertEqual(snapshot(self.tmp), before)
@@ -198,8 +195,6 @@ class InstallTests(unittest.TestCase):
                     self.assertTrue((skill / 'scripts/ct_cli_workers.py').is_file())
                     self.assertTrue((plan.paths['agents_dir'] / AGENT_REL[platform]).is_file())
                     self.uninstall(platform, scope=scope)
-
-
 
     def test_install_layout_per_platform(self):
         self.install('claude-code')
@@ -245,19 +240,19 @@ class InstallTests(unittest.TestCase):
     def test_config_root_env_respected(self):
         alt = self.tmp / 'alt dir'
         self.env = {'CLAUDE_CONFIG_DIR': str(alt)}
-        result = self.install('claude-code', default='off')
+        result = self.install('claude-code')
         self.assertTrue((alt / 'skills/coding-team/SKILL.md').is_file())
         self.assertTrue((alt / 'agents/ct-architect.md').is_file())
-        self.assertEqual(result['state']['global_policy'], 'OFF')
-        self.assertTrue((alt / 'coding-team/state.json').is_file())
+        self.assertFalse(result['rules_removed'])
+        self.assertFalse((alt / 'coding-team/state.json').exists())
         self.assertFalse((self.home / '.claude').exists())
 
     def test_second_install_is_noop(self):
-        self.install('claude-code', global_rules=True, default='on')
+        self.install('claude-code')
         manifest = self.paths()['skill_dir'] / ct_install.MANIFEST_NAME
         first = manifest.read_bytes()
         before = snapshot(self.tmp)
-        result = self.install('claude-code', global_rules=True, default='on')
+        result = self.install('claude-code')
         self.assertEqual(result['written'], [])
         self.assertIsNone(result['backup_dir'])
         self.assertTrue(result['unchanged'])
@@ -344,15 +339,12 @@ class InstallTests(unittest.TestCase):
         real = self.tmp / 'real claude'
         real.mkdir()
         self.make_link(self.home / '.claude', real)
-        for rules in (False, True):
-            with self.subTest(global_rules=rules):
-                plan = self.plan('claude-code', global_rules=rules)
-                self.assertEqual(ct_install.preview(plan)['conflicts']['linked'], [])
-                self.apply(plan)
-                self.assertTrue((real / 'skills/coding-team/SKILL.md').is_file())
-                self.assertTrue((real / 'agents/ct-architect.md').is_file())
-                self.assertTrue((real / 'coding-team/state.json').is_file())
-                self.assertEqual((real / 'CLAUDE.md').is_file(), rules)
+        plan = self.plan('claude-code')
+        self.assertEqual(ct_install.preview(plan)['conflicts']['linked'], [])
+        self.apply(plan)
+        self.assertTrue((real / 'skills/coding-team/SKILL.md').is_file())
+        self.assertTrue((real / 'agents/ct-architect.md').is_file())
+        self.assertFalse((real / 'coding-team/state.json').exists())
         self.uninstall()
         self.assertFalse((real / 'CLAUDE.md').exists())
         self.assertFalse((real / 'skills/coding-team').exists())
@@ -371,34 +363,34 @@ class InstallTests(unittest.TestCase):
                     self.apply(plan, replace_unmanaged=True, overwrite_modified=True)
                 self.assertEqual(list(outside.iterdir()), [])
 
-    def test_linked_rules_file_refused_only_with_global_rules(self):
+    def test_linked_global_rules_refused_only_in_user_scope(self):
         outside = self.tmp / 'outside'
         outside.mkdir()
         rules = self.paths()['global_rules_file']
         rules.parent.mkdir(parents=True)
         self.make_link(rules, outside)  # a directory junction named CLAUDE.md stands in for a linked file
-        plan = self.plan('claude-code', global_rules=True)
+        plan = self.plan('claude-code')
         self.assertIn(rules.as_posix(), ct_install.preview(plan)['conflicts']['linked'])
         with self.assertRaises(LinkedPathError):
             self.apply(plan)
         self.assertFalse(self.paths()['skill_dir'].exists())
-        plan = self.plan('claude-code')
+        plan = self.plan('claude-code', scope='project')
         self.assertEqual(ct_install.preview(plan)['conflicts']['linked'], [])
         self.apply(plan)
-        self.assertTrue((self.paths()['skill_dir'] / 'SKILL.md').is_file())
-        self.uninstall()
+        self.assertTrue((plan.paths['skill_dir'] / 'SKILL.md').is_file())
+        self.uninstall(scope='project')
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_rollback_on_exception(self):
         src = self.copy_source()
-        self.install('claude-code', source=src, global_rules=True)
+        self.install('claude-code', source=src)
         paths = self.paths()
         keep = [paths['backup_root']]
         after_first = snapshot(self.home, exclude=keep)
         role = src / 'agents/roles/ct-architect.md'
         role.write_bytes(role.read_bytes() + b'\nSecond version.\n')
         (src / 'SKILL.md').write_bytes((src / 'SKILL.md').read_bytes() + b'\nSecond version.\n')
-        plan = self.plan('claude-code', source=src, global_rules=True)
+        plan = self.plan('claude-code', source=src)
         dests = {os.path.abspath(Path(plan.paths[label]) / rel) for label, rel, _ in plan.files}
         real, count = ct_install.atomic_write, [0]
 
@@ -433,7 +425,7 @@ class InstallTests(unittest.TestCase):
 
     def test_rollback_of_first_install_removes_created_dirs(self):
         before = snapshot(self.home)
-        plan = self.plan('antigravity', global_rules=True)
+        plan = self.plan('antigravity')
         with self.failing_writes(plan):
             with self.assertRaises(ct_install.InstallRolledBack) as caught:
                 self.apply(plan)
@@ -495,7 +487,7 @@ class InstallTests(unittest.TestCase):
 
         with self.after_journal(mutate):
             with self.assertRaises(ct_install.InstallRolledBack) as caught:
-                self.install('claude-code', source=src, global_rules=True)
+                self.install('claude-code', source=src)
         self.assertIn(agent.as_posix(), str(caught.exception))
         self.assertEqual(agent.read_bytes(), b'edited during install\n')
         self.assertEqual(paths['global_rules_file'].read_bytes(), b'# my rules\nedited too\n')
@@ -597,7 +589,7 @@ class InstallTests(unittest.TestCase):
         """Second install killed at its 2nd plan-file write; the 1st write is SKILL.md (an
         upgrade) or, with new_reference, a brand-new references/aaa-new.md."""
         src = self.copy_source()
-        self.install('claude-code', source=src, global_rules=True)
+        self.install('claude-code', source=src)
         before = snapshot(self.home, exclude=[self.paths()['backup_root']])
         role = src / 'agents/roles/ct-architect.md'
         role.write_bytes(role.read_bytes() + b'\nKilled version.\n')
@@ -614,7 +606,7 @@ class InstallTests(unittest.TestCase):
 
     def test_killed_process_leaves_journal_then_recover(self):
         src, before = self.killed_install()
-        plan = self.plan('claude-code', source=src, global_rules=True)
+        plan = self.plan('claude-code', source=src)
         with self.assertRaises(ct_install.IncompleteTransactionError) as caught:
             self.apply(plan)
         self.assertIn('--recover', str(caught.exception))
@@ -693,81 +685,64 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(result['written'])
         self.assertEqual(holder.wait(timeout=30), 0)
 
-    def test_scope_rules(self):
-        with self.assertRaises(ValueError):
-            self.plan('claude-code', scope='project', default='on')
-        with self.assertRaises(ValueError):
-            self.plan('claude-code', scope='project', global_rules=True)
+    def test_project_leaves_global_rules_untouched(self):
+        rules = self.paths()['global_rules_file']
+        rules.parent.mkdir(parents=True)
+        original = ct_rules.START.encode() + b'incomplete'
+        rules.write_bytes(original)
         result = self.install('claude-code', scope='project')
-        user = self.paths()
-        self.assertFalse(user['state_file'].exists())
-        self.assertFalse(user['global_rules_file'].exists())
-        self.assertIsNone(result['state'])
-        self.assertIsNone(result['rules_file'])
+        self.assertFalse(result['rules_removed'])
+        self.assertNotIn('rules_file', result)
+        self.assertFalse(self.paths()['state_file'].exists())
         self.assertTrue((self.project / '.claude/skills/coding-team/SKILL.md').is_file())
         self.assertTrue((self.project / '.claude/agents/ct-architect.md').is_file())
+        self.uninstall(scope='project')
+        self.assertEqual(rules.read_bytes(), original)
 
     def test_shared_project_skill_dir_other_platform_refused(self):
         self.install('codex', scope='project')
         with self.assertRaises(ValueError):
             self.install('antigravity', scope='project')
 
-    def test_default_and_state_preservation(self):
-        result = self.install('claude-code', default='off')
-        state = self.paths()['state_file']
-        self.assertEqual(result['state']['global_policy'], 'OFF')
-        ct_policy.apply_command(state, '/coding-team on', 'chat-1')
-        saved = state.read_bytes()
-        result = self.install('claude-code')
-        self.assertEqual(state.read_bytes(), saved)
-        self.assertEqual(result['state']['chat_policies'], {'chat-1': 'ON'})
-        result = self.install('claude-code', default='on')
-        self.assertEqual(result['state']['global_policy'], 'ON')
-        self.assertEqual(result['state']['chat_policies'], {'chat-1': 'ON'})
-        self.backup_contains(result['backup_dir'], saved)
 
-    def test_corrupt_state_fails_before_writing(self):
-        state = self.paths()['state_file']
-        state.parent.mkdir(parents=True)
-        state.write_bytes(b'{not json')
-        with self.assertRaises(ValueError):
-            self.install('claude-code', default='on')
-        self.assertEqual(state.read_bytes(), b'{not json')
-        self.assertFalse(self.paths()['skill_dir'].exists())
 
     def test_global_rules_migration(self):
-        rules = self.paths('codex')['global_rules_file']
+        plan = self.plan('codex')
+        rules = plan.paths['global_rules_file']
         rules.parent.mkdir(parents=True)
-        prefix, suffix = b'# mine\r\n\xff keep\n', b'\n# after\n'
-        old = prefix + ct_rules.START.encode() + b'\nrun /coding team on all\n' + ct_rules.END.encode() + suffix
-        rules.write_bytes(old)
-        result = self.install('codex', global_rules=True)
-        data = rules.read_bytes()
-        self.assertEqual(data.count(ct_rules.START.encode()), 1)
-        self.assertTrue(data.startswith(prefix))
-        self.assertTrue(data.endswith(suffix))
-        self.assertNotIn(b'/coding team on all', data)
-        self.assertIn(b'/coding-team on --global', data)
-        self.assertEqual(result['rules_file'], rules.as_posix())
-        self.backup_contains(result['backup_dir'], old)
-        self.assertEqual(self.install('codex', global_rules=True)['written'], [])
+        prefix, suffix = b'\xef\xbb\xbf# mine\r\n\xff\r\n', b'\n'
+        original = prefix + ct_rules.START.encode() + b'\r\nold\r\n' + ct_rules.END.encode() + suffix
+        rules.write_bytes(original)
+        before = snapshot(self.home)
+        preview = ct_install.preview(plan)
+        self.assertEqual(snapshot(self.home), before)
+        self.assertIn(rules.as_posix(), preview['would_write'])
+        self.assertIn(rules.as_posix(), preview['would_backup'])
+        result = self.apply(plan)
+        self.assertEqual(rules.read_bytes(), prefix + suffix)
+        for report in (preview, result):
+            self.assertTrue(report['rules_removed'])
+            self.assertEqual(report['rules_file'], rules.as_posix())
+        self.backup_contains(result['backup_dir'], original)
+        for report in (ct_install.preview(plan), self.apply(plan)):
+            self.assertFalse(report['rules_removed'])
+            self.assertNotIn('rules_file', report)
+        self.assertEqual(self.apply(plan)['written'], [])
 
-    def test_rules_helpers_match_ct_rules(self):
-        block = ct_rules.render_rules_block(platform='codex', python=sys.executable, cli=self.tmp / 'c.py',
-                                            state=self.tmp / 's.json', skill_dir=self.tmp)
-        marked = b'a\n' + ct_rules.START.encode() + b'x' + ct_rules.END.encode() + b'\nb'
-        for original in (b'', b'x', b'x\n', b'\xef\xbb\xbfa\r\nb\r\n', marked):
+    def test_malformed_rules_prevent_publication(self):
+        plan = self.plan('codex')
+        rules = plan.paths['global_rules_file']
+        rules.parent.mkdir(parents=True)
+        start, end = ct_rules.START.encode(), ct_rules.END.encode()
+        for original in (start, end, start + end + start + end, end + start,
+                         b'Example `' + start + b'` and `' + end + b'`'):
             with self.subTest(original=original):
-                path = self.tmp / 'rules' / 'R.md'
-                shutil.rmtree(path.parent, ignore_errors=True)
-                path.parent.mkdir()
-                if original:
-                    path.write_bytes(original)
-                ct_rules.upsert_block(path, block)
-                upserted = path.read_bytes()
-                self.assertEqual(ct_install._rules_after(original, block), upserted)
-                ct_rules.remove_block(path)
-                self.assertEqual(ct_install._rules_without(upserted), path.read_bytes())
+                rules.write_bytes(original)
+                before = snapshot(self.home)
+                for action in (ct_install.preview, self.apply):
+                    with self.assertRaisesRegex(ValueError, 'markers|block'):
+                        action(plan)
+                    self.assertEqual(snapshot(self.home), before)
 
     def test_docs_mcp_only_claude(self):
         tool = 'mcp__plugin_context7_context7__query-docs'
@@ -780,8 +755,8 @@ class InstallTests(unittest.TestCase):
 
     def test_uninstall_keeps_modified(self):
         paths = self.paths()
-        self.install('claude-code', global_rules=True, default='on')
-        self.assertTrue(paths['global_rules_file'].is_file())
+        self.install('claude-code')
+        self.assertFalse(paths['global_rules_file'].exists())
         agent = paths['agents_dir'] / 'ct-architect.md'
         agent.write_bytes(b'mine\n')
         before = snapshot(self.tmp)
@@ -792,9 +767,9 @@ class InstallTests(unittest.TestCase):
         result = self.uninstall()
         self.assertEqual(result['kept_modified'], [agent.as_posix()])
         self.assertIn((paths['skill_dir'] / 'SKILL.md').as_posix(), result['removed'])
-        self.assertTrue(result['rules_removed'])
+        self.assertFalse(result['rules_removed'])
         self.assertFalse(paths['global_rules_file'].exists())
-        self.assertTrue(paths['state_file'].is_file())
+        self.assertFalse(paths['state_file'].exists())
         self.assertEqual(agent.read_bytes(), b'mine\n')
         self.assertFalse((paths['skill_dir'] / 'SKILL.md').exists())
         result = self.uninstall(remove_modified=True)
@@ -809,7 +784,7 @@ class InstallTests(unittest.TestCase):
         rules = self.paths()['global_rules_file']
         rules.parent.mkdir(parents=True)
         rules.write_bytes(b'# user rules\n')
-        self.install('claude-code', global_rules=True)
+        self.install('claude-code')
         self.uninstall()
         self.assertEqual(rules.read_bytes(), b'# user rules\n')
 
@@ -846,14 +821,11 @@ class InstallTests(unittest.TestCase):
     def test_home_with_special_characters(self):
         self.home = self.tmp / "Nguyễn Văn A's home"
         self.home.mkdir()
-        result = self.install('claude-code', global_rules=True, default='on')
+        result = self.install('claude-code')
         paths = self.paths()
         self.assertTrue((paths['skill_dir'] / 'SKILL.md').is_file())
-        block = paths['global_rules_file'].read_text(encoding='utf-8')
-        cli = (paths['skill_dir'] / 'scripts/coding_team.py').as_posix()
-        self.assertIn(shell_argument(cli), block)
-        self.assertIn(shell_argument(paths['state_file'].as_posix()), block)
-        self.assertEqual(result['state']['global_policy'], 'ON')
+        self.assertFalse(result['rules_removed'])
+        self.assertTrue((paths['skill_dir'] / 'scripts/coding_team.py').is_file())
         self.uninstall()
         self.assertFalse(paths['skill_dir'].exists())
 

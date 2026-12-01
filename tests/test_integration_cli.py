@@ -74,25 +74,22 @@ class IntegrationCliTests(unittest.TestCase):
 
     # -- tests ------------------------------------------------------------------------------
 
-    def test_concurrent_sessions_no_lost_updates(self):
-        self.install('--default', 'on')
-        # Phase 1: ten processes, each owning a distinct chat id.
+    def test_concurrent_agy_opt_ins_stay_scoped_to_runtime_chat(self):
+        code, data = self.run_cli('install', '--platform', 'codex')
+        self.assertEqual(code, 0, data)
         processes = []
         for index in range(10):
-            word = 'off' if index % 2 == 0 else 'on'
-            processes.append(self.spawn('command', '/coding-team ' + word, '--platform', 'claude-code',
-                                        env={'CLAUDE_CODE_SESSION_ID': 's%d' % index}))
-        for process in processes:
+            word = 'on' if index % 2 == 0 else 'off'
+            processes.append(self.spawn('command', '/coding-team agy ' + word, '--platform', 'codex',
+                                        env={'CODEX_THREAD_ID': f's{index}'}))
+        for index, process in enumerate(processes):
             code, data = self.finish(process)
             self.assertEqual(code, 0, data)
-        # Phase 2, strictly after phase 1: a single global switch.
-        code, data = self.run_cli('command', '/coding-team off --global', '--platform', 'claude-code',
-                                  env={'CLAUDE_CODE_SESSION_ID': 's0'})
-        self.assertEqual(code, 0, data)
-        stored = json.loads(self.state.read_text(encoding='utf-8'))
-        self.assertEqual(stored['chat_policies'],
-                         {'s%d' % i: 'OFF' if i % 2 == 0 else 'ON' for i in range(10)})
-        self.assertEqual(stored['global_policy'], 'OFF')
+            code, status = self.run_cli('status', '--platform', 'codex',
+                                        env={'CODEX_THREAD_ID': f's{index}'})
+            self.assertEqual(code, 0, status)
+            self.assertIs(status['external_workers']['agy']['enabled'], index % 2 == 0)
+        self.assertFalse((self.home / '.codex/coding-team/state.json').exists())
 
     def test_concurrent_claims_single_winner(self):
         workspace = self.root / 'workspace'
@@ -137,14 +134,14 @@ class IntegrationCliTests(unittest.TestCase):
         self.assertFalse((wt_a / '.coding-team').exists())
         self.assertFalse((wt_b / '.coding-team').exists())
 
-    def test_corrupt_files_fail_closed(self):
-        self.install('--default', 'on')
+    def test_runtime_ignores_corrupt_legacy_policy_but_reports_active_corruption(self):
+        self.install()
         session = {'CLAUDE_CODE_SESSION_ID': 's1'}
-        # Corrupt policy state: status exits 2 and the bytes stay untouched.
         corrupt = b'{not json'
         self.state.write_bytes(corrupt)
         code, data = self.run_cli('status', '--platform', 'claude-code', env=session)
-        self.assertEqual(code, 2, data)
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data['chat_id'], 's1')
         self.assertEqual(self.state.read_bytes(), corrupt)
         # Corrupt orchestration state.
         workspace = self.root / 'workspace'
@@ -156,7 +153,6 @@ class IntegrationCliTests(unittest.TestCase):
         self.assertEqual(code, 2, data)
         self.assertEqual(orchestration.read_bytes(), broken)
         # Corrupt install manifest: doctor reports it as unhealthy.
-        self.state.write_bytes(b'{"schema_version": 1, "global_policy": "ON", "chat_policies": {}}\n')
         manifest = self.skill / 'install-manifest.json'
         self.assertTrue(manifest.is_file())
         manifest.write_bytes(b'{broken manifest')

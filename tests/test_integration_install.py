@@ -2,7 +2,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +12,6 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 import ct_install  # noqa: E402
 import ct_platform  # noqa: E402
-import ct_policy  # noqa: E402
 import ct_rules  # noqa: E402
 from ct_roles import load_roles, render_all  # noqa: E402
 
@@ -57,7 +55,7 @@ class IntegrationInstallTests(unittest.TestCase):
 
     def install(self, name, scope='user', **kwargs):
         plan = ct_install.build_plan(ROOT, self.cfg(name), scope=scope, env=self.env, home=self.home,
-                                     project_dir=self.project, python=sys.executable, **kwargs)
+                                     project_dir=self.project, **kwargs)
         return ct_install.apply_plan(plan, dry_run=False, replace_unmanaged=False, overwrite_modified=False)
 
     def uninstall(self, name, scope='user'):
@@ -79,19 +77,17 @@ class IntegrationInstallTests(unittest.TestCase):
                 paths = self.paths(name)
                 state_dir = paths['state_file'].parent
                 before = snapshot(self.tmp, exclude=[state_dir])
-                # ancestors of the state directory necessarily remain once state exists
+                # ancestors of the state directory necessarily remain once the lock exists
                 keep = {p.relative_to(self.tmp).as_posix() for p in state_dir.parents
                         if self.tmp in p.parents}
-                self.install(name, default='off', global_rules=True)
+                self.install(name)
 
                 expected = render_all(load_roles(ROOT / 'agents/roles'), cfg)
                 self.assertTrue(expected)
                 for rel, data in expected:
                     self.assertEqual((paths['agents_dir'] / rel).read_bytes(), data, rel)
-                self.assertEqual(ct_policy.load_state(paths['state_file'])['global_policy'], 'OFF')
-                rules = paths['global_rules_file'].read_text(encoding='utf-8')
-                self.assertEqual(rules.count(ct_rules.START), 1)
-                self.assertEqual(rules.count(ct_rules.END), 1)
+                self.assertFalse(paths['state_file'].exists())
+                self.assertFalse(paths['global_rules_file'].exists())
 
                 self.uninstall(name)
                 after = snapshot(self.tmp, exclude=[state_dir])
@@ -100,18 +96,20 @@ class IntegrationInstallTests(unittest.TestCase):
                     before.pop(key, None)
                 self.assertEqual(after, before)
 
-    def test_rules_block_points_to_installed_cli(self):
-        for name in ct_platform.PLATFORMS:
-            with self.subTest(platform=name):
-                self.fresh_home(name)
-                paths = self.paths(name)
-                self.install(name, default='off', global_rules=True)
-                rules = paths['global_rules_file'].read_text(encoding='utf-8')
-                cli = (paths['skill_dir'] / 'scripts' / 'coding_team.py').as_posix()
-                state = paths['state_file'].as_posix()
-                self.assertIn(cli, rules)
-                self.assertIn(f'--state \'{state}\'' if f"'{state}'" in rules else f'--state {state}', rules)
-                self.uninstall(name)
+    def test_user_install_removes_legacy_block_on_each_platform(self):
+        block = b'<!-- coding-team-policy:start -->\r\nlegacy\r\n<!-- coding-team-policy:end -->'
+        prefix = '# Hướng dẫn\r\n'.encode()
+        suffix = b'\r\n<!-- graphify-global-policy:start -->\r\n'
+        for platform in ct_platform.PLATFORMS:
+            with self.subTest(platform=platform):
+                self.fresh_home(platform)
+                rules = self.paths(platform)['global_rules_file']
+                rules.parent.mkdir(parents=True)
+                rules.write_bytes(prefix + block + suffix)
+                self.assertTrue(self.install(platform)['rules_removed'])
+                self.assertEqual(rules.read_bytes(), prefix + suffix)
+                self.uninstall(platform)
+                self.assertEqual(rules.read_bytes(), prefix + suffix)
 
     def test_project_and_user_installs_coexist(self):
         for name in ct_platform.PLATFORMS:
@@ -154,7 +152,7 @@ class IntegrationInstallTests(unittest.TestCase):
             with self.subTest(corrupt=corrupt):
                 self.fresh_home(str(corrupt))
                 old = b'legacy managed runtime bytes\n'
-                legacy_plan = self.plan(default='off')
+                legacy_plan = self.plan()
                 legacy_plan.files = [('skill_dir', 'SKILL.md', b'legacy instructions\n'),
                                      ('skill_dir', 'scripts/ct_external.py', old),
                                      ('skill_dir', 'scripts/ct_winjob.py', old)]
@@ -191,28 +189,35 @@ class IntegrationInstallTests(unittest.TestCase):
                     self.assertEqual(path.read_bytes() if path.exists() else None,
                                      b'not readable legacy state' if corrupt else None)
 
-    def test_managed_setup_repairs_epochs_without_changing_native_choices(self):
+    def test_installer_does_not_read_legacy_policy_or_worker_database(self):
         paths = self.paths('codex')
-        paths['state_file'].parent.mkdir(parents=True)
-        native = {'schema_version': 1, 'global_policy': 'OFF', 'chat_policies': {'chat': 'ON'},
-                  'updated_at': 'preserved'}
-        paths['state_file'].write_text(json.dumps(native), encoding='utf-8')
-        self.install('codex')
-        state = ct_policy.load_state(paths['state_file'])
-        self.assertEqual({key: state[key] for key in native}, native)
-        self.assertEqual(ct_policy.policy_stamp(paths['state_file'], 'chat', require_epochs=True).effective, 'ON')
-        state['policy_epoch_v1']['fingerprint'] = 'broken'
-        paths['state_file'].write_text(json.dumps(state), encoding='utf-8')
-        self.install('codex')
-        self.assertEqual(ct_policy.policy_stamp(paths['state_file'], 'chat', require_epochs=True).effective, 'ON')
+        policy = paths['state_file']
+        worker_db = policy.parent / 'cli-workers.sqlite3'
+        policy.parent.mkdir(parents=True)
+        policy.write_bytes(b'{malformed legacy policy')
+        worker_db.write_bytes(b'existing worker data')
+        real_read = Path.read_bytes
+
+        def protect(path):
+            if path in (policy, worker_db):
+                self.fail(f'installer opened {path}')
+            return real_read(path)
+
+        with mock.patch.object(Path, 'read_bytes', protect):
+            ct_install.preview(self.plan())
+            self.install('codex')
+            self.install('codex')
+            self.uninstall('codex')
+        self.assertEqual(policy.read_bytes(), b'{malformed legacy policy')
+        self.assertEqual(worker_db.read_bytes(), b'existing worker data')
 
     def test_codex_installation_cannot_mutate_under_a_different_state_binding(self):
         original = self.paths('codex')
-        self.install('codex', default='off')
+        self.install('codex')
         manifest = original['skill_dir'] / ct_install.MANIFEST_NAME
         before = manifest.read_bytes()
         self.env = {'CODEX_HOME': str(self.tmp / 'other-codex-config')}
-        operations = {'install': lambda: self.install('codex', default='on'),
+        operations = {'install': lambda: self.install('codex'),
                       'uninstall': lambda: self.uninstall('codex'), 'recover': self.recover}
         for name, operation in operations.items():
             with self.subTest(operation=name):
@@ -220,14 +225,7 @@ class IntegrationInstallTests(unittest.TestCase):
                     operation()
                 self.assertEqual(manifest.read_bytes(), before)
         self.assertFalse(self.paths('codex')['state_file'].exists())
-        self.assertEqual(ct_policy.load_state(original['state_file'])['global_policy'], 'OFF')
-
-
-
-
-
-
-
+        self.assertFalse(original['state_file'].exists())
 
     def test_native_lock_is_held_through_staging_publication_and_recovery(self):
         paths = self.paths('codex')
@@ -242,20 +240,20 @@ class IntegrationInstallTests(unittest.TestCase):
                 self.fail('native writer raced the installer')
             calls.append(Path(path))
             original_write(path, data)
-            if Path(path) == paths['state_file'] and interrupt:
+            if Path(path) == paths['skill_dir'] / 'SKILL.md' and interrupt:
                 raise Interrupted
 
         interrupt = True
         with mock.patch.object(ct_install, 'atomic_write', side_effect=check_lock):
             with self.assertRaises(Interrupted):
-                self.install('codex', default='off')
+                self.install('codex')
             interrupt = False
             self.recover()
         self.assertTrue(calls)
         self.assertFalse(paths['state_file'].exists())
 
     def test_upgrade_journal_restores_managed_files(self):
-        self.install('codex', default='off', global_rules=True)
+        self.install('codex')
         paths = self.paths('codex')
         skill = paths['skill_dir']
         legacy = skill / 'scripts/ct_external.py'
@@ -266,9 +264,11 @@ class IntegrationInstallTests(unittest.TestCase):
         data['files']['skill_dir']['scripts/ct_external.py'] = hashlib.sha256(old).hexdigest()
         manifest.write_text(json.dumps(data), encoding='utf-8')
         old_manifest = manifest.read_bytes()
-        old_policy = paths['state_file'].read_bytes()
+        old_policy = b'legacy policy bytes'
+        paths['state_file'].write_bytes(old_policy)
         rules = paths['global_rules_file']
-        rules.write_bytes(b'user prefix\n' + rules.read_bytes() + b'user suffix\n')
+        rules.write_bytes(b'user prefix\n' + ct_rules.START.encode() + b'\nlegacy\n'
+                          + ct_rules.END.encode() + b'\nuser suffix\n')
         old_rules = rules.read_bytes()
         write = ct_install.atomic_write
 
@@ -284,42 +284,74 @@ class IntegrationInstallTests(unittest.TestCase):
             with self.assertRaises(Interrupted):
                 self.install('codex')
         self.assertFalse(legacy.exists())
+        self.assertEqual(rules.read_bytes(), b'user prefix\n\nuser suffix\n')
         report = self.recover()
         self.assertIn(legacy.as_posix(), report['restored'])
+        self.assertIn(rules.as_posix(), report['restored'])
         self.assertEqual(legacy.read_bytes(), old)
         self.assertEqual(manifest.read_bytes(), old_manifest)
         self.assertEqual(paths['state_file'].read_bytes(), old_policy)
         self.assertEqual(rules.read_bytes(), old_rules)
 
-    def test_recover_restores_default_if_interrupted_after_policy_publication(self):
+    def test_recover_honors_old_journal_with_opaque_state_target(self):
         paths = self.paths('codex')
-        self.install('codex', default='off')
-        state_path = paths['state_file']
-        original = state_path.read_bytes()
+        state = paths['state_file']
+        original, published = b'old policy bytes', b'new policy bytes'
+        backup = paths['backup_root'] / 'legacy/state/state.json'
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(original)
+        state.write_bytes(published)
+        journal = {'schema_version': 1, 'operation': 'install', 'platform': 'codex', 'scope': 'user',
+                   'state_path': state.resolve().as_posix(),
+                   'install_lock': paths['lock_file'].resolve().as_posix(), 'created_dirs': [],
+                   'targets': [{'path': state.as_posix(), 'existed': True, 'backup': backup.as_posix(),
+                                'backup_sha256': hashlib.sha256(original).hexdigest(),
+                                'new_sha256': hashlib.sha256(published).hexdigest()}]}
+        paths['journal_file'].write_text(json.dumps(journal), encoding='utf-8')
+        self.assertIn(state.as_posix(), self.recover()['restored'])
+        self.assertEqual(state.read_bytes(), original)
 
-        class Interrupted(BaseException):
-            pass
+    def test_legacy_uninstall_honors_manifest_rule_ownership(self):
+        for created in (True, False):
+            with self.subTest(created=created):
+                self.fresh_home(str(created))
+                paths = self.paths('codex')
+                self.install('codex')
+                rules = paths['global_rules_file']
+                manifest_path = paths['skill_dir'] / ct_install.MANIFEST_NAME
+                manifest = json.loads(manifest_path.read_bytes())
+                manifest.update(rules_file=rules.as_posix(), rules_file_created=created)
+                manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+                prefix = b'' if created else b'original\n\n'
+                rules.write_bytes(prefix + ct_rules.START.encode() + b'\nlegacy\n' + ct_rules.END.encode() + b'\n')
+                self.assertTrue(self.uninstall('codex')['rules_removed'])
+                if created:
+                    self.assertFalse(rules.exists())
+                else:
+                    self.assertEqual(rules.read_bytes(), b'original\n')
 
-        write_target = ct_install.atomic_write
-        save_state = ct_policy.save_state
+    def test_failed_publication_rolls_back_rules_and_manifest(self):
+        self.install('codex')
+        paths = self.paths('codex')
+        rules = paths['global_rules_file']
+        original = ct_rules.START.encode() + b'\nlegacy\n' + ct_rules.END.encode() + b'\r\nmine'
+        rules.write_bytes(original)
+        manifest = paths['skill_dir'] / ct_install.MANIFEST_NAME
+        before = manifest.read_bytes()
+        write = ct_install.atomic_write
 
-        def interrupt_write(path, data):
-            write_target(path, data)
-            if Path(path) == state_path:
-                raise Interrupted
+        def fail_manifest(path, data):
+            if path == manifest:
+                self.assertEqual(rules.read_bytes(), b'\r\nmine')
+                raise OSError('fixture manifest publication failure')
+            write(path, data)
 
-        def interrupt_save(path, state):
-            save_state(path, state)
-            if Path(path) == state_path:
-                raise Interrupted
-
-        with mock.patch.object(ct_install, 'atomic_write', side_effect=interrupt_write), \
-                mock.patch.object(ct_policy, 'save_state', side_effect=interrupt_save):
-            with self.assertRaises(Interrupted):
-                self.install('codex', default='on')
-        self.assertEqual(ct_policy.load_state(state_path)['global_policy'], 'ON')
-        self.assertIn(state_path.as_posix(), self.recover()['restored'])
-        self.assertEqual(state_path.read_bytes(), original)
+        with mock.patch.object(ct_install, 'atomic_write', side_effect=fail_manifest):
+            with self.assertRaisesRegex(ct_install.InstallRolledBack, 'fixture manifest'):
+                self.install('codex')
+        self.assertEqual(rules.read_bytes(), original)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.assertFalse(paths['journal_file'].exists())
 
 
 if __name__ == '__main__':

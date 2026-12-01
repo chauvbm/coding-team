@@ -8,7 +8,7 @@ Choose Spec + Plan when the work benefits from settling what must be delivered b
 
 ## Enter early and retain ownership
 
-Select coding-team before drafting or presenting a formal artifact for complex work, including when adopting one. Check eligibility first. Explicit user instructions, OFF, SOLO and missing capabilities retain their meaning. Record any actual exception and its scope. A request to implement an already approved design authorizes its agreed scope.
+Select coding-team before drafting or presenting a formal artifact for complex work, including when adopting one. Confirm the skill and required tools are available in the session. Follow explicit user instructions and the selected mode, including SOLO. Record any exception and its scope. A request to implement an already approved design authorizes its agreed scope.
 
 Coding-team owns this lifecycle through implementation and integrated verification. Leader personally writes and revises both Spec and Plan. Other agents supply research, technical options, findings and independent review. When using brainstorming or writing-plans as drafting techniques, use this lifecycle's approval and ownership rules even if a template calls for a user sign-off or SDD. Follow existing ownership and handoff rules if another orchestrator already owns active work. Explicit user choice takes precedence.
 
@@ -65,7 +65,7 @@ For imported or previously approved artifacts, inspect the existing evidence fir
 
 Keep a compact Leader-owned planning record with the work, outside public source when it contains private conversation references. Simple direct/checklist tasks need no planning record. For this lifecycle, persist enough information to resume safely:
 
-- Assessment and reason for choosing the artifacts, orchestrator, eligibility and any explicit user exceptions.
+- Assessment and reason for choosing the artifacts and orchestrator, available tools and any explicit user exceptions.
 - Original request and user decisions or their retrievable references.
 - Spec and Plan paths, versions and content identities, with the Plan's approved Spec dependency.
 - Authors, selected reviewers, scope and selection rationale for each artifact.

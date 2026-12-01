@@ -1,6 +1,5 @@
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -20,13 +19,6 @@ class StorageTests(unittest.TestCase):
         self.addCleanup(self.fixture.cleanup)
         self.root = Path(self.fixture.name)
         self.state = self.root / 'custom state' / 'policy.json'
-
-    def test_shell_argument_quotes_metacharacters_for_both_shells(self):
-        value = 'space apostrophe\' "double" $(echo substituted); & | >'
-        with mock.patch.object(ct_storage.os, 'name', 'nt'):
-            self.assertEqual(ct_storage.shell_argument(value), "'" + value.replace("'", "''") + "'")
-        with mock.patch.object(ct_storage.os, 'name', 'posix'):
-            self.assertEqual(shlex.split(ct_storage.shell_argument(value)), [value])
 
     def test_atomic_replace_failure_preserves_original_and_cleans_temp(self):
         ct_storage.atomic_write(self.state, b'original')

@@ -10,7 +10,7 @@ L0 needs no formal plan. L1 usually needs a checklist and is handled by the Lead
 
 ## Delegation selection
 
-Check current eligibility with `scripts/coding_team.py status` before coding-team delegation, and claim the task with `orchestrator claim` when coding-team orchestrates it. ON only permits proportionate use; OFF does not waive existing gates or budgets. Sole control commands update/report policy without dispatching pending work.
+Confirm the required skills and agent tools are available in the current session. Use `orchestrator claim` when Coding Team owns coordination for the task. A standalone chat control ends after reporting or changing the requested setting.
 
 - Use `ct-architect` for uncertain architecture, interfaces or root cause.
 - Use `ct-developer` for a bounded implementation, or feasibility review before substantial work; name a `focus` for a specific expertise.

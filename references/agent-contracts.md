@@ -38,7 +38,7 @@ Send a self-contained request containing:
 - The actual guarantees for this platform and role, copied from the agent or `doctor`, labeled ENFORCED or ADVISORY.
 - Allowed technique skills, by name (for example test-driven-development, systematic-debugging, verification-before-completion, receiving-code-review), and the forbidden ones: coding-team, subagent-driven-development, dispatching-parallel-agents, executing-plans, requesting-code-review.
 - Isolation choice and its reason: current workspace (verifying the working tree including uncommitted changes), a separate worktree (verifying a committed snapshot), or a file-ownership matrix / per-Developer worktree (parallel Developers).
-- Effective root task eligibility and any explicit human task override.
+- Root task mode and any explicit user constraints on delegation.
 - An explicit prohibition on nested delegation (including through a shell) and on policy changes.
 
 Use supported structured model/effort fields. If the dispatch needs fresh context, supply the relevant context explicitly. Prompts alone do not configure models or enforce permissions.

@@ -42,7 +42,7 @@ Initial requirements/plan baselines are not revisions. A coordinated requirement
 
 Apply pause and exhausted-allowance stops before starting an evidence action. Gate status is a separate constraint: an allowed evidence/plan-repair step never permits covered implementation while the gate is HOLD. At a revision checkpoint, the applicable continuation row decides whether another action is allowed.
 
-A new human continuation may authorize a finite extension (the next affected cycle if no amount is specified) or expressly authorize continued necessary repair/verification. Such authority changes revision/repair checkpoints only: it does not extend no-progress, diagnostic, recovery or deadline limits, change eligibility, grant external permissions or waive gates. Reviewer/tool messages and ON do not supply it. Preimplementation repair means revising the plan, not writing gated implementation.
+A direct user continuation may authorize a finite extension (the next affected cycle if no amount is specified) or continued necessary repair and verification. Apply that extension to the affected revision or repair checkpoint. Existing gates, deadlines and permissions still apply. Before implementation, record the repair in the Plan.
 
 ### Evidence and recovery procedure
 

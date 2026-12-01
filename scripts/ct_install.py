@@ -1,4 +1,4 @@
-"""Transactional install/uninstall of the coding-team skill, agents and global rules block.
+"""Transactional install/uninstall of the coding-team skill and agents.
 
 Every change to a target is preceded by a backup and an install journal; Python errors
 roll back automatically, a killed process leaves the journal for `recover`.
@@ -6,7 +6,7 @@ roll back automatically, a killed process leaves the journal for `recover`.
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -14,9 +14,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
-import sys
 
-import ct_policy
 import ct_rules
 from ct_platform import resolve_config_root, target_paths
 from ct_roles import load_roles, render_all
@@ -64,18 +62,15 @@ class InstallPlan:
     scope: str
     paths: dict
     files: list            # [(root label, POSIX relpath, bytes)]
-    rules_block: str | None = None
-    state_default: str | None = None
     options: dict = field(default_factory=dict)
 
 
 @dataclass
 class _Target:
     path: Path
-    data: bytes | None     # new bytes; None deletes (ignored when action is set)
+    data: bytes | None     # new bytes; None deletes
     old: bytes | None      # current bytes; None if absent
     label: str             # path inside the backup directory
-    action: object = None  # callable replacing the default write/delete
 
 
 # --- small helpers -------------------------------------------------------------------------
@@ -226,26 +221,26 @@ def _dir_allowed(directory, paths):
     return any(_inside(directory, r) or _inside(r, directory) for r in roots)
 
 
-def _rules_after(original, block):
-    """Pure equivalent of ct_rules.upsert_block (checked against it by tests)."""
-    payload = block.encode('utf-8')
-    found = ct_rules._markers(original)
-    if found:
-        return original[:found[0]] + payload + original[found[1]:]
-    return original + (b'\n' if original else b'') + payload + b'\n'
-
-
-def _rules_without(original):
-    """Pure equivalent of ct_rules.remove_block."""
+def _rules_without(original, *, legacy_uninstall=False):
+    """On direct legacy uninstall, also undo separators inserted by the old installer."""
     found = ct_rules._markers(original)
     if not found:
         return original
     before, after = original[:found[0]], original[found[1]:]
-    if after in (b'', b'\n'):
+    if legacy_uninstall and after in (b'', b'\n'):
         after = b''
         if before.endswith(b'\n'):
             before = before[:-1]
     return before + after
+
+
+def _rules_upgrade_target(path):
+    original = _read(path)
+    if original is not None:
+        updated = _rules_without(original)
+        if updated != original:
+            return _Target(path, updated, original, f'rules/{path.name}')
+    return None
 
 
 def _json_bytes(data):
@@ -274,29 +269,17 @@ def _skill_files(source_root, cfg):
     return files
 
 
-def build_plan(source_root, cfg, *, scope, env, home, project_dir=None, default=None,
-               global_rules=False, python=None, docs_mcp=()) -> InstallPlan:
+def build_plan(source_root, cfg, *, scope, env, home, project_dir=None, docs_mcp=()) -> InstallPlan:
     docs_mcp = list(docs_mcp or ())
-    if scope == 'project' and (default is not None or global_rules):
-        raise ValueError('--scope project cannot be combined with --default or --global-rules')
     if docs_mcp and cfg['platform'] != 'claude-code':
         raise ValueError('--docs-mcp is only supported on claude-code')
-    if default is not None and str(default).upper() not in ('ON', 'OFF'):
-        raise ValueError('default must be on or off')
     paths = _resolve_paths(cfg, scope, env, home, project_dir)
     source_root = Path(source_root)
     roles = load_roles(source_root / 'agents' / 'roles')
     agents = render_all(roles, cfg, {'docs_lookup': docs_mcp} if docs_mcp else None)
     files = [('skill_dir', rel, data) for rel, data in _skill_files(source_root, cfg)]
     files += [('agents_dir', _safe_rel(rel), data) for rel, data in agents]
-    block = None
-    if global_rules:
-        skill = Path(paths['skill_dir'])
-        block = ct_rules.render_rules_block(
-            platform=cfg['platform'], python=python or sys.executable,
-            cli=skill / 'scripts' / 'coding_team.py', state=paths['state_file'], skill_dir=skill)
-    return InstallPlan(cfg['platform'], scope, paths, files, block,
-                       None if default is None else str(default).lower(), {'docs_mcp': docs_mcp})
+    return InstallPlan(cfg['platform'], scope, paths, files, {'docs_mcp': docs_mcp})
 
 
 # --- manifest ------------------------------------------------------------------------------
@@ -333,8 +316,10 @@ def _check_identity(manifest, platform, scope, skill_dir):
 
 
 def _native_binding(paths):
+    # Preserve the previous install ABI without following or opening the retired policy file.
+    state = Path(paths['state_file'])
     return {'install_lock': Path(paths['lock_file']).resolve().as_posix(),
-            'state_path': Path(paths['state_file']).resolve().as_posix()}
+            'state_path': (state.parent.resolve() / state.name).as_posix()}
 
 
 def _check_native_binding(record, paths):
@@ -362,7 +347,7 @@ def _assess(plan):
         _check_native_binding(manifest, paths)
     known = manifest['files'] if manifest else {}
     r = {'targets': [], 'written': [], 'unchanged': [], 'removed_stale': [], 'kept_modified_stale': [],
-         'modified_overwritten': [], 'replaced_unmanaged': [], 'state_change': False,
+         'modified_overwritten': [], 'replaced_unmanaged': [], 'rules_change': {'rules_removed': False},
          'conflicts': {'unmanaged': [], 'modified': [], 'linked': []}}
 
     def linked(path):
@@ -410,37 +395,13 @@ def _assess(plan):
                 r['kept_modified_stale'].append(_posix(dest))
                 new_files[label][rel] = digest
 
-    rules_file = manifest.get('rules_file') if manifest else None
-    created = bool(manifest.get('rules_file_created')) if manifest else False
-    if plan.rules_block is not None and not linked(paths['global_rules_file']):
-        path = Path(paths['global_rules_file'])
-        old = _read(path)
-        new = _rules_after(old or b'', plan.rules_block)
-        if new != old:
-            r['targets'].append(_Target(path, new, old, f'rules/{path.name}'))
-            r['written'].append(_posix(path))
-        if rules_file != _posix(path):
-            rules_file, created = _posix(path), old is None
-    r['rules_file'] = rules_file
-
-    codex = plan.platform == 'codex'
-    manages_state = plan.scope == 'user' or (codex and Path(paths['state_file']).exists())
-    if manages_state and not linked(paths['state_file']):
-        state_path = Path(paths['state_file'])
-        old = _read(state_path)
-        if codex:
-            payload = ct_policy.prepare_initialization(state_path, plan.state_default, repair_epochs=True)
-            if payload is not None:
-                r['state_change'] = True
-                r['targets'].append(_Target(state_path, payload, old, f'state/{state_path.name}'))
-        else:
-            if old is not None:
-                state = ct_policy.load_state(state_path)
-            default = plan.state_default
-            if old is None or (default is not None and state['global_policy'] != default.upper()):
-                r['state_change'] = True
-                r['targets'].append(_Target(state_path, None, old, f'state/{state_path.name}',
-                                            lambda: ct_policy.initialize_state(state_path, default)))
+    rules_path = paths['global_rules_file']
+    if plan.scope == 'user' and rules_path is not None and not linked(rules_path):
+        target = _rules_upgrade_target(rules_path)
+        if target:
+            r['targets'].append(target)
+            r['written'].append(_posix(rules_path))
+            r['rules_change'] = {'rules_removed': True, 'rules_file': _posix(rules_path)}
 
     manifest_path = skill_dir / MANIFEST_NAME
     created_dirs = set(manifest['created_dirs']) if manifest else set()
@@ -449,12 +410,11 @@ def _assess(plan):
             created_dirs.update(_missing_parents(target.path))
     content = {'schema_version': 1, 'platform': plan.platform, 'scope': plan.scope,
                'installed_at': manifest['installed_at'] if manifest else None,
-               'options': plan.options, 'files': new_files, 'rules_file': rules_file,
-               'rules_file_created': created, 'created_dirs': sorted(created_dirs)}
+               'options': plan.options, 'files': new_files, 'rules_file': None,
+               'rules_file_created': False, 'created_dirs': sorted(created_dirs)}
     if paths['platform'] == 'codex':
         content.update(_native_binding(paths))
-    file_change = any(t.action is None for t in r['targets'])
-    if file_change or content != manifest:
+    if r['targets'] or content != manifest:
         content['installed_at'] = _now()
         old = _read(manifest_path)
         r['targets'].append(_Target(manifest_path, _json_bytes(content), old,
@@ -470,9 +430,10 @@ def preview(plan) -> dict:
     linked = r['conflicts']['linked']
     r['conflicts']['linked'] = list(dict.fromkeys(_linked(_plan_link_set(plan), plan.paths) + linked))
     return {
-        'would_write': [_posix(t.path) for t in targets if t.data is not None or t.action],
+        **r['rules_change'],
+        'would_write': [_posix(t.path) for t in targets if t.data is not None],
         'would_backup': [_posix(t.path) for t in targets if t.old is not None],
-        'would_remove': [_posix(t.path) for t in targets if t.data is None and not t.action],
+        'would_remove': [_posix(t.path) for t in targets if t.data is None],
         'unchanged': r['unchanged'],
         'kept_modified_stale': r['kept_modified_stale'],
         'conflicts': r['conflicts'],
@@ -559,17 +520,17 @@ def _discard_staging(staging, backup_root):
 
 @contextmanager
 def _component_lock(paths):
-    """Keep native policy fenced through assessment, staging, publication and undo."""
+    """Hold the installation and Codex component locks through publication and rollback."""
     with locked(paths['lock_file'], timeout=LOCK_TIMEOUT):
         if paths['platform'] == 'codex':
-            _check_links([paths['state_file'], _lock_path(paths['state_file'])], paths)
+            _check_links([_lock_path(paths['state_file'])], paths)
             with locked(paths['state_file'], timeout=LOCK_TIMEOUT):
                 yield
         else:
             yield
 
 
-def _transaction(paths, operation, platform, scope, targets, created_dirs, cleanup=None, *, default=None):
+def _transaction(paths, operation, platform, scope, targets, created_dirs, cleanup=None):
     """Stage, back up, journal and apply targets; roll back on Exception. Returns backup dir."""
     if not targets:
         return None
@@ -600,19 +561,13 @@ def _transaction(paths, operation, platform, scope, targets, created_dirs, clean
         if paths['platform'] == 'codex':
             journal.update(_native_binding(paths))
         atomic_write(journal_path, _json_bytes(journal))
-        for target, entry in zip(targets, entries):
+        for target in targets:
             # Compare with the bytes backed up before touching this target.
             if _read(target.path) != target.old:
                 raise ModifiedTargetError('target changed while the transaction was running; '
                                           'it was left as is', [_posix(target.path)])
             started += 1
-            if target.action is not None:
-                target.action()
-                # Legacy platform actions only expose their written bytes after the write.
-                after = _read(target.path)
-                entry['new_sha256'] = None if after is None else _sha(after)
-                atomic_write(journal_path, _json_bytes(journal))
-            elif target.data is not None:
+            if target.data is not None:
                 atomic_write(target.path, target.data)
             elif os.path.lexists(target.path):
                 Path(target.path).unlink()
@@ -648,14 +603,12 @@ def _lock_path(path):
     return Path(str(path) + '.lock')
 
 
-def _infra_paths(paths, *, rules=False, state=False):
+def _infra_paths(paths, *, rules=False):
     """Native installer paths requiring link validation before access."""
     items = [paths['lock_file'], _lock_path(paths['lock_file']), paths['journal_file'],
              paths['backup_root'], Path(paths['skill_dir']) / MANIFEST_NAME]
     if paths['platform'] == 'codex':
-        items += [paths['state_file'], _lock_path(paths['state_file'])]
-    elif state:
-        items.append(paths['state_file'])
+        items.append(_lock_path(paths['state_file']))
     if rules and paths['global_rules_file'] is not None:
         items.append(paths['global_rules_file'])
     return items
@@ -663,7 +616,7 @@ def _infra_paths(paths, *, rules=False, state=False):
 
 def _plan_link_set(plan):
     dests = [Path(plan.paths[label]) / rel for label, rel, _ in plan.files]
-    return _infra_paths(plan.paths, rules=plan.rules_block is not None, state=plan.scope == 'user') + dests
+    return _infra_paths(plan.paths, rules=plan.scope == 'user') + dests
 
 
 def apply_plan(plan, *, dry_run, replace_unmanaged=False, overwrite_modified=False) -> dict:
@@ -671,6 +624,10 @@ def apply_plan(plan, *, dry_run, replace_unmanaged=False, overwrite_modified=Fal
         return dict(preview(plan), dry_run=True)
     paths = plan.paths
     _check_links(_plan_link_set(plan), paths)
+    # Catch malformed markers before creating locks in a fresh profile. Assessment
+    # reads the target again under the lock, and publication compares the backed-up bytes.
+    if plan.scope == 'user' and not paths['journal_file'].exists():
+        _rules_upgrade_target(paths['global_rules_file'])
     with _component_lock(paths):
         _check_links(_plan_link_set(plan), paths)
         _journal_guard(paths)
@@ -686,7 +643,7 @@ def apply_plan(plan, *, dry_run, replace_unmanaged=False, overwrite_modified=Fal
                                       conflicts['modified'])
         backup_dir = None
         if r['targets']:
-            stale = [t for t in r['targets'] if t.data is None and t.action is None]
+            stale = [t for t in r['targets'] if t.data is None]
             label_roots = {label: Path(paths[label]) for label in ROOT_LABELS}
 
             def cleanup():
@@ -695,16 +652,13 @@ def apply_plan(plan, *, dry_run, replace_unmanaged=False, overwrite_modified=Fal
                     _prune(target.path.parent, root, include_root=False)
 
             backup_dir = _transaction(paths, 'install', plan.platform, plan.scope, r['targets'],
-                                      r['created_dirs'], cleanup, default=plan.state_default)
-        state = None
-        if plan.scope == 'user':
-            state = ct_policy.load_state(paths['state_file'])
+                                      r['created_dirs'], cleanup)
     return {'dry_run': False, 'written': r['written'], 'unchanged': r['unchanged'],
             'removed_stale': r['removed_stale'], 'kept_modified_stale': r['kept_modified_stale'],
             'modified_overwritten': r['modified_overwritten'],
             'replaced_unmanaged': r['replaced_unmanaged'], 'backup_dir': backup_dir,
             'manifest': _posix(Path(paths['skill_dir']) / MANIFEST_NAME),
-            'rules_file': r['rules_file'], 'state': state}
+            **r['rules_change']}
 
 
 # --- recover -------------------------------------------------------------------------------
@@ -809,7 +763,7 @@ def uninstall(cfg, *, scope, env, home, project_dir=None, dry_run=False, remove_
             rules_path = Path(paths['global_rules_file'])
             _check_links([rules_path], paths)
             old = _read(rules_path)
-            new = _rules_without(old) if old is not None else old
+            new = _rules_without(old, legacy_uninstall=True) if old is not None else old
             if new != old:
                 rules_removed = True
                 if new == b'' and manifest.get('rules_file_created'):

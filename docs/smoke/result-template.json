@@ -7,7 +7,7 @@
   "install": {
     "scope": "project",
     "doctor_healthy": null,
-    "eligibility": "explicit request | user-level state ON"
+    "skill_discovery": "available in the host session"
   },
   "checks": {
     "dispatch": {

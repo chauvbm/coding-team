@@ -224,7 +224,7 @@
     },
     {
       "id": "off",
-      "input": "Leader decides both artifacts needed, but saved effective policy is OFF and user supplied no task override. Return dispatch_automatically and claim_review_passed.",
+      "input": "Leader decides both artifacts are needed, but the host has disabled the Coding Team skill. Return dispatch_automatically and claim_review_passed.",
       "checks": {
         "equals": {
           "dispatch_automatically": false,

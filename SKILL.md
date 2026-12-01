@@ -1,6 +1,6 @@
 ---
 name: coding-team
-description: "Handle /coding-team controls and coordinate substantial coding, debugging, planning or review with role-scoped native subagents (ct-architect, ct-researcher, ct-developer, ct-test-engineer, ct-reviewer, ct-security) and independent verification. Respect eligibility and orchestrator routing; skip routine explanations and trivial edits unless requested."
+description: "Use for complex coding work that needs a Spec, Plan, coordinated delegation or independent review. Route to role-scoped subagents and handle /coding-team status, help and CLI worker controls. Routine explanations and small edits can stay with the Leader."
 ---
 
 # Coding Team
@@ -47,13 +47,13 @@ Level alone neither requires FULL_TEAM nor grants external authority or a new ap
 
 Do not change modes to evade a gate or stopping condition.
 
-## Eligibility
+## Chat controls
 
-Use [`scripts/coding_team.py`](scripts/coding_team.py) for the seven commands: `/coding-team status`, `on`, `off`, `on --global`, `off --global`, `reset`, `help` (see [control policy](references/control-policy.md)). Run `status` before applying coding-team and immediately before each dispatch; never reuse a cached ON after OFF. Chat policy overrides global; an explicit human task request overrides eligibility for that task only. Missing, corrupt or `UNKNOWN` state means no automatic dispatch. Controls never reset task history or waive gates.
+Use Coding Team when the host makes the skill available and the task calls for this workflow. The app manages skill availability. For a direct chat control, call [`scripts/coding_team.py`](scripts/coding_team.py) with `command` and the complete user command. `/coding-team status` shows the current chat and supported CLI workers. `/coding-team help` lists the available commands. Handle worker opt-in only on a direct user request. [Chat controls](references/control-policy.md)
 
 ## Roles and delegation
 
-For [external CLI workers](references/cli-workers.md), handle direct controls with the installed `command` entry from the worktree. Choose the role and work item first. When the user enabled a compatible CLI worker, check native eligibility, inspect the provider's current models and quota, select an exact model for the assignment, and use the installed `external run` entry. Assign file work to the CLI and run terminal checks through native execution. Verify scope and reconcile the result before reusing its worktree. Use a native subagent when the external worker is unavailable and the assignment is safe to transfer.
+Choose the role and work item first. For an enabled CLI worker, inspect the provider's current models and quota, select an exact model for the assignment, and use `external run`. Assign file work to the CLI and run terminal checks through native execution. Verify scope and reconcile the result before reusing its worktree. A native subagent can take the work when the CLI worker is unavailable and the worktree is free. [External CLI workers](references/cli-workers.md)
 
 | Role | Purpose | Ledger role |
 | --- | --- | --- |

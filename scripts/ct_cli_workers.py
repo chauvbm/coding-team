@@ -16,7 +16,6 @@ import re
 import sqlite3
 import subprocess
 
-import ct_policy
 import ct_roles
 import ct_storage
 from ct_cli_process import job_is_stopped, new_job_identity, start as process_start
@@ -24,6 +23,7 @@ from ct_platform import chat_id_from_env, target_paths
 from ct_cli_worker_state import StateError, Store
 
 PROVIDERS = ('agy', 'claude', 'codex')
+COMMAND_PREFIXES = ('/coding-team', '$coding-team')
 _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', re.ASCII)
 _MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}', re.ASCII)
 _DEVICE_NAME = re.compile(r'(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])',
@@ -78,7 +78,7 @@ def parse_command(text):
     if not isinstance(text, str) or '\n' in text.strip() or '\r' in text.strip():
         return None
     words = text.strip().lower().split()
-    if len(words) == 3 and words[0] in ct_policy.PREFIXES and words[1] in PROVIDERS and words[2] in ('on', 'off'):
+    if len(words) == 3 and words[0] in COMMAND_PREFIXES and words[1] in PROVIDERS and words[2] in ('on', 'off'):
         return words[1], words[2]
     return None
 
@@ -138,41 +138,25 @@ def _workspace_key(path):
     return os.path.normcase(str(path.resolve())).replace('\\', '/')
 
 
-def _context(cfg, env, home, provider, *, chat_id=None, state_path=None):
+def _context(cfg, env, home, provider):
     adapter = adapter_for(cfg['platform'], provider)
     trusted = chat_id_from_env(cfg, env)
     if trusted is None or len(trusted) > 256 or any(ord(char) < 32 for char in trusted):
         raise CliWorkerError('TRUSTED_CHAT_REQUIRED')
-    if chat_id is not None and chat_id != trusted:
-        raise CliWorkerError('CHAT_OVERRIDE')
-    state = Path(cfg.get('_cli_state_path') or target_paths(cfg, 'user', env, home, None)['state_file']).absolute()
-    if state_path is not None and Path(state_path).absolute() != state:
-        raise CliWorkerError('STATE_OVERRIDE')
-    ct_storage.reject_links(state, Path(state.anchor))
+    # Preserve the installed lock name and SQLite location used by older workers.
+    lock_base = target_paths(cfg, 'user', env, home, None)['state_file'].absolute()
+    ct_storage.reject_links(lock_base.with_name(lock_base.name + '.lock'), Path(lock_base.anchor))
     workspace = current_workspace()
     owner = (cfg['platform'], trusted, _workspace_key(workspace), provider)
-    return adapter, state, workspace, owner, Store(state)
-
-
-def _native(state, chat):
-    try:
-        stamp = ct_policy.policy_stamp(state, chat)
-        # Legacy native states lack epochs. Exact bytes fence their OFF/ON too.
-        digest = hashlib.sha256(state.read_bytes()).hexdigest()
-    except (ValueError, OSError):
-        raise CliWorkerError('NATIVE_POLICY_UNAVAILABLE') from None
-    if stamp.effective != 'ON':
-        raise CliWorkerError('NATIVE_POLICY_OFF')
-    return stamp, digest
+    return adapter, lock_base, workspace, owner, Store(lock_base)
 
 
 @_boundary
-def control(cfg, env, home, provider, action, *, chat_id=None, state_path=None):
+def control(cfg, env, home, provider, action):
     if action not in ('on', 'off'):
         raise CliWorkerError('INVALID_ACTION')
-    adapter, state, workspace, owner, store = _context(cfg, env, home, provider, chat_id=chat_id, state_path=state_path)
-    # Native OFF remains available; activating CLI never changes native policy.
-    with ct_storage.locked(state):
+    _, lock_base, workspace, owner, store = _context(cfg, env, home, provider)
+    with ct_storage.locked(lock_base):
         with store.transaction() as connection:
             result = store.set_activation(connection, owner, action == 'on')
     return dict(result, provider=provider, workspace=str(workspace), platform=owner[0], chat_id=owner[1])
@@ -180,7 +164,7 @@ def control(cfg, env, home, provider, action, *, chat_id=None, state_path=None):
 
 @_boundary
 def status(cfg, env, home):
-    adapter, state, workspace, owner, store = _context(cfg, env, home, 'agy')
+    adapter, _, workspace, owner, store = _context(cfg, env, home, 'agy')
     with store.transaction(create=False) as connection:
         result = dict(store.activation(connection, owner), active_runs=store.active_count(connection, owner),
                       workspace_busy=store.workspace_busy(connection, owner[2]),
@@ -339,10 +323,9 @@ def _checked_result(raw, payload, conversation):
     return result
 
 
-def _run(cfg, env, home, adapter, state, workspace, owner, store, raw, source_root):
+def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_root):
     payload, role, caps = _assignment(raw, source_root)
-    with ct_storage.locked(state):
-        stamp = _native(state, owner[1])
+    with ct_storage.locked(lock_base):
         with store.transaction(create=False) as connection:
             initial = store.activation(connection, owner)
             if not initial['enabled']:
@@ -377,9 +360,7 @@ def _run(cfg, env, home, adapter, state, workspace, owner, store, raw, source_ro
     try:
         with ct_storage.locked(store.run_lock(run_id)):
             try:
-                with ct_storage.locked(state):
-                    if _native(state, owner[1]) != stamp:
-                        raise CliWorkerError('NATIVE_POLICY_CHANGED')
+                with ct_storage.locked(lock_base):
                     with store.transaction() as connection:
                         current = store.activation(connection, owner)
                         if not current['enabled'] or current['epoch'] != initial['epoch']:
@@ -393,7 +374,7 @@ def _run(cfg, env, home, adapter, state, workspace, owner, store, raw, source_ro
                                       'exclusive': True, 'job_identity': job_identity})
                         # Commit or connection close can fail after the row is durable.
                         reservation_written = True
-                    # Reservation commits before child creation. Native OFF cannot pass until started.
+                    # Reservation commits before child creation. Agy OFF uses the same lock.
                     try:
                         handle = process_start(invocation, job_identity=job_identity)
                     except BaseException as exc:
@@ -521,16 +502,15 @@ def _ack(store, workspace, owner, payload):
 
 @_boundary
 def execute(cfg, env, home, provider, operation, payload, source_root):
-    adapter, state, workspace, owner, store = _context(cfg, env, home, provider)
+    adapter, lock_base, workspace, owner, store = _context(cfg, env, home, provider)
     if operation == 'ack':
         return _ack(store, workspace, owner, payload)
     if operation == 'run':
-        return _run(cfg, env, home, adapter, state, workspace, owner, store, payload, source_root)
+        return _run(env, home, adapter, lock_base, workspace, owner, store, payload, source_root)
     if operation == 'inspect':
         if payload not in (None, {}):
             raise CliWorkerError('INVALID_PAYLOAD')
-        with ct_storage.locked(state):
-            _native(state, owner[1])
+        with ct_storage.locked(lock_base):
             with store.transaction(create=False) as connection:
                 if not store.activation(connection, owner)['enabled']:
                     raise CliWorkerError('WORKER_OFF')

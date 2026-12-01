@@ -1,4 +1,4 @@
-"""Unified coding-team CLI for installation, policy, orchestration and external workers.
+"""Unified coding-team CLI for installation, chat controls, orchestration and external workers.
 Every invocation prints exactly one JSON object.
 
 Exit codes: 0 success or healthy; 1 valid but negative (doctor found problems,
@@ -25,13 +25,12 @@ import os  # noqa: E402
 import re  # noqa: E402
 import stat  # noqa: E402
 
+import ct_cli_workers  # noqa: E402
 import ct_install  # noqa: E402
 import ct_orchestration  # noqa: E402
-import ct_policy  # noqa: E402
 import ct_rules  # noqa: E402  (read-only marker parsing; writes go through ct_install)
 from ct_platform import (PLATFORMS, chat_id_from_env, detect_platform, load_platform,  # noqa: E402
-                         read_json_unique, resolve_config_root, resolve_tier, target_paths,
-                         validate_platform)
+                         read_json_unique, resolve_tier, validate_platform)
 from ct_roles import guarantees, load_roles, render_agent  # noqa: E402
 
 SOURCE_ROOT = SCRIPT_DIR.parent
@@ -39,6 +38,7 @@ DESCRIPTION = 'Unified coding-team CLI; prints exactly one JSON object.'
 SUPERPOWERS_SKILL = ('skills', 'subagent-driven-development', 'SKILL.md')
 SEARCH_DEPTH = 12
 _MODEL_LINE = re.compile(r'^model\s*[:=]\s*"?([^"\n]*?)"?\s*$')
+_RETIRED_CONTROLS = {'on', 'off', 'on --global', 'off --global', 'reset'}
 
 
 class CliError(Exception):
@@ -193,6 +193,8 @@ def _rules_status(paths):
     if rules_file is None:
         return 'not_applicable'
     try:
+        if ct_install._linked([rules_file], paths):
+            return 'invalid'
         data = Path(rules_file).read_bytes()
     except FileNotFoundError:
         return 'absent'
@@ -205,10 +207,19 @@ def _rules_status(paths):
     return 'present' if found else 'absent'
 
 
+def _external_status(cfg, env, home):
+    if cfg['platform'] != 'codex':
+        return {}
+    try:
+        return ct_cli_workers.status(cfg, env, home)
+    except ct_cli_workers.CliWorkerError as error:
+        return error.as_dict()
+
+
 def doctor(cfg, *, scope, env, home, project_dir) -> dict:
     """Read-only health report of an installation. Never calls the runtime."""
-    paths = target_paths(cfg, scope, env, home, project_dir)
-    config_root = resolve_config_root(cfg, env, Path(home))
+    paths = ct_install._resolve_paths(cfg, scope, env, home, project_dir)
+    config_root = paths['config_root']
     skill_dir = Path(paths['skill_dir'])
     report = {'platform': cfg['platform'], 'scope': scope,
               'manifest_path': (skill_dir / ct_install.MANIFEST_NAME).as_posix(), 'manifest_error': None}
@@ -268,18 +279,7 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
     report['force_model_env_active'] = [key for key in cfg['force_model_env']
                                         if isinstance(env.get(key), str) and env[key].strip()]
 
-    report['state_path'] = Path(paths['state_file']).as_posix()
-    report['state_error'] = None
-    try:
-        ct_policy.load_state(paths['state_file'])
-        report['state'] = 'ok'
-    except FileNotFoundError:
-        report['state'] = 'missing'
-    except (OSError, ValueError) as error:
-        report['state'], report['state_error'] = 'invalid', str(error)
-
     report['rules_block'] = _rules_status(paths)
-    rules_expected = bool((manifest or {}).get('rules_file'))
     report['superpowers'] = {
         'installed': 'found' if _find_superpowers([config_root, Path(home) / '.agents' / 'skills'])
         else 'not_found',
@@ -298,19 +298,14 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
         problems.append('an install/uninstall did not finish; run `install --recover`')
     if not all(agent['present'] for agent in agents.values()):
         problems.append('agent files are missing')
-    if report['state'] == 'invalid' or (scope == 'user' and report['state'] != 'ok'):
-        problems.append('policy state ' + report['state'])
-    if report['rules_block'] == 'invalid' or (rules_expected and report['rules_block'] != 'present'):
-        problems.append('global rules block ' + report['rules_block'])
+    if report['rules_block'] == 'present':
+        problems.append('legacy global rules block is present; run a user-scope install to remove it')
+    if report['rules_block'] == 'invalid':
+        problems.append('legacy global rules file could not be inspected safely')
     report['problems'] = problems
     report['healthy'] = not problems
     if cfg['platform'] == 'codex':
-        from ct_cli_workers import CliWorkerError, status
-
-        try:
-            report['external_workers'] = status(cfg, env, home)
-        except CliWorkerError as error:
-            report['external_workers'] = error.as_dict()
+        report['external_workers'] = _external_status(cfg, env, home)
     return report
 
 
@@ -327,8 +322,6 @@ def _parser():
     item = sub.add_parser('install')
     item.add_argument('--platform', choices=PLATFORMS, required=True)
     scoped(item)
-    item.add_argument('--default', choices=('on', 'off'))
-    item.add_argument('--global-rules', action=argparse.BooleanOptionalAction, default=None)
     item.add_argument('--docs-mcp', action='append', default=[], metavar='NAME')
     item.add_argument('--dry-run', action='store_true')
     item.add_argument('--replace-unmanaged', action='store_true')
@@ -346,8 +339,6 @@ def _parser():
         if name == 'command':
             item.add_argument('text')
         item.add_argument('--platform', choices=PLATFORMS)
-        item.add_argument('--chat-id')
-        item.add_argument('--state', type=Path)
 
     item = sub.add_parser('external')
     item.add_argument('operation', choices=('inspect', 'run', 'ack'))
@@ -387,8 +378,7 @@ def _context(args, env, home):
 def _install(args, env, home):
     cfg = _config(args.platform)
     if args.recover:
-        extra = [flag for flag, value in (('--dry-run', args.dry_run), ('--default', args.default),
-                                           ('--global-rules', args.global_rules is not None), ('--docs-mcp', args.docs_mcp),
+        extra = [flag for flag, value in (('--dry-run', args.dry_run), ('--docs-mcp', args.docs_mcp),
                                            ('--replace-unmanaged', args.replace_unmanaged),
                                            ('--overwrite-modified', args.overwrite_modified)) if value]
         if extra:
@@ -396,11 +386,7 @@ def _install(args, env, home):
                            + ', '.join(extra) + '; only --platform, --scope and --project-dir apply')
         result = ct_install.recover(cfg, **_context(args, env, home))
         return dict(result, platform=cfg['platform']), 0
-    default_rules = args.scope == 'user'
-    plan = ct_install.build_plan(SOURCE_ROOT, cfg, default=args.default,
-                                 global_rules=default_rules if args.global_rules is None else args.global_rules,
-                                 python=sys.executable, docs_mcp=args.docs_mcp,
-                                 **_context(args, env, home))
+    plan = ct_install.build_plan(SOURCE_ROOT, cfg, docs_mcp=args.docs_mcp, **_context(args, env, home))
     result = ct_install.apply_plan(plan, dry_run=args.dry_run, replace_unmanaged=args.replace_unmanaged,
                                    overwrite_modified=args.overwrite_modified)
     return dict(result, platform=cfg['platform'], scope=args.scope), 0
@@ -413,55 +399,48 @@ def _uninstall(args, env, home):
     return dict(result, platform=cfg['platform'], scope=args.scope), 0
 
 
-def _policy(args, env, home):
+def _controls(args, env, home):
     cfg = _config(resolve_platform(args.platform, env))
-    state = args.state or target_paths(cfg, 'user', env, home, None)['state_file']
-    runtime_id = chat_id_from_env(cfg, env)
-    chat_id = args.chat_id if args.chat_id is not None else runtime_id
-    if args.action == 'status':
-        result = ct_policy.describe(ct_policy.load_state(state), chat_id)
-    else:
-        import ct_cli_workers
-
-        external = ct_cli_workers.parse_command(args.text)
+    action = 'status'
+    if args.action == 'command':
+        text = args.text.strip()
+        external = ct_cli_workers.parse_command(text)
         if external is not None:
-            provider, action = external
-            if args.chat_id is not None:
-                raise ct_cli_workers.CliWorkerError('CHAT_OVERRIDE')
-            result = ct_cli_workers.control(cfg, env, home, provider, action,
-                                            state_path=args.state)
-            return result, (0 if result.get('ok', True) else 1)
-        scope, _ = ct_policy.parse_command(args.text)
-        result = ct_policy.apply_command(state, args.text, chat_id)
-        if scope == 'help':
-            return {'help': [*result['help'], *ct_cli_workers.help_lines()]}, 0
-        if scope == 'status' and args.chat_id is None:
-            configured = target_paths(cfg, 'user', env, home, None)['state_file']
-            if Path(state).resolve() == Path(configured).resolve():
-                try:
-                    result['external_workers'] = ct_cli_workers.status(cfg, env, home)
-                except ct_cli_workers.CliWorkerError as error:
-                    result['external_workers'] = error.as_dict()
-    return dict(result, platform=cfg['platform'], state_path=Path(state).as_posix()), 0
+            return ct_cli_workers.control(cfg, env, home, *external), 0
+        words = text.lower().split()
+        action = ''
+        if words and words[0] in ct_cli_workers.COMMAND_PREFIXES and '\n' not in text and '\r' not in text:
+            action = ' '.join(words[1:])
+        if action in _RETIRED_CONTROLS:
+            return {'reason': 'CONTROL_REMOVED',
+                    'hint': "Enable or disable Coding Team in the app's skill settings."}, 2
+        if action == 'help':
+            help_lines = ['/coding-team status - show this chat and its CLI worker settings',
+                          '/coding-team help - show the available commands']
+            if cfg['platform'] == 'codex':
+                help_lines.extend(ct_cli_workers.help_lines())
+            return {'help': help_lines}, 0
+        if action != 'status':
+            return {'reason': 'UNKNOWN_COMMAND', 'hint': 'Use /coding-team help.'}, 2
+    return {'platform': cfg['platform'], 'chat_id': chat_id_from_env(cfg, env) or 'UNKNOWN',
+            'external_workers': _external_status(cfg, env, home)}, 0
 
 
 def _external(args, env, home):
-    from ct_cli_workers import CliWorkerError, execute
-
     cfg = _config(resolve_platform(args.platform, env))
     payload = {}
     if args.operation != 'inspect':
         limit = 256 * 1024
         raw = sys.stdin.buffer.read(limit + 1)
         if len(raw) > limit:
-            raise CliWorkerError('INVALID_PAYLOAD')
+            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD')
         try:
             payload = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields)
         except (UnicodeError, ValueError, RecursionError):
-            raise CliWorkerError('INVALID_PAYLOAD') from None
+            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD') from None
         if not isinstance(payload, dict):
-            raise CliWorkerError('INVALID_PAYLOAD')
-    result = execute(cfg, env, home, args.provider, args.operation, payload, SOURCE_ROOT)
+            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD')
+    result = ct_cli_workers.execute(cfg, env, home, args.provider, args.operation, payload, SOURCE_ROOT)
     failed = result.get('ok') is False or result.get('status') in ('ERROR', 'UNKNOWN')
     return result, (1 if failed else 0)
 
@@ -547,36 +526,24 @@ def _orchestrator(args, env, home):
     return ct_orchestration.release(workspace, args.task_id, session_id=session_id, token=args.token), 0
 
 
-HANDLERS = {'install': _install, 'uninstall': _uninstall, 'status': _policy, 'command': _policy,
+HANDLERS = {'install': _install, 'uninstall': _uninstall, 'status': _controls, 'command': _controls,
             'doctor': _doctor, 'check-config': _check_config, 'orchestrator': _orchestrator,
             'external': _external}
 
 
 def _error(error, action):
-    try:
-        from ct_cli_workers import CliWorkerError
-    except ImportError:
-        CliWorkerError = ()
-
-    if isinstance(error, CliWorkerError):
-        result = error.as_dict()
-        if action == 'command':
-            result['automatic_use_allowed'] = False
-        return result
+    if isinstance(error, ct_cli_workers.CliWorkerError):
+        return error.as_dict()
     if action == 'external':
         return {'ok': False, 'reason': 'EXTERNAL_COMMAND_FAILED'}
     result: dict[str, object] = {'error': str(error), 'error_type': type(error).__name__}
     paths = getattr(error, 'paths', None)
     if paths:
         result['paths'] = list(paths)
-    if isinstance(error, ct_policy.LegacyCommandError):
-        result['hint'] = error.hint
     if isinstance(error, ct_orchestration.OrchestrationConflict):
         result['blockers'] = error.blockers
     if isinstance(error, ct_install.InstallRolledBack):
         result['backup_dir'] = error.backup_dir
-    if action in ('status', 'command'):
-        result['automatic_use_allowed'] = False
     if action == 'check-config':
         result.update(valid=False, availability_verified=False)
     return result
@@ -585,7 +552,7 @@ def _error(error, action):
 def main(argv=None) -> int:
     env = dict(os.environ)
     argv = sys.argv[1:] if argv is None else list(argv)
-    # Known before parsing so that argument errors of status/command still fail closed.
+    # Keep command-specific exception output even when argument parsing fails.
     action = argv[0] if argv and argv[0] in HANDLERS else None
     try:
         args = _parser().parse_args(argv)

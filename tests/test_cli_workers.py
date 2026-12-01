@@ -17,7 +17,6 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import ct_platform
-import ct_policy
 
 try:
     import ct_cli_workers as workers
@@ -41,11 +40,9 @@ class CliWorkerTests(unittest.TestCase):
         (self.workspace / 'input.txt').write_text('baseline', encoding='utf-8')
         self.home = self.base / 'home'
         self.home.mkdir()
-        self.state = self.home / 'state.json'
-        ct_policy.initialize_state(self.state, 'on')
         self.cfg = ct_platform.load_platform('codex', ROOT)
-        self.cfg['_cli_state_path'] = self.state
         self.env = {'CODEX_THREAD_ID': 'chat-one'}
+        self.state = ct_platform.target_paths(self.cfg, 'user', self.env, self.home, None)['state_file']
         self.adapter = FakeAdapter()
         self.start = mock.Mock(side_effect=lambda invocation, **kwargs: FakeHandle())
         self.addCleanup(mock.patch.stopall)
@@ -55,6 +52,9 @@ class CliWorkerTests(unittest.TestCase):
 
     def enable(self):
         return workers.control(self.cfg, self.env, self.home, 'agy', 'on')
+
+    def inspect(self):
+        return workers.execute(self.cfg, self.env, self.home, 'agy', 'inspect', None, ROOT)
 
     def do_run(self, **updates):
         payload = {'run_id': 'run-1', 'work_item_id': 'item-1', 'variant': 'ct-developer',
@@ -79,25 +79,35 @@ class CliWorkerTests(unittest.TestCase):
         result = workers.status(self.cfg, self.env, self.home)
         self.assertFalse(result['agy']['enabled'])
         self.assertEqual(set(self.home.iterdir()), before)
+        self.rejected('WORKER_OFF', self.inspect)
         self.rejected('WORKER_OFF', self.do_run)
+        self.assertEqual(self.adapter.inspections, 0)
         self.start.assert_not_called()
 
-    def test_control_is_scoped_and_does_not_modify_native_policy(self):
-        before = self.state.read_bytes()
+    def test_fresh_opt_in_runs_without_creating_legacy_policy(self):
         self.enable()
         self.assertTrue(workers.status(self.cfg, self.env, self.home)['agy']['enabled'])
-        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(self.inspect()['models'][0]['id'], 'model-a')
+        self.assertEqual(self.do_run()['status'], 'SUCCESS')
+        self.assertFalse(self.state.exists())
+        self.assertTrue(self.state.with_name('cli-workers.sqlite3').is_file())
+        self.assertTrue(self.state.with_name('state.json.lock').is_file())
         self.env['CODEX_THREAD_ID'] = 'chat-two'
         self.assertFalse(workers.status(self.cfg, self.env, self.home)['agy']['enabled'])
-        self.env['CODEX_THREAD_ID'] = 'chat-one'
-        self.rejected('CHAT_OVERRIDE', lambda: workers.control(
-            self.cfg, self.env, self.home, 'agy', 'on', chat_id='chat-other'))
+        self.rejected('WORKER_OFF', self.inspect)
 
-    def test_native_off_blocks_run_before_discovery(self):
-        self.enable()
-        ct_policy.apply_command(self.state, '/coding-team off', 'chat-one')
-        self.rejected('NATIVE_POLICY_OFF', self.do_run)
-        self.assertEqual(self.adapter.inspections, 0)
+    def test_opt_in_ignores_legacy_off_and_corrupt_policy_bytes(self):
+        old_off = b'{"schema_version":1,"global_policy":"OFF","chat_policies":{}}'
+        self.state.parent.mkdir(parents=True)
+        for index, legacy_data in enumerate((old_off, b'not valid JSON')):
+            with self.subTest(legacy_data=legacy_data):
+                self.state.write_bytes(legacy_data)
+                self.enable()
+                run_id = f'legacy-{index}'
+                self.assertEqual(self.inspect()['models'][0]['id'], 'model-a')
+                self.assertEqual(self.do_run(run_id=run_id)['status'], 'SUCCESS')
+                self.assertEqual(self.ack(run_id)['status'], 'ACKNOWLEDGED')
+                self.assertEqual(self.state.read_bytes(), legacy_data)
 
     def test_off_during_preflight_prevents_spawn(self):
         self.enable()
@@ -105,14 +115,28 @@ class CliWorkerTests(unittest.TestCase):
         self.rejected('ACTIVATION_CHANGED', self.do_run)
         self.start.assert_not_called()
 
-    def test_native_off_on_during_preflight_still_prevents_spawn(self):
+    def test_agy_off_on_during_preflight_still_prevents_spawn(self):
         self.enable()
+
         def change():
-            ct_policy.apply_command(self.state, '/coding-team off', 'chat-one')
-            ct_policy.apply_command(self.state, '/coding-team on', 'chat-one')
+            workers.control(self.cfg, self.env, self.home, 'agy', 'off')
+            self.enable()
+
         self.adapter.on_inspect = change
-        self.rejected('NATIVE_POLICY_CHANGED', self.do_run)
+        self.rejected('ACTIVATION_CHANGED', self.do_run)
         self.start.assert_not_called()
+
+    def test_process_starts_under_existing_admission_lock(self):
+        self.enable()
+
+        def start(invocation, **kwargs):
+            with self.assertRaises(TimeoutError):
+                with workers.ct_storage.locked(self.state, timeout=0):
+                    pass
+            return FakeHandle()
+
+        self.start.side_effect = start
+        self.assertEqual(self.do_run()['status'], 'SUCCESS')
 
     def test_success_keeps_reservation_until_ack_and_does_not_persist_content(self):
         self.enable()
@@ -125,7 +149,7 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
         self.rejected('RUN_ID_USED', self.do_run)
         self.assertEqual(self.do_run(run_id='run-2', work_item_id='item-2')['status'], 'SUCCESS')
-        for file in self.home.iterdir():
+        for file in self.state.parent.iterdir():
             if file.is_file():
                 raw = file.read_bytes()
                 self.assertNotIn(b'private-task-marker', raw)
@@ -209,7 +233,7 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
         self.rejected('RESUME_SESSION_UNVERIFIED', lambda: self.do_run(run_id='run-2', resume_run_id='run-1'))
 
-    def test_native_lock_exit_failure_cancels_handle_and_preserves_hold(self):
+    def test_admission_lock_exit_failure_cancels_handle_and_preserves_hold(self):
         self.enable()
         locked = workers.ct_storage.locked
         handle = mock.Mock()
@@ -222,7 +246,7 @@ class CliWorkerTests(unittest.TestCase):
             with locked(path, *args, **kwargs):
                 yield
             if path == self.state and self.start.called:
-                raise OSError('private native-lock diagnostic')
+                raise OSError('private admission-lock diagnostic')
 
         with mock.patch.object(workers.ct_storage, 'locked', fail_after_unlock):
             result = self.do_run()
@@ -373,13 +397,30 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_off_after_spawn_does_not_prevent_ack(self):
         self.enable()
+
         def waiting(timeout):
             workers.control(self.cfg, self.env, self.home, 'agy', 'off')
-            ct_policy.apply_command(self.state, '/coding-team off', 'chat-one')
             return capture()
+
         self.start.side_effect = lambda invocation, **kwargs: SimpleNamespace(wait=waiting)
         self.assertTrue(self.do_run()['requires_ack'])
+        self.assertFalse(workers.status(self.cfg, self.env, self.home)['agy']['enabled'])
         self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_existing_activation_and_run_survive_legacy_policy_removal(self):
+        legacy_data = b'{"schema_version":1,"global_policy":"ON","chat_policies":{}}'
+        self.state.parent.mkdir(parents=True)
+        self.state.write_bytes(legacy_data)
+        activation = self.enable()
+        self.assertTrue(self.do_run()['requires_ack'])
+        self.state.unlink()
+        status = workers.status(self.cfg, self.env, self.home)['agy']
+        self.assertTrue(status['enabled'])
+        self.assertEqual(status['epoch'], activation['epoch'])
+        self.assertTrue(status['workspace_busy'])
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.assertEqual(self.do_run(run_id='run-2', resume_run_id='run-1')['status'], 'SUCCESS')
+        self.assertFalse(self.state.exists())
 
     def test_preproof_crash_without_job_identity_cannot_be_released_by_claimed_evidence(self):
         self.enable()
@@ -472,6 +513,7 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_plain_complete_command_grammar(self):
         self.assertEqual(workers.parse_command('/coding-team agy on'), ('agy', 'on'))
+        self.assertEqual(workers.parse_command('$coding-team agy off'), ('agy', 'off'))
         self.assertIsNone(workers.parse_command('/coding-team on'))
         for text in ('"/coding-team agy on"', '/coding-team agy on\n/coding-team off',
                      '/coding-team agy on --global', '/coding-team agy auto on'):
@@ -526,7 +568,6 @@ def crash_supervisor(base):
 
     workspace, home = base / 'project', base / 'home'
     cfg = ct_platform.load_platform('codex', ROOT)
-    cfg['_cli_state_path'] = home / 'state.json'
     adapter = FakeAdapter()
     descendant = ('from pathlib import Path; import time; Path("ready").touch(); '
                   'time.sleep(1.5); Path("late").touch()')

@@ -94,6 +94,7 @@ class RuntimePackageTests(unittest.TestCase):
                 with zipfile.ZipFile(bundle) as archive:
                     document = json.loads(archive.read('coding-team/runtime-package.json'))
                     self.assertTrue(required <= document['files'].keys())
+                    self.assertNotIn('scripts/ct_policy.py', document['files'])
                     self.assertFalse(any(name.startswith(('scripts/ct_bridge_', 'workers/'))
                                          for name in document['files']))
                     self.assertFalse({'tests', 'giai-doan1', 'evaluations', 'graphify-out'}
@@ -116,19 +117,32 @@ class RuntimePackageTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, str(cli), 'install', '--platform', target],
                                             cwd=root, env=env, capture_output=True, text=True, timeout=45)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    installed = json.loads(Path(json.loads(result.stdout)['manifest']).read_bytes())
+                    manifest = Path(json.loads(result.stdout)['manifest'])
+                    installed = json.loads(manifest.read_bytes())
+                    installed_cli = str(manifest.parent / 'scripts/coding_team.py')
                     self.assertIn('agents_dir', installed['files'])
                     for name in required:
                         self.assertIn(name, installed['files']['skill_dir'])
-                    status = subprocess.run([sys.executable, str(cli), 'command', '/coding-team status',
-                                             '--platform', target], cwd=root, env=env,
+                    status = subprocess.run([sys.executable, installed_cli, 'command', '/coding-team status'],
+                                            cwd=root, env=env,
                                             capture_output=True, text=True, timeout=30)
                     self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
                     data = json.loads(status.stdout)
-                    self.assertEqual(data['effective_policy'], 'ON')
+                    self.assertEqual((data['platform'], data['chat_id']), (target, 'package-fixture'))
+                    help_result = subprocess.run([sys.executable, installed_cli, 'command', '/coding-team help'],
+                                                 cwd=root, env=env, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(help_result.returncode, 0, help_result.stdout + help_result.stderr)
+                    help_text = '\n'.join(json.loads(help_result.stdout)['help'])
+                    self.assertIn('/coding-team status', help_text)
                     if target == 'codex':
+                        self.assertIn('/coding-team agy on|off', help_text)
                         self.assertFalse(data['external_workers']['agy']['enabled'])
                         self.assertEqual(data['external_workers']['agy']['active_runs'], 0)
+                        no_chat_env = {key: value for key, value in env.items() if key != 'CODEX_THREAD_ID'}
+                        without_chat = subprocess.run([sys.executable, installed_cli, 'status'], cwd=root,
+                                                      env=no_chat_env, capture_output=True, text=True, timeout=30)
+                        self.assertEqual(without_chat.returncode, 0, without_chat.stdout + without_chat.stderr)
+                        self.assertEqual(json.loads(without_chat.stdout)['chat_id'], 'UNKNOWN')
                         for action, expected in (('on', True), ('off', False)):
                             control = subprocess.run(
                                 [sys.executable, str(cli), 'command', '/coding-team agy ' + action,
@@ -142,7 +156,13 @@ class RuntimePackageTests(unittest.TestCase):
                             self.assertEqual(observed.returncode, 0, observed.stdout + observed.stderr)
                             self.assertEqual(json.loads(observed.stdout)['external_workers']['agy']['enabled'],
                                              expected)
-                self.assertFalse((home / '.codex/coding-team/external').exists())
+                    else:
+                        self.assertEqual(data['external_workers'], {})
+                        self.assertNotIn('/coding-team agy', help_text)
+                for relative in ('.codex/AGENTS.md', '.claude/CLAUDE.md',
+                                 '.gemini/config/rules/coding-team-policy.md', '.codex/coding-team/state.json',
+                                 '.claude/coding-team/state.json', '.gemini/antigravity/coding-team/state.json'):
+                    self.assertFalse((home / relative).exists(), relative)
 
     def test_unknown_platform_rejected_before_output(self):
         for bad in ('c', '../a', ''):

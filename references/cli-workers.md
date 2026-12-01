@@ -8,13 +8,13 @@ The supported pair is **Codex Leader → Antigravity CLI (`agy`) on Windows**. C
 2. Send `/coding-team agy on` to give the Leader the option to use Agy. The preference defaults to OFF for each chat and worktree.
 3. Send `/coding-team agy off` to stop new starts for that chat and worktree. Existing turns can finish and be acknowledged. Use `/coding-team status` to inspect the setting and `/coding-team help` to list controls.
 
-The Leader runs the installed `command` entry for these controls and uses the actual runtime chat identity. Native eligibility and the provider preference are separate. Only a direct user request authorizes an opt-in change. Turning a provider on gives the Leader a choice of executor for future assignments.
+The Leader runs the installed `command` entry for these controls using the current runtime chat identity. Only a direct user request authorizes an opt-in change. Turning a provider on gives the Leader a choice of executor for future assignments.
 
 ## Select and dispatch
 
 Use the installed `coding_team.py` with the workspace selected as the tool's working directory. The examples use `python` as shorthand for the interpreter needed by your installation.
 
-1. Select the role and scope. Check current eligibility immediately before each delegation. Keep a single writer for a workspace occupied by a CLI turn, including work by the Leader and native agents. Use independent authorized worktrees for simultaneous CLI turns. The runner reserves each active CLI turn conservatively while the actual execution permissions may permit changes.
+1. Select the role and scope. Check the workspace before delegating. Keep a single writer for a workspace occupied by a CLI turn, including work by the Leader and native agents. Use independent authorized worktrees for simultaneous CLI turns. The runner checks Agy opt-in again at launch and reserves the workspace through acknowledgment.
 2. Use `python <skill-dir>/scripts/coding_team.py external inspect agy --platform codex`. Choose a model ID from the returned catalog using the work's difficulty, the available quota groups and the user's preferences. Make a fresh selection each turn. The runtime refuses an ID that disappeared or has exhausted known quota. An unknown quota leaves availability unverified. If usable models are unavailable, check the workspace before transferring the assignment to a native agent.
 3. Use `python <skill-dir>/scripts/coding_team.py external run agy --platform codex` with one UTF-8 JSON object on standard input. Use a unique `run_id` for each turn and preserve the `work_item_id` for related turns. Pass the original user requirements and exact artifact or baseline in the assignment when asking for review. The runner checks the model and quota again, then returns one JSON result.
 
