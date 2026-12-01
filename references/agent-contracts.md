@@ -55,7 +55,7 @@ When reusing an agent, explicitly change its stage and send the latest plan, own
 
 ## Handoff evidence
 
-An [Antigravity Desktop worker](antigravity-desktop.md#assign-and-collect) uses the same role contract and reports the actual scope, snapshot and evidence. For an existing Desktop chat, role-level restrictions are ADVISORY. The bridge enforces identity, assignment admission, reservations among bridge participants and grant scope/expiry. A native receipt observer receives only the canonical worktree, the attempt keys it follows and a short-lived grant for each key. It returns state, result ID and digest through its callback. Leader can collect directly and owns acknowledgment, independent review and closure.
+An [external CLI worker](cli-workers.md) uses the same role contract. The Leader binds the assignment to the workspace, manages ownership, and checks the result and actual workspace changes. The adapter reports requested and observed model metadata. Scope instructions for the CLI are ADVISORY unless the platform demonstrably enforces them.
 
 Return a concise result with role/variant, work-item and canonical issue IDs, inspected snapshot and paths, findings, changed files, actual checks and remaining limitations. Include the Spec/Plan pair, reviewed scope and explicit verdict for plan reviews. A reassessment states which finding changed and what evidence justifies it; silence is not acceptance.
 

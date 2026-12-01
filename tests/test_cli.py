@@ -96,6 +96,48 @@ class CliTests(unittest.TestCase):
                                      '--state', self.state, env=session)
         self.assertEqual((code, data['chat_id'], data['effective_policy']), (0, 'other', 'ON'))
 
+    def test_codex_agy_controls_scope_to_chat_and_workspace(self):
+        code, installed, _ = self.run_cli('install', '--platform', 'codex', '--no-global-rules')
+        self.assertEqual(code, 0, installed)
+        script = self.home / '.agents/skills/coding-team/scripts/coding_team.py'
+        workspace, other = self.root / 'workspace', self.root / 'other'
+        workspace.mkdir()
+        other.mkdir()
+
+        def command(text, cwd=workspace, chat='leader', *options):
+            return self.run_cli('command', text, '--platform', 'codex', *options,
+                                script=script, cwd=cwd, env={'CODEX_THREAD_ID': chat})
+
+        code, data, _ = command('/coding-team status')
+        self.assertEqual(code, 0, data)
+        self.assertIs(data['external_workers']['agy']['enabled'], False)
+        self.assertIs(data['external_workers']['agy']['workspace_busy'], False)
+        code, data, _ = command('/coding-team agy on')
+        self.assertEqual(code, 0, data)
+        for cwd, chat, expected in ((workspace, 'leader', True), (other, 'leader', False),
+                                    (workspace, 'different', False)):
+            with self.subTest(cwd=cwd.name, chat=chat):
+                code, data, _ = command('/coding-team status', cwd, chat)
+                self.assertEqual(code, 0, data)
+                self.assertIs(data['external_workers']['agy']['enabled'], expected)
+        code, data, _ = command('/coding-team agy off', workspace, 'different', '--chat-id', 'leader')
+        self.assertNotEqual(code, 0, data)
+        self.assertIs(command('/coding-team status')[1]['external_workers']['agy']['enabled'], True)
+        code, data, _ = command('/coding-team agy off')
+        self.assertEqual(code, 0, data)
+        final_worker = command('/coding-team status')[1]['external_workers']['agy']
+        self.assertIs(final_worker['enabled'], False)
+        self.assertIs(final_worker['workspace_busy'], False)
+        self.assertEqual(list(workspace.iterdir()), [])
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_codex_help_advertises_one_external_activation(self):
+        code, data, _ = self.run_cli('command', '/coding-team help', '--platform', 'codex')
+        self.assertEqual(code, 0, data)
+        help_text = '\n'.join(data['help'])
+        self.assertIn('/coding-team agy on|off', help_text)
+        self.assertNotIn('auto on|off', help_text)
+
     def test_relative_project_dir_is_stored_absolute(self):
         work, other = self.root / 'work', self.root / 'other'
         work.mkdir()

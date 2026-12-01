@@ -1,0 +1,562 @@
+"""Controller behavior tests; adapter/process doubles avoid real model calls."""
+from contextlib import contextmanager
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import shutil
+import time
+import uuid
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import ct_platform
+import ct_policy
+
+try:
+    import ct_cli_workers as workers
+except ImportError:
+    workers = None
+
+
+class ControllerContractTests(unittest.TestCase):
+    def test_cli_controller_is_available(self):
+        self.assertIsNotNone(workers, 'CLI worker controller has not been implemented')
+
+
+@unittest.skipIf(workers is None, 'controller not implemented yet')
+class CliWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.base = ROOT / (".cli-test-" + uuid.uuid4().hex)
+        self.base.mkdir()
+        self.addCleanup(shutil.rmtree, self.base)
+        self.workspace = self.base / 'project'
+        self.workspace.mkdir()
+        (self.workspace / 'input.txt').write_text('baseline', encoding='utf-8')
+        self.home = self.base / 'home'
+        self.home.mkdir()
+        self.state = self.home / 'state.json'
+        ct_policy.initialize_state(self.state, 'on')
+        self.cfg = ct_platform.load_platform('codex', ROOT)
+        self.cfg['_cli_state_path'] = self.state
+        self.env = {'CODEX_THREAD_ID': 'chat-one'}
+        self.adapter = FakeAdapter()
+        self.start = mock.Mock(side_effect=lambda invocation, **kwargs: FakeHandle())
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(workers, 'current_workspace', return_value=self.workspace).start()
+        mock.patch.object(workers, 'adapter_for', return_value=self.adapter).start()
+        mock.patch.object(workers, 'process_start', self.start).start()
+
+    def enable(self):
+        return workers.control(self.cfg, self.env, self.home, 'agy', 'on')
+
+    def do_run(self, **updates):
+        payload = {'run_id': 'run-1', 'work_item_id': 'item-1', 'variant': 'ct-developer',
+                   'prompt': 'Update assigned file', 'model': 'model-a',
+                   'read_paths': ['input.txt'], 'write_paths': ['output.txt']}
+        payload.update(updates)
+        return workers.execute(self.cfg, self.env, self.home, 'agy', 'run', payload, ROOT)
+
+    def ack(self, run_id='run-1', **updates):
+        payload = {'run_id': run_id, 'evidence': 'Compared workspace diff and verified output.'}
+        payload.update(updates)
+        return workers.execute(self.cfg, self.env, self.home, 'agy', 'ack', payload, ROOT)
+
+    def rejected(self, reason, action):
+        with self.assertRaises(workers.CliWorkerError) as caught:
+            action()
+        self.assertEqual(caught.exception.reason, reason)
+        return caught.exception
+
+    def test_default_off_and_status_does_not_create_database(self):
+        before = set(self.home.iterdir())
+        result = workers.status(self.cfg, self.env, self.home)
+        self.assertFalse(result['agy']['enabled'])
+        self.assertEqual(set(self.home.iterdir()), before)
+        self.rejected('WORKER_OFF', self.do_run)
+        self.start.assert_not_called()
+
+    def test_control_is_scoped_and_does_not_modify_native_policy(self):
+        before = self.state.read_bytes()
+        self.enable()
+        self.assertTrue(workers.status(self.cfg, self.env, self.home)['agy']['enabled'])
+        self.assertEqual(self.state.read_bytes(), before)
+        self.env['CODEX_THREAD_ID'] = 'chat-two'
+        self.assertFalse(workers.status(self.cfg, self.env, self.home)['agy']['enabled'])
+        self.env['CODEX_THREAD_ID'] = 'chat-one'
+        self.rejected('CHAT_OVERRIDE', lambda: workers.control(
+            self.cfg, self.env, self.home, 'agy', 'on', chat_id='chat-other'))
+
+    def test_native_off_blocks_run_before_discovery(self):
+        self.enable()
+        ct_policy.apply_command(self.state, '/coding-team off', 'chat-one')
+        self.rejected('NATIVE_POLICY_OFF', self.do_run)
+        self.assertEqual(self.adapter.inspections, 0)
+
+    def test_off_during_preflight_prevents_spawn(self):
+        self.enable()
+        self.adapter.on_inspect = lambda: workers.control(self.cfg, self.env, self.home, 'agy', 'off')
+        self.rejected('ACTIVATION_CHANGED', self.do_run)
+        self.start.assert_not_called()
+
+    def test_native_off_on_during_preflight_still_prevents_spawn(self):
+        self.enable()
+        def change():
+            ct_policy.apply_command(self.state, '/coding-team off', 'chat-one')
+            ct_policy.apply_command(self.state, '/coding-team on', 'chat-one')
+        self.adapter.on_inspect = change
+        self.rejected('NATIVE_POLICY_CHANGED', self.do_run)
+        self.start.assert_not_called()
+
+    def test_success_keeps_reservation_until_ack_and_does_not_persist_content(self):
+        self.enable()
+        result = self.do_run(prompt='private-task-marker')
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['response'], 'private-response-marker')
+        self.assertTrue(result['requires_ack'])
+        self.assertEqual(result['baseline']['inputs']['output.txt'], 'ABSENT')
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2', work_item_id='item-2'))
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.rejected('RUN_ID_USED', self.do_run)
+        self.assertEqual(self.do_run(run_id='run-2', work_item_id='item-2')['status'], 'SUCCESS')
+        for file in self.home.iterdir():
+            if file.is_file():
+                raw = file.read_bytes()
+                self.assertNotIn(b'private-task-marker', raw)
+                self.assertNotIn(b'private-response-marker', raw)
+
+    def test_read_role_is_conservatively_exclusive_and_not_given_shell(self):
+        self.enable()
+        self.do_run(variant='ct-reviewer', write_paths=[])
+        self.assertFalse(self.adapter.prepared['can_write'])
+        self.assertFalse(self.adapter.prepared['can_shell'])
+        self.env['CODEX_THREAD_ID'] = 'chat-two'
+        self.enable()
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+
+    def test_different_workspace_can_run_while_first_requires_ack(self):
+        self.enable()
+        self.do_run()
+        other = self.base / 'other-worktree'
+        other.mkdir()
+        (other / 'input.txt').write_text('other', encoding='utf-8')
+        with mock.patch.object(workers, 'current_workspace', return_value=other):
+            self.enable()
+            self.assertEqual(self.do_run(run_id='run-2')['status'], 'SUCCESS')
+
+    def test_workspace_busy_status_is_aggregate_without_owner_details(self):
+        self.enable()
+        self.do_run()
+        self.env['CODEX_THREAD_ID'] = 'chat-two'
+        self.enable()
+        status = workers.status(self.cfg, self.env, self.home)['agy']
+        self.assertEqual(status['active_runs'], 0)
+        self.assertIs(status.get('workspace_busy'), True)
+        self.assertNotIn('run-1', json.dumps(status))
+        self.assertNotIn('chat-one', json.dumps(status))
+        nested = self.workspace / 'nested'
+        nested.mkdir()
+        separate = self.base / 'project-extra'
+        separate.mkdir()
+        for path, expected in ((nested, True), (separate, False)):
+            with self.subTest(path=path), mock.patch.object(workers, 'current_workspace', return_value=path):
+                self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], expected)
+        self.env['CODEX_THREAD_ID'] = 'chat-one'
+        self.ack()
+        self.assertFalse(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'])
+
+    def test_lost_commit_confirmation_preserves_run_id_and_workspace_hold(self):
+        self.enable()
+        transaction = workers.Store.transaction
+
+        @contextmanager
+        def fail_after_commit(store, *, create=True):
+            with transaction(store, create=create) as connection:
+                yield connection
+            if create:
+                raise sqlite3.OperationalError('private commit diagnostic')
+
+        with mock.patch.object(workers.Store, 'transaction', fail_after_commit):
+            result = self.do_run()
+        self.assertEqual((result['status'], result['reason'], result['run_id'], result['requires_ack']),
+                         ('UNKNOWN', 'STATE_UNAVAILABLE', 'run-1', True))
+        self.assertNotIn('private commit diagnostic', json.dumps(result))
+        self.start.assert_not_called()
+        self.assertEqual(workers.status(self.cfg, self.env, self.home)['agy']['active_runs'], 1)
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+
+    def test_failed_receipt_write_preserves_run_identity_and_stopped_proof(self):
+        self.enable()
+        finish = workers.Store.finish
+
+        def fail_receipt(store, connection, run_id, **kwargs):
+            if kwargs.get('conversation_id') is not None:
+                raise sqlite3.OperationalError('private receipt diagnostic')
+            return finish(store, connection, run_id, **kwargs)
+
+        with mock.patch.object(workers.Store, 'finish', fail_receipt):
+            result = self.do_run()
+        self.assertEqual((result['status'], result['reason'], result['run_id'], result['requires_ack']),
+                         ('UNKNOWN', 'STATE_UNAVAILABLE', 'run-1', True))
+        self.assertNotIn('private-response-marker', json.dumps(result))
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.rejected('RESUME_SESSION_UNVERIFIED', lambda: self.do_run(run_id='run-2', resume_run_id='run-1'))
+
+    def test_native_lock_exit_failure_cancels_handle_and_preserves_hold(self):
+        self.enable()
+        locked = workers.ct_storage.locked
+        handle = mock.Mock()
+        handle.wait.return_value = capture()
+        self.start.return_value = handle
+        self.start.side_effect = None
+
+        @contextmanager
+        def fail_after_unlock(path, *args, **kwargs):
+            with locked(path, *args, **kwargs):
+                yield
+            if path == self.state and self.start.called:
+                raise OSError('private native-lock diagnostic')
+
+        with mock.patch.object(workers.ct_storage, 'locked', fail_after_unlock):
+            result = self.do_run()
+        self.assertEqual((result['status'], result['reason'], result['run_id'], result['requires_ack']),
+                         ('UNKNOWN', 'STATE_UNAVAILABLE', 'run-1', True))
+        self.assertEqual([event[0] for event in handle.method_calls], ['cancel', 'wait'])
+        self.assertLessEqual(handle.wait.call_args.args[0], 1)
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+
+    def test_ack_state_failure_reports_owned_run_and_keeps_hold(self):
+        self.enable()
+        self.do_run()
+        with mock.patch.object(workers.Store, 'acknowledge', side_effect=OSError('private ack diagnostic')):
+            error = self.rejected('STATE_UNAVAILABLE', self.ack)
+        self.assertEqual((error.run_id, error.requires_ack), ('run-1', True))
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_missing_ack_baseline_keeps_hold(self):
+        self.enable()
+        self.do_run()
+        store = workers.Store(self.state)
+        with store.transaction() as connection:
+            metadata = store.run(connection, 'run-1')['metadata']
+            del metadata['baseline']
+            connection.execute('UPDATE runs SET metadata=? WHERE run_id=?', (json.dumps(metadata), 'run-1'))
+        error = self.rejected('STATE_UNAVAILABLE', self.ack)
+        self.assertEqual((error.run_id, error.requires_ack), ('run-1', True))
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+
+    def test_ack_is_owner_scoped_and_rejects_live_runner(self):
+        self.enable()
+        def waiting(timeout):
+            self.rejected('RUN_ACTIVE', self.ack)
+            return capture()
+        self.start.side_effect = lambda invocation, **kwargs: SimpleNamespace(wait=waiting)
+        self.do_run()
+        self.env['CODEX_THREAD_ID'] = 'chat-two'
+        self.rejected('RUN_OWNER_MISMATCH', self.ack)
+        self.env['CODEX_THREAD_ID'] = 'chat-one'
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_uncertain_tree_retains_hold_and_cannot_be_acknowledged(self):
+        self.enable()
+        self.start.side_effect = lambda invocation, **kwargs: FakeHandle(capture(stopped=False, reason='TIMEOUT'))
+        result = self.do_run()
+        self.assertEqual(result['status'], 'UNKNOWN')
+        self.assertTrue(result['requires_ack'])
+        self.assertIsNone(result['conversation_id'])
+        self.assertIsNone(result['response'])
+        with mock.patch.object(workers, 'job_is_stopped', return_value=False):
+            self.rejected('TREE_NOT_STOPPED', self.ack)
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+
+    def test_decode_crash_retains_stopped_proof_and_can_ack(self):
+        self.enable()
+        self.adapter.decode_error = RuntimeError('secret diagnostic marker')
+        result = self.do_run()
+        self.assertEqual(result['reason'], 'ADAPTER_DECODE_FAILED')
+        self.assertNotIn('secret diagnostic marker', json.dumps(result))
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_wait_crash_retains_unknown_lease(self):
+        self.enable()
+        self.start.side_effect = lambda invocation, **kwargs: SimpleNamespace(wait=mock.Mock(side_effect=RuntimeError('raw-secret')))
+        result = self.do_run()
+        self.assertEqual(result['status'], 'UNKNOWN')
+        self.assertNotIn('raw-secret', json.dumps(result))
+        with mock.patch.object(workers, 'job_is_stopped', return_value=False):
+            self.rejected('TREE_NOT_STOPPED', self.ack)
+
+    def test_resume_uses_observed_session_after_ack_only(self):
+        self.enable()
+        self.do_run()
+        self.rejected('RESUME_NOT_ACKNOWLEDGED', lambda: self.do_run(run_id='run-2', resume_run_id='run-1'))
+        self.ack()
+        result = self.do_run(run_id='run-2', resume_run_id='run-1')
+        self.assertEqual(self.adapter.prepared['conversation_id'], 'observed-session')
+        self.assertEqual(result['conversation_id'], 'observed-session')
+        self.ack('run-2')
+        self.rejected('RESUME_OWNER_MISMATCH', lambda: self.do_run(
+            run_id='run-3', work_item_id='different-task', resume_run_id='run-2'))
+
+    def test_exhausted_model_rejected_but_unknown_quota_runs(self):
+        self.enable()
+        self.adapter.remaining = 0
+        self.rejected('MODEL_QUOTA_EXHAUSTED', self.do_run)
+        self.adapter.remaining = None
+        self.assertEqual(self.do_run()['status'], 'SUCCESS')
+
+    def test_unknown_model_or_payload_and_untrusted_session_rejected(self):
+        self.enable()
+        self.rejected('MODEL_UNAVAILABLE', lambda: self.do_run(model='invented'))
+        self.rejected('INVALID_PAYLOAD', lambda: self.do_run(conversation_id='guessed-session'))
+        self.rejected('INVALID_PAYLOAD', lambda: self.do_run(pid=1234))
+
+    def test_role_and_file_scope_rejected_before_launch(self):
+        self.enable()
+        cases = [dict(variant='ct-reviewer'), dict(write_paths=['../escape']),
+                 dict(read_paths=['missing.txt']), dict(read_paths=['.']),
+                 dict(variant='ct-test-engineer', test_paths=['tests/a.py'], write_paths=['output.txt']),
+                 dict(variant='ct-reviewer-verify', write_paths=[], test_paths=['input.txt'])]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(**payload))
+        self.start.assert_not_called()
+
+    def test_linked_file_scope_is_rejected(self):
+        target = self.base / 'outside'
+        target.write_text('outside')
+        try:
+            (self.workspace / 'link.txt').symlink_to(target)
+        except OSError:
+            self.skipTest('symlink privilege unavailable')
+        self.enable()
+        self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(read_paths=['link.txt']))
+
+    def test_windows_aliases_case_collisions_and_git_targets_rejected(self):
+        self.enable()
+        for paths in (['out.'], ['out '], ['NUL.txt'], ['com1/data'], ['folder/.git/config'],
+                      ['Input.txt', 'input.txt'], ['a*/out']):
+            with self.subTest(paths=paths):
+                self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(write_paths=paths))
+        self.start.assert_not_called()
+
+    def test_hardlinked_write_target_rejected(self):
+        original = self.base / 'outside.txt'
+        original.write_text('keep outside untouched', encoding='utf-8')
+        os.link(original, self.workspace / 'output.txt')
+        self.enable()
+        self.rejected('INVALID_ASSIGNMENT', self.do_run)
+        self.assertEqual(original.read_text(encoding='utf-8'), 'keep outside untouched')
+        self.start.assert_not_called()
+
+    def test_proven_not_started_failure_releases_reservation(self):
+        self.enable()
+        exc = RuntimeError('sensitive startup text')
+        exc.started = False
+        exc.stopped = True
+        exc.reason = 'UNSUPPORTED_PLATFORM'
+        self.start.side_effect = exc
+        result = self.do_run()
+        self.assertFalse(result['requires_ack'])
+        self.assertEqual(result['reason'], 'UNSUPPORTED_PLATFORM')
+        self.start.side_effect = lambda invocation, **kwargs: FakeHandle()
+        self.assertEqual(self.do_run(run_id='run-2')['status'], 'SUCCESS')
+        self.rejected('RUN_ID_USED', self.do_run)
+
+    def test_off_after_spawn_does_not_prevent_ack(self):
+        self.enable()
+        def waiting(timeout):
+            workers.control(self.cfg, self.env, self.home, 'agy', 'off')
+            ct_policy.apply_command(self.state, '/coding-team off', 'chat-one')
+            return capture()
+        self.start.side_effect = lambda invocation, **kwargs: SimpleNamespace(wait=waiting)
+        self.assertTrue(self.do_run()['requires_ack'])
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_preproof_crash_without_job_identity_cannot_be_released_by_claimed_evidence(self):
+        self.enable()
+        def waiting(timeout):
+            raise KeyboardInterrupt()
+        self.start.side_effect = lambda invocation, **kwargs: SimpleNamespace(wait=waiting)
+        with self.assertRaises(KeyboardInterrupt):
+            self.do_run()
+        store = workers.Store(self.state)
+        with store.transaction() as connection:
+            metadata = store.run(connection, 'run-1')['metadata']
+            metadata.pop('job_identity', None)
+            connection.execute('UPDATE runs SET metadata=? WHERE run_id=?', (json.dumps(metadata), 'run-1'))
+        self.rejected('TREE_NOT_STOPPED', lambda: self.ack(evidence='I claim the process is dead'))
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows Job objects')
+    def test_unavailable_job_query_or_other_windows_session_keeps_hold(self):
+        import ctypes
+        import ct_cli_windows_job as windows
+
+        self.enable()
+        self.start.side_effect = lambda invocation, **kwargs: FakeHandle(capture(stopped=False))
+        self.assertEqual(self.do_run()['status'], 'UNKNOWN')
+
+        def denied(access, inherit, name):
+            ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED
+            return None
+
+        with mock.patch.object(windows._api, 'OpenJobObjectW', side_effect=denied):
+            self.rejected('TREE_NOT_STOPPED', self.ack)
+        other_session = windows.current_session_id() + 1
+        with mock.patch.object(windows, 'current_session_id', return_value=other_session):
+            self.rejected('TREE_NOT_STOPPED', self.ack)
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows Job objects')
+    def test_supervisor_exit_before_receipt_recovers_same_workspace(self):
+        self.enable()
+        child = subprocess.run([sys.executable, __file__, '--crash-supervisor', str(self.base)],
+                               capture_output=True, timeout=12, check=False)
+        self.assertEqual(child.returncode, 77, child.stderr.decode(errors='replace'))
+        self.assertTrue((self.workspace / 'ready').exists())
+        self.assertEqual(workers.status(self.cfg, self.env, self.home)['agy']['active_runs'], 1)
+        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+        self.env['CODEX_THREAD_ID'] = 'chat-two'
+        self.rejected('RUN_OWNER_MISMATCH', self.ack)
+        self.env['CODEX_THREAD_ID'] = 'chat-one'
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.rejected('RESUME_SESSION_UNVERIFIED', lambda: self.do_run(run_id='run-2', resume_run_id='run-1'))
+        self.assertEqual(self.do_run(run_id='run-2')['status'], 'SUCCESS')
+        time.sleep(2)
+        self.assertFalse((self.workspace / 'late').exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows Job objects')
+    def test_existing_job_blocks_ack_until_its_active_processes_stop(self):
+        import ct_cli_process as process
+
+        self.enable()
+        invocation = process.Invocation(Path(sys.executable), ('-c', 'import time; time.sleep(15)'),
+                                        self.workspace, dict(os.environ))
+        handle = None
+        stopped = False
+
+        def lose_receipt(unused_invocation, **kwargs):
+            nonlocal handle
+            handle = process.start(invocation, **kwargs)
+            return FakeHandle(capture(stopped=False))
+
+        self.start.side_effect = lose_receipt
+        try:
+            self.assertEqual(self.do_run()['status'], 'UNKNOWN')
+            self.rejected('TREE_NOT_STOPPED', self.ack)
+            self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+            # Retain an open handle so acknowledgment has to query an existing
+            # job with no active processes, instead of using the not-found path.
+            handle.job.terminate()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if not handle.job.poll().active_processes:
+                    stopped = True
+                    break
+                time.sleep(.01)
+            self.assertTrue(stopped)
+            self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        finally:
+            if handle is not None:
+                handle.job.close()
+
+    def test_plain_complete_command_grammar(self):
+        self.assertEqual(workers.parse_command('/coding-team agy on'), ('agy', 'on'))
+        self.assertIsNone(workers.parse_command('/coding-team on'))
+        for text in ('"/coding-team agy on"', '/coding-team agy on\n/coding-team off',
+                     '/coding-team agy on --global', '/coding-team agy auto on'):
+            self.assertIsNone(workers.parse_command(text))
+
+
+def capture(stopped=True, reason=None):
+    return SimpleNamespace(returncode=0, stdout=b'raw stdout secret', stderr=b'raw stderr secret',
+                           reason=reason, stopped=stopped)
+
+
+class FakeHandle:
+    def __init__(self, result=None):
+        self.result = result or capture()
+
+    def wait(self, timeout):
+        return self.result
+
+
+class FakeAdapter:
+    def __init__(self):
+        self.inspections = 0
+        self.on_inspect = None
+        self.remaining = 1.0
+        self.decode_error = None
+        self.prepared = None
+
+    def find_executable(self, workspace, env, home):
+        return home / 'agy.exe'
+
+    def inspect(self, executable, workspace, env):
+        self.inspections += 1
+        if self.on_inspect:
+            self.on_inspect()
+        return {'models': [{'id': 'model-a', 'label': 'Model A', 'quota_group': None,
+                            'remaining_fraction': self.remaining}],
+                'quota_groups': [], 'quota_status': 'KNOWN'}
+
+    def prepare(self, executable, workspace, env, home, **kwargs):
+        self.prepared = kwargs
+        return SimpleNamespace(executable=executable, cwd=workspace)
+
+    def decode(self, result, **kwargs):
+        if self.decode_error:
+            raise self.decode_error
+        return {'status': 'SUCCESS', 'reason': None, 'effective_model': 'model-a',
+                'conversation_id': 'observed-session', 'response': 'private-response-marker'}
+
+
+def crash_supervisor(base):
+    import ct_cli_process as process
+
+    workspace, home = base / 'project', base / 'home'
+    cfg = ct_platform.load_platform('codex', ROOT)
+    cfg['_cli_state_path'] = home / 'state.json'
+    adapter = FakeAdapter()
+    descendant = ('from pathlib import Path; import time; Path("ready").touch(); '
+                  'time.sleep(1.5); Path("late").touch()')
+    worker = f'import subprocess, sys; subprocess.Popen([sys.executable, "-c", {descendant!r}])'
+    invocation = process.Invocation(Path(sys.executable), ('-c', worker), workspace, dict(os.environ))
+
+    def start_and_crash(invocation, **kwargs):
+        handle = process.start(invocation, **kwargs)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if (workspace / 'ready').exists():
+                os._exit(77)
+            time.sleep(.01)
+        handle.cancel()
+        handle.wait(2)
+        raise RuntimeError('descendant did not signal readiness')
+
+    payload = {'run_id': 'run-1', 'work_item_id': 'item-1', 'variant': 'ct-developer',
+               'prompt': 'Update assigned file', 'model': 'model-a',
+               'read_paths': ['input.txt'], 'write_paths': ['output.txt']}
+    with (mock.patch.object(workers, 'current_workspace', return_value=workspace),
+          mock.patch.object(workers, 'adapter_for', return_value=adapter),
+          mock.patch.object(adapter, 'prepare', return_value=invocation),
+          mock.patch.object(workers, 'process_start', side_effect=start_and_crash)):
+        result = workers.execute(cfg, {'CODEX_THREAD_ID': 'chat-one'}, home, 'agy', 'run', payload, ROOT)
+    raise RuntimeError(f'supervisor did not crash; unexpected result {result!r}')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--crash-supervisor']:
+        crash_supervisor(Path(sys.argv[2]))
+    else:
+        unittest.main()

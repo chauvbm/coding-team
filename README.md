@@ -6,7 +6,7 @@ A skill for proportionate delegation, coordinated implementation and independent
 
 This README is a guide for users, maintainers and reviewers. [SKILL.md](SKILL.md) is the operational entrypoint and its linked references define the workflow; the README adds no authority, approvals or competing rules. Licensed under [MIT](LICENSE).
 
-When complex work calls for a formal Spec or Plan, follow [adaptive planning](references/adaptive-planning.md). The Leader writes each artifact and selects at least two independent reviewers for it, including eligible Desktop workers when useful. Once reviewers agree on the current version, the Leader approves and continues within the authorized scope and architecture. A new scope expansion or major architectural change requires user approval. Small, clear work can use direct work or a checklist. Runtime enforcement is ADVISORY.
+When complex work calls for a formal Spec or Plan, follow [adaptive planning](references/adaptive-planning.md). The Leader writes each artifact and selects at least two independent reviewers for it, including eligible CLI workers when useful. Once reviewers agree on the current version, the Leader approves and continues within the authorized scope and architecture. A new scope expansion or major architectural change requires user approval. Small, clear work can use direct work or a checklist. Runtime enforcement is ADVISORY.
 
 ## Install
 
@@ -16,7 +16,7 @@ Always preview first: `install --dry-run` lists every path it would write, back 
 
 - `--default on|off` sets the global ON/OFF default (state is user-level). Without it, existing state is kept; a new state starts ON.
 - A user-scope install writes the rules block by default, so the Leader uses coding-team automatically on Claude Code, Codex and Antigravity; pass `--no-global-rules` to skip it. The block (`--global-rules`, now the default) is a marked block (`<!-- coding-team-policy:start -->` ... `<!-- coding-team-policy:end -->`) into the platform's global rules file so the Leader handles `/coding-team` controls and routing even before selecting the skill. Bytes outside the markers are never changed. The block embeds the Python executable used at install time (`sys.executable`); re-run `install --global-rules` after changing or removing that Python or virtual environment. On Windows it carries both a PowerShell form and a Git Bash / POSIX form of each command.
-- `--scope project --project-dir DIR` installs the skill and agents into one project. It uses the user-level install lock and backups. Codex also registers the project manifest beside the user-level policy file. Project scope cannot be combined with `--default` or an explicit `--global-rules`. Run a user-scope install to initialize the policy file for `/coding-team on|off`, including `--global`.
+- `--scope project --project-dir DIR` installs the skill and agents into one project. It uses the user-level install lock and backups. Project scope cannot be combined with `--default` or an explicit `--global-rules`. Run a user-scope install to initialize the policy file for `/coding-team on|off`, including `--global`.
 
 Every CLI call prints exactly one JSON object; exit 0 = success, 1 = valid but negative, 2 = error or conflict. Start a fresh chat after installing so the platform loads the new skill and agents. The examples use `python`; use your actual interpreter (for example `python3`), and in PowerShell quote paths with spaces and use the call operator (`& 'C:\path\python.exe' 'C:\src\coding-team\scripts\coding_team.py' ...`).
 
@@ -51,19 +51,9 @@ python ~/src/coding-team/scripts/coding_team.py install --platform codex --defau
 
 On Codex the commands may also be written with the `$coding-team` prefix. The installed `agents/openai.yaml` keeps implicit invocation enabled; leave it that way so the ON/OFF controls stay reachable while coding-team is OFF. Codex role files carry no model (`static_agent_model: omit`): the Leader passes the tier's model at spawn, because a model in the agent TOML would win over it.
 
-#### Antigravity Desktop worker on Windows
+#### Antigravity CLI worker
 
-Install the separate worker skill into Antigravity Desktop. Open the same Git worktree in both apps. Antigravity uses the account, model and permissions selected in its own app.
-
-```sh
-python ~/src/coding-team/scripts/coding_team.py install --platform antigravity --desktop-worker --dry-run
-python ~/src/coding-team/scripts/coding_team.py install --platform antigravity --desktop-worker
-```
-
-1. In the Codex chat you want as Leader, send `/coding-team agy auto on`. Codex selects that chat and opens an invitation for the active worktree.
-2. Open the Antigravity chats you want available on that worktree. In AUTO, the Leader selects a chat, starts its listener when needed, and verifies its readiness before dispatching. It assigns the same coding-team roles as for native agents and sends corrections to the original chat. To join a chat manually, send `/coding-team listen` in that chat.
-
-Use `/coding-team agy on` for manual delivery on first activation, or `/coding-team agy auto off` to select manual delivery explicitly. In either app, `/coding-team status` shows the current role and connection, and `/coding-team help` lists the commands. Each worktree has one inter-app Leader. To move the role, use the intended activation command in the new Codex chat after the current coordination round closes. Follow the [Desktop worker guide](references/antigravity-desktop.md) for readiness, result collection and recovery.
+On Windows, open your project in Codex and send `/coding-team agy on` in the Leader chat with the official `agy` CLI installed and authenticated. This opt-in is OFF by default and belongs to that chat and workspace. When useful, the Leader checks the available models and quota, chooses a model, starts a headless turn in the workspace, and reviews the result. A follow-up can resume the exact CLI conversation. Use `/coding-team agy off` to stop new turns and `/coding-team status` to inspect your settings. [CLI worker guide](references/cli-workers.md)
 
 ### Antigravity
 
@@ -77,7 +67,7 @@ python ~/src/coding-team/scripts/coding_team.py install --platform antigravity -
 
 ### Runtime-only package
 
-Instead of installing from a full clone, a maintainer can build a smaller ZIP with `python scripts/build_runtime_package.py [--platform P] --output ../coding-team.zip`. It contains `LICENSE`, `SKILL.md`, `agents`, `platforms`, `references` and `scripts`, plus a hash manifest, under `coding-team/`. The full package and the Antigravity package also include the separate Desktop worker skill. Extract the ZIP and run `install` from the extracted `coding-team/scripts/coding_team.py`. Use the full package or the corresponding platform package to install each app's component. See [runtime packaging](CONTRIBUTING.md#runtime-only-installation-package).
+Instead of installing from a full clone, a maintainer can build a smaller ZIP with `python scripts/build_runtime_package.py [--platform P] --output ../coding-team.zip`. It contains `LICENSE`, `SKILL.md`, `agents`, `platforms`, `references` and `scripts`, plus a hash manifest, under `coding-team/`. Extract the ZIP and run `install` from the extracted `coding-team/scripts/coding_team.py`. See [runtime packaging](CONTRIBUTING.md#runtime-only-installation-package).
 
 ### Conflicts, recovery and uninstall
 
@@ -196,7 +186,7 @@ This table is filled only from a published smoke record, `evaluations/<date>-pla
 | [debate-governance.md](references/debate-governance.md) | Issues, evidence, counters, termination and approvals |
 | [quality-safety.md](references/quality-safety.md) | Verification, recovery and accurate reporting |
 | [control-policy.md](references/control-policy.md) | Commands, state, chat identity and the CLI |
-| [antigravity-desktop.md](references/antigravity-desktop.md) | Pairing, handoff and the native representative |
+| [cli-workers.md](references/cli-workers.md) | CLI opt-in, model and quota discovery, dispatch and resume |
 | [task-ledger.md](references/task-ledger.md) | Optional durable task records and readiness |
 | [governance-defaults.json](references/governance-defaults.json) | Single source of numeric defaults |
 | [roles.json](agents/roles/roles.json) | Role capabilities; contracts in `agents/roles/ct-*.md` |

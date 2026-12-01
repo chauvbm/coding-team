@@ -1,4 +1,3 @@
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -144,13 +143,13 @@ class IntegrationInstallTests(unittest.TestCase):
         for scope in ('user', 'project'):
             manifest = self.paths('codex', scope)['skill_dir'] / ct_install.MANIFEST_NAME
             data = json.loads(manifest.read_bytes())
-            self.assertEqual(data['bridge_abi'], 2)
-            self.assertEqual(data['component'], 'leader')
+            self.assertNotIn('bridge_abi', data)
+            self.assertNotIn('component', data)
             self.assertEqual(data['state_path'], paths['state_file'].resolve().as_posix())
             self.assertEqual(data['install_lock'], paths['lock_file'].resolve().as_posix())
         self.assertFalse((paths['state_file'].parent / 'external-installations.json').exists())
 
-    def test_desktop_replaces_managed_cli_files_without_legacy_state(self):
+    def test_cli_upgrade_removes_only_unmodified_managed_helpers(self):
         for corrupt in (False, True):
             with self.subTest(corrupt=corrupt):
                 self.fresh_home(str(corrupt))
@@ -171,7 +170,6 @@ class IntegrationInstallTests(unittest.TestCase):
                     manifest.pop(key, None)
                 manifest['external_abi'] = 1
                 manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
-                self.assertFalse((skill / 'scripts/ct_bridge_store.py').exists())
                 unmanaged = skill / 'personal-helper.py'
                 unmanaged.write_bytes(b'personal bytes')
                 legacy_paths = [paths['state_file'].parent / 'external-installations.json',
@@ -192,7 +190,6 @@ class IntegrationInstallTests(unittest.TestCase):
                 for path in legacy_paths:
                     self.assertEqual(path.read_bytes() if path.exists() else None,
                                      b'not readable legacy state' if corrupt else None)
-                self.assertFalse((self.project / '.coding-team/bridge').exists())
 
     def test_managed_setup_repairs_epochs_without_changing_native_choices(self):
         paths = self.paths('codex')
@@ -225,121 +222,12 @@ class IntegrationInstallTests(unittest.TestCase):
         self.assertFalse(self.paths('codex')['state_file'].exists())
         self.assertEqual(ct_policy.load_state(original['state_file'])['global_policy'], 'OFF')
 
-    def test_desktop_worktree_registration_is_canonical_idempotent_and_fail_closed(self):
-        import ct_bridge_install
-        subprocess.run(['git', 'init', '-q', str(self.project)], check=True, capture_output=True)
-        child = self.project / 'child'
-        child.mkdir()
-        lock = self.paths('codex')['lock_file']
-        with ct_install.locked(lock):
-            ct_bridge_install.register_worktree(lock, child)
-            ct_bridge_install.register_worktree(lock, self.project)
-        index = lock.parent / 'bridge-worktrees.json'
-        content = json.loads(index.read_bytes())
-        self.assertEqual(content, {'schema_version': 1, 'worktrees': [self.project.resolve().as_posix()]})
-        before = index.read_bytes()
-        with ct_install.locked(lock):
-            with self.assertRaises(ValueError):
-                ct_bridge_install.register_worktree(lock, self.home)
-        self.assertEqual(index.read_bytes(), before)
-        content['worktrees'] = ['../relative-worktree']
-        index.write_text(json.dumps(content), encoding='utf-8')
-        with ct_install.locked(lock), self.assertRaises(ValueError):
-            ct_bridge_install.guard(lock)
 
-    def test_concurrent_desktop_registration_preserves_all_checkout_roots(self):
-        import ct_bridge_install
-        checkouts = [self.project, self.tmp / 'other checkout']
-        for checkout in checkouts:
-            subprocess.run(['git', 'init', '-q', str(checkout)], check=True, capture_output=True)
-        lock = self.paths('codex')['lock_file']
 
-        def register(checkout):
-            with ct_install.locked(lock):
-                ct_bridge_install.register_worktree(lock, checkout)
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(register, checkouts * 3))
-        index = json.loads((lock.parent / 'bridge-worktrees.json').read_bytes())
-        self.assertEqual(index['worktrees'], sorted(path.resolve().as_posix() for path in checkouts))
 
-    def test_desktop_registration_retries_after_atomic_write_failure(self):
-        import ct_bridge_install
-        subprocess.run(['git', 'init', '-q', str(self.project)], check=True, capture_output=True)
-        lock = self.paths('codex')['lock_file']
-        index = lock.parent / 'bridge-worktrees.json'
-        with ct_install.locked(lock):
-            with mock.patch.object(ct_bridge_install, 'atomic_write', side_effect=OSError('fixture failure')):
-                with self.assertRaises(OSError):
-                    ct_bridge_install.register_worktree(lock, self.project)
-            self.assertFalse(index.exists())
-            ct_bridge_install.register_worktree(lock, self.project)
-            ct_bridge_install.register_worktree(lock, self.project)
-        self.assertEqual(json.loads(index.read_bytes())['worktrees'], [self.project.resolve().as_posix()])
 
-    def test_recover_does_not_replace_desktop_component_during_open_round(self):
-        import ct_bridge_install
-        from ct_bridge_files import AttemptKey, locate_workspace, publish_file
-        from ct_bridge_store import Store
-        subprocess.run(['git', 'init', '-q', str(self.project)], check=True, capture_output=True)
-        self.install('codex', default='off')
-        paths = self.paths('codex')
-        lock = paths['lock_file']
-        with ct_install.locked(lock):
-            ct_bridge_install.register_worktree(lock, self.project)
-        store = Store(locate_workspace(self.project))
-        managed = paths['skill_dir'] / 'SKILL.md'
-        old = managed.read_bytes()
-        manifest = paths['skill_dir'] / ct_install.MANIFEST_NAME
-        old_manifest = manifest.read_bytes()
-        plan = self.plan()
-        plan.files = [(label, rel, payload + b'\nfixture upgrade\n' if rel == 'SKILL.md' else payload)
-                      for label, rel, payload in plan.files]
-        write = ct_install.atomic_write
 
-        class Interrupted(BaseException):
-            pass
-
-        def interrupt(path, payload):
-            write(path, payload)
-            if Path(path) == managed:
-                raise Interrupted
-
-        with mock.patch.object(ct_install, 'atomic_write', side_effect=interrupt):
-            with self.assertRaises(Interrupted):
-                ct_install.apply_plan(plan, dry_run=False)
-        self.assertNotEqual(managed.read_bytes(), old)
-        with store.write() as db:
-            db.execute("INSERT INTO rounds (id,leader_epoch,leader_platform,leader_chat,leader_manifest,opened_at) "
-                       "VALUES ('R-test',1,'codex','chat-test','fixture',1)")
-        publish_file(store.paths, AttemptKey('CT-history', 1), 'request', b'old request\n')
-        publish_file(store.paths, AttemptKey('CT-history', 1), 'result', b'old result\n')
-        before = snapshot(self.tmp)
-        with self.assertRaisesRegex(ValueError, 'DESKTOP_ROUND_OPEN'):
-            self.recover()
-        self.assertEqual(snapshot(self.tmp), before)
-        with store.write() as db:
-            db.execute("UPDATE rounds SET closed_at=2 WHERE id='R-test'")
-        history = snapshot(store.paths.data)
-        report = self.recover()
-        self.assertIn(managed.as_posix(), report['restored'])
-        self.assertEqual(managed.read_bytes(), old)
-        self.assertEqual(manifest.read_bytes(), old_manifest)
-        self.assertEqual(snapshot(store.paths.data), history)
-        # Reinstall may be a no-op while busy; actual mutation and removal must wait.
-        with store.write() as db:
-            db.execute("UPDATE rounds SET closed_at=NULL WHERE id='R-test'")
-        self.install('codex')
-        with self.assertRaisesRegex(ValueError, 'DESKTOP_ROUND_OPEN'):
-            ct_install.apply_plan(plan, dry_run=False)
-        with self.assertRaisesRegex(ValueError, 'DESKTOP_ROUND_OPEN'):
-            self.uninstall('codex')
-        with store.write() as db:
-            db.execute("UPDATE rounds SET closed_at=3 WHERE id='R-test'")
-        history = snapshot(store.paths.data)
-        self.uninstall('codex')
-        self.assertEqual(snapshot(store.paths.data), history)
-        self.assertTrue((lock.parent / 'bridge-worktrees.json').is_file())
 
     def test_native_lock_is_held_through_staging_publication_and_recovery(self):
         paths = self.paths('codex')

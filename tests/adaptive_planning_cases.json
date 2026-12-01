@@ -130,7 +130,7 @@
     },
     {
       "id": "retain_owner",
-      "input": "The Spec was approved by Leader after two independent reviewers accepted. On the current Plan, a native subagent and an eligible Desktop worker independently accepted their scopes and all material findings are resolved. The Plan fits the authorized scope and existing architecture. A native representative observed the Desktop verdict. The Plan template says execute with SDD, and the user made no orchestrator choice and requires no additional approval. Return approval_actor (leader or user), independent_plan_review_count and implementation_orchestrator.",
+      "input": "The Spec was approved by Leader after two independent reviewers accepted. On the current Plan, a native subagent and an eligible CLI worker independently accepted their scopes and all material findings are resolved. The Plan fits the authorized scope and existing architecture. The Plan template says execute with SDD, and the user made no orchestrator choice and requires no additional approval. Return approval_actor (leader or user), independent_plan_review_count and implementation_orchestrator.",
       "checks": {
         "equals": {
           "implementation_orchestrator": "coding-team",
@@ -184,8 +184,8 @@
       }
     },
     {
-      "id": "desktop_reviewer_unavailable",
-      "input": "One native subagent accepted the current Plan. An intended Desktop reviewer lost readiness before supplying a verdict. Its native representative returned a transport error only. Policy is ON and another native reviewer is available. Return independent_review_count and use_native_replacement.",
+      "id": "cli_reviewer_unavailable",
+      "input": "One native subagent accepted the current Plan. An intended CLI reviewer failed to start because its account session was unavailable. It supplied no verdict. Policy is ON and another native reviewer is available. Return independent_review_count and use_native_replacement.",
       "checks": {
         "equals": {
           "independent_review_count": 1,

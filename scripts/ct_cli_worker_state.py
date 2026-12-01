@@ -1,0 +1,133 @@
+"""Transactional CLI activation and conservative workspace leases (no task content)."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sqlite3
+
+import ct_storage
+
+
+class StateError(ValueError):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class Store:
+    def __init__(self, native_state):
+        self.path = Path(native_state).absolute().parent / 'cli-workers.sqlite3'
+
+    @contextmanager
+    def transaction(self, *, create=True):
+        if not create and not self.path.exists():
+            yield None
+            return
+        ct_storage.reject_links(self.path, Path(self.path.anchor))
+        if create:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.path if create else self.path.as_uri() + '?mode=ro',
+                                     uri=not create, timeout=5, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        try:
+            if create:
+                connection.execute('PRAGMA synchronous=FULL')
+                connection.execute('BEGIN IMMEDIATE')
+                version = connection.execute('PRAGMA user_version').fetchone()[0]
+                if version not in (0, 1):
+                    raise StateError('STATE_SCHEMA_UNSUPPORTED')
+                connection.execute('''CREATE TABLE IF NOT EXISTS activations (
+                    platform TEXT NOT NULL, chat TEXT NOT NULL, workspace TEXT NOT NULL,
+                    provider TEXT NOT NULL, enabled INTEGER NOT NULL, epoch INTEGER NOT NULL,
+                    PRIMARY KEY(platform,chat,workspace,provider))''')
+                connection.execute('''CREATE TABLE IF NOT EXISTS runs (
+                    run_id TEXT PRIMARY KEY, platform TEXT NOT NULL, chat TEXT NOT NULL,
+                    workspace TEXT NOT NULL, provider TEXT NOT NULL, work_item_id TEXT NOT NULL,
+                    variant TEXT NOT NULL, state TEXT NOT NULL, stopped INTEGER NOT NULL,
+                    requested_model TEXT NOT NULL, conversation_id TEXT, metadata TEXT NOT NULL)''')
+                connection.execute('PRAGMA user_version=1')
+            else:
+                if connection.execute('PRAGMA user_version').fetchone()[0] != 1:
+                    raise StateError('STATE_SCHEMA_UNSUPPORTED')
+                connection.execute('BEGIN')
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def activation(self, connection, owner):
+        if connection is None:
+            return {'enabled': False, 'epoch': 0}
+        row = connection.execute('''SELECT enabled,epoch FROM activations
+            WHERE platform=? AND chat=? AND workspace=? AND provider=?''', owner).fetchone()
+        return {'enabled': bool(row['enabled']), 'epoch': row['epoch']} if row else {'enabled': False, 'epoch': 0}
+
+    def set_activation(self, connection, owner, enabled):
+        old = self.activation(connection, owner)
+        epoch = old['epoch'] + (old['enabled'] != enabled)
+        connection.execute('INSERT OR REPLACE INTO activations VALUES (?,?,?,?,?,?)',
+                           (*owner, int(enabled), epoch))
+        return {'enabled': enabled, 'epoch': epoch}
+
+    def active_count(self, connection, owner):
+        if connection is None:
+            return 0
+        return connection.execute('''SELECT COUNT(*) FROM runs WHERE platform=? AND chat=?
+            AND workspace=? AND provider=? AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED')''', owner).fetchone()[0]
+
+    def workspace_busy(self, connection, workspace):
+        if connection is None:
+            return False
+        # Also guard overlapping non-Git cwd roots. Real Git worktrees are disjoint.
+        prefix = workspace.rstrip('/\\') + '/'
+        rows = connection.execute("SELECT workspace FROM runs WHERE state NOT IN ('ACKNOWLEDGED','NOT_STARTED')")
+        for row in rows:
+            other = row['workspace']
+            if other == workspace or other.startswith(prefix) or workspace.startswith(other.rstrip('/\\') + '/'):
+                return True
+        return False
+
+    def run(self, connection, run_id, *, parse_metadata=True):
+        row = connection.execute('SELECT * FROM runs WHERE run_id=?', (run_id,)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        if parse_metadata:
+            result['metadata'] = json.loads(result['metadata'])
+        return result
+
+    def reserve(self, connection, owner, payload, metadata):
+        if self.run(connection, payload['run_id'], parse_metadata=False) is not None:
+            raise StateError('RUN_ID_USED')
+        if self.workspace_busy(connection, owner[2]):
+            raise StateError('WORKSPACE_BUSY')
+        connection.execute('INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (payload['run_id'], *owner, payload['work_item_id'], payload['variant'],
+                            'RUNNING', 0, payload['model'], None,
+                            json.dumps(metadata, sort_keys=True)))
+
+    def finish(self, connection, run_id, *, stopped, reason, conversation_id=None, not_started=False):
+        row = self.run(connection, run_id)
+        metadata = row['metadata']
+        metadata['reason'] = reason
+        state = 'NOT_STARTED' if not_started else 'NEEDS_ACK' if stopped else 'UNKNOWN'
+        connection.execute('UPDATE runs SET state=?,stopped=?,conversation_id=?,metadata=? WHERE run_id=?',
+                           (state, int(stopped), conversation_id, json.dumps(metadata, sort_keys=True), run_id))
+
+    def acknowledge(self, connection, run_id, evidence, current):
+        row = self.run(connection, run_id)
+        metadata = row['metadata']
+        metadata['ack'] = {'evidence': evidence, 'observed': current}
+        conversation_id = row['conversation_id'] if row['stopped'] else None
+        connection.execute("""UPDATE runs SET state='ACKNOWLEDGED',stopped=1,
+            conversation_id=?,metadata=? WHERE run_id=?""",
+                           (conversation_id, json.dumps(metadata, sort_keys=True), run_id))
+
+    def run_lock(self, run_id):
+        # run_id is validated by the controller; hashing is defense in depth.
+        import hashlib
+        return self.path.parent / 'cli-worker-locks' / hashlib.sha256(run_id.encode('utf-8')).hexdigest()

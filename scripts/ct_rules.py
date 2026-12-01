@@ -35,26 +35,17 @@ def render_rules_block(*, platform: str, python: str, cli: Path, state: Path, sk
         template = (f'one of these ({note}) ' + '; '.join(f'{label}: `{tp}`' for label, _, tp in forms) + '.')
     reference = (Path(skill_dir) / 'references/orchestration.md').as_posix()
     adaptive = (Path(skill_dir) / 'references/adaptive-planning.md').as_posix()
-    control_policy = (Path(skill_dir) / 'references/control-policy.md').as_posix()
     external = ''
-    if platform == 'codex' and os.name == 'nt':
-        external_ref = (Path(skill_dir) / 'references/antigravity-desktop.md').as_posix()
+    if platform == 'codex':
+        external_ref = (Path(skill_dir) / 'references/cli-workers.md').as_posix()
         external = (
-            'Antigravity Desktop starts disabled. Handle `/coding-team agy on|off` and '
-            '`/coding-team agy auto on|off` through the installed command entry in the current worktree. '
-            'Use the runtime chat ID. When pairing is pending, tell the user to send `/coding-team listen` '
-            'in the intended Antigravity chat on that worktree. Read back actual pairing and waiter readiness. '
-            'Report both native policy and inter-app state for `/coding-team status`. '
-            f'See `{external_ref}` for the readiness helper and result collection.\n\n'
-        )
-    elif platform == 'antigravity' and os.name == 'nt':
-        external = (
-            'For direct `/coding-team listen`, `/coding-team status` and `/coding-team help`, '
-            'use the installed `coding-team-desktop-worker` skill when available. Its `ct_bridge_worker.py` '
-            'handles `join`, `connection-status` and `help` in this chat. Use the active worktree and trusted '
-            'runtime chat ID. These controls remain reachable while local native policy is OFF. Handle '
-            'native policy changes through the installed native command entry. '
-            f'See `{control_policy}#external-workers` for the worker and native-only routing.\n\n'
+            'External CLI workers default OFF. Handle `/coding-team agy on|off` through the same '
+            'installed command entry using the trusted runtime chat ID and active workspace. '
+            'ON permits the Leader to choose whether to dispatch. For `/coding-team status`, '
+            'report native policy and the JSON `external_workers` status. Before dispatch, '
+            'inspect available models and quota, choose a suitable model, then run the headless CLI '
+            'in its assigned workspace. Review the result and workspace diff before ack. '
+            f'Follow `{external_ref}` for canonical inspect/run/ack commands and recovery.\n\n'
         )
     return f'''{START}
 ## Coding-team policy and routing
@@ -65,7 +56,7 @@ Handle direct user commands with {template} The seven commands are `/coding-team
 
 {external}Chat id contract: use `--chat-id` if the caller passes one; otherwise the trusted runtime variable; otherwise the chat is `UNKNOWN`. Never guess a chat id from a project name, file time or most recent session. With an `UNKNOWN` chat only `--global` commands change state.
 
-Leader first assesses complexity, importance, uncertainty, dependencies and reversibility. Small clear work can use direct work or a checklist. When complex work needs a formal Spec or Plan, or adopts one, enter coding-team before drafting or presenting it and follow `{adaptive}`. The Leader personally writes and revises both. Require at least two distinct independent subagents per artifact, chosen for its review questions. An eligible app worker can review. Obtain current scoped agreement and resolve every material finding before approval. The Leader approves and continues within authorized scope and architecture. Ask the user when a scope expansion or a major architectural change needs new authorization, or when the user explicitly requires approval. Spec approval precedes Plan drafting, and Plan approval precedes implementation. Keep coding-team through delivery. Respect OFF, SOLO, explicit user choices and existing orchestrator ownership. FULL_TEAM requirements apply only when explicitly requested or already established. These are Leader instructions, with ADVISORY runtime enforcement.
+Leader first assesses complexity, importance, uncertainty, dependencies and reversibility. Small clear work can use direct work or a checklist. When complex work needs a formal Spec or Plan, or adopts one, enter coding-team before drafting or presenting it and follow `{adaptive}`. The Leader personally writes and revises both. Require at least two distinct independent subagents per artifact, chosen for its review questions. An eligible CLI worker can review. Obtain current scoped agreement and resolve every material finding before approval. The Leader approves and continues within authorized scope and architecture. Ask the user when a scope expansion or a major architectural change needs new authorization, or when the user explicitly requires approval. Spec approval precedes Plan drafting, and Plan approval precedes implementation. Keep coding-team through delivery. Respect OFF, SOLO, explicit user choices and existing orchestrator ownership. FULL_TEAM requirements apply only when explicitly requested or already established. These are Leader instructions, with ADVISORY runtime enforcement.
 
 Routing table (apply top to bottom, stop at the first match; an explicit user choice of orchestrator wins unless safety policy forbids it):
 1. L3: significant security, data-integrity, production or irreversible consequences -> coding-team.

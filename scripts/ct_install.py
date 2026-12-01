@@ -25,14 +25,7 @@ from ct_storage import LinkedPathError, atomic_write, locked, reject_links
 MANIFEST_NAME = 'install-manifest.json'
 LOCK_TIMEOUT = 30
 ROOT_LABELS = ('skill_dir', 'agents_dir')
-_RETIRED_SCRIPTS = {'ct_antigravity.py', 'ct_winjob.py', 'ct_external.py',
-                    'ct_external_store.py', 'ct_external_workspace.py'}
-_EXCLUDED_SCRIPTS = {'export_evaluation_inputs.py', 'build_runtime_package.py'} | _RETIRED_SCRIPTS
-_WORKER_SCRIPTS = ('ct_bridge_worker.py', 'ct_bridge_files.py', 'ct_bridge_store.py',
-                   'ct_bridge_binding.py', 'ct_bridge_control.py', 'ct_bridge_attempts.py',
-                   'ct_bridge_install.py', 'ct_bridge_commands.py', 'ct_bridge_roles.py',
-                   'ct_bridge_scopes.py', 'ct_bridge_upgrade.py', 'ct_storage.py', 'ct_platform.py', 'ct_policy.py',
-                   'ct_roles.py')
+_EXCLUDED_SCRIPTS = {'export_evaluation_inputs.py', 'build_runtime_package.py'}
 _SHA = re.compile(r'[0-9a-f]{64}')
 _RECOVER_HINT = 'run `coding_team.py install --recover`'
 
@@ -166,20 +159,10 @@ def _linked(paths_list, paths):
     return found
 
 
-def _resolve_paths(cfg, scope, env, home, project_dir, desktop_worker=False):
+def _resolve_paths(cfg, scope, env, home, project_dir):
     paths = dict(target_paths(cfg, scope, env, home, project_dir))
     paths['config_root'] = resolve_config_root(cfg, env, Path(home))
-    if desktop_worker:
-        if cfg['platform'] != 'antigravity':
-            raise ValueError('--desktop-worker requires --platform antigravity')
-        skill = Path(paths['skill_dir']).with_name('coding-team-desktop-worker')
-        state_root = Path(paths['state_file']).parent.with_name('coding-team-desktop-worker')
-        paths.update(skill_dir=skill, agents_dir=skill, global_rules_file=None,
-                     state_file=state_root / 'state.json', backup_root=state_root / 'backups',
-                     lock_file=state_root / 'install.lock', journal_file=state_root / 'install-journal.json',
-                     managed_roots=[skill, state_root], bridge_component='worker')
-    elif cfg['platform'] == 'codex':
-        paths['bridge_component'] = 'leader'
+    paths['platform'] = cfg['platform']
     return paths
 
 
@@ -276,8 +259,7 @@ def _skill_files(source_root, cfg):
     rels = ['SKILL.md', 'LICENSE']
     for sub in ('references', 'agents/roles'):
         rels += sorted(p.relative_to(root).as_posix() for p in (root / sub).rglob('*')
-                       if p.is_file() and '__pycache__' not in p.parts
-                       and p.relative_to(root).as_posix() != 'references/antigravity-cli.md')
+                       if p.is_file() and '__pycache__' not in p.parts)
     rels += sorted(f'scripts/{p.name}' for p in (root / 'scripts').glob('*.py')
                    if p.is_file() and p.name not in _EXCLUDED_SCRIPTS)
     if cfg['platform'] == 'codex':
@@ -293,29 +275,16 @@ def _skill_files(source_root, cfg):
 
 
 def build_plan(source_root, cfg, *, scope, env, home, project_dir=None, default=None,
-               global_rules=False, python=None, docs_mcp=(), desktop_worker=False) -> InstallPlan:
+               global_rules=False, python=None, docs_mcp=()) -> InstallPlan:
     docs_mcp = list(docs_mcp or ())
-    if desktop_worker and (default is not None or global_rules or docs_mcp):
-        raise ValueError('--desktop-worker cannot manage native policy, rules or docs MCP')
     if scope == 'project' and (default is not None or global_rules):
         raise ValueError('--scope project cannot be combined with --default or --global-rules')
     if docs_mcp and cfg['platform'] != 'claude-code':
         raise ValueError('--docs-mcp is only supported on claude-code')
     if default is not None and str(default).upper() not in ('ON', 'OFF'):
         raise ValueError('default must be on or off')
-    paths = _resolve_paths(cfg, scope, env, home, project_dir, desktop_worker)
+    paths = _resolve_paths(cfg, scope, env, home, project_dir)
     source_root = Path(source_root)
-    if desktop_worker:
-        resources = [('SKILL.md', source_root / 'workers/antigravity/SKILL.md'),
-                     ('LICENSE', source_root / 'LICENSE')]
-        resources += [('scripts/' + name, source_root / 'scripts' / name) for name in _WORKER_SCRIPTS]
-        role_catalog = source_root / 'agents' / 'roles'
-        resources += [('agents/roles/' + path.name, path)
-                      for path in sorted(role_catalog.iterdir()) if path.is_file()]
-        resources.append(('platforms/antigravity.json', source_root / 'platforms/antigravity.json'))
-        files = [('skill_dir', rel, path.read_bytes().replace(b'\r\n', b'\n'))
-                 for rel, path in resources]
-        return InstallPlan(cfg['platform'], scope, paths, files, options={'desktop_worker': True})
     roles = load_roles(source_root / 'agents' / 'roles')
     agents = render_all(roles, cfg, {'docs_lookup': docs_mcp} if docs_mcp else None)
     files = [('skill_dir', rel, data) for rel, data in _skill_files(source_root, cfg)]
@@ -363,27 +332,17 @@ def _check_identity(manifest, platform, scope, skill_dir):
                          f'({manifest["scope"]} scope) installation; uninstall it first')
 
 
-def _bridge_binding(paths):
-    from ct_bridge_binding import BRIDGE_ABI
-
-    result = {'bridge_abi': BRIDGE_ABI, 'component': paths['bridge_component'],
-              'install_lock': Path(paths['lock_file']).resolve().as_posix()}
-    if paths['bridge_component'] == 'leader':
-        result['state_path'] = Path(paths['state_file']).resolve().as_posix()
-    return result
+def _native_binding(paths):
+    return {'install_lock': Path(paths['lock_file']).resolve().as_posix(),
+            'state_path': Path(paths['state_file']).resolve().as_posix()}
 
 
-def _check_bridge_binding(record, paths):
-    if 'bridge_component' in paths and record:
-        expected = _bridge_binding(paths)
-        # Legacy manifests may have state/lock bindings but no Desktop ABI yet.
-        current_version = expected.pop('bridge_abi')
-        version = record.get('bridge_abi', current_version)
-        if type(version) is not int or version not in (1, current_version):
-            raise ValueError('unsupported Desktop component ABI for this installer')
+def _check_native_binding(record, paths):
+    if paths['platform'] == 'codex' and record:
+        expected = _native_binding(paths)
         if any(key in record and record[key] != value for key, value in expected.items()):
-            raise ValueError('installation is bound to a different Codex policy state or install lock '
-                             'or Desktop component; use the existing installation configuration')
+            raise ValueError('installation is bound to a different Codex policy state or install lock; '
+                             'use the existing installation configuration')
 
 
 def _journal_guard(paths):
@@ -400,7 +359,7 @@ def _assess(plan):
     manifest = _load_manifest(skill_dir)
     if manifest:
         _check_identity(manifest, plan.platform, plan.scope, skill_dir)
-        _check_bridge_binding(manifest, paths)
+        _check_native_binding(manifest, paths)
     known = manifest['files'] if manifest else {}
     r = {'targets': [], 'written': [], 'unchanged': [], 'removed_stale': [], 'kept_modified_stale': [],
          'modified_overwritten': [], 'replaced_unmanaged': [], 'state_change': False,
@@ -464,13 +423,12 @@ def _assess(plan):
             rules_file, created = _posix(path), old is None
     r['rules_file'] = rules_file
 
-    leader = paths.get('bridge_component') == 'leader'
-    manages_state = paths.get('bridge_component') != 'worker' and (
-        plan.scope == 'user' or (leader and Path(paths['state_file']).exists()))
+    codex = plan.platform == 'codex'
+    manages_state = plan.scope == 'user' or (codex and Path(paths['state_file']).exists())
     if manages_state and not linked(paths['state_file']):
         state_path = Path(paths['state_file'])
         old = _read(state_path)
-        if leader:
+        if codex:
             payload = ct_policy.prepare_initialization(state_path, plan.state_default, repair_epochs=True)
             if payload is not None:
                 r['state_change'] = True
@@ -493,8 +451,8 @@ def _assess(plan):
                'installed_at': manifest['installed_at'] if manifest else None,
                'options': plan.options, 'files': new_files, 'rules_file': rules_file,
                'rules_file_created': created, 'created_dirs': sorted(created_dirs)}
-    if 'bridge_component' in paths:
-        content.update(_bridge_binding(paths))
+    if paths['platform'] == 'codex':
+        content.update(_native_binding(paths))
     file_change = any(t.action is None for t in r['targets'])
     if file_change or content != manifest:
         content['installed_at'] = _now()
@@ -603,18 +561,12 @@ def _discard_staging(staging, backup_root):
 def _component_lock(paths):
     """Keep native policy fenced through assessment, staging, publication and undo."""
     with locked(paths['lock_file'], timeout=LOCK_TIMEOUT):
-        if paths.get('bridge_component') == 'leader':
+        if paths['platform'] == 'codex':
             _check_links([paths['state_file'], _lock_path(paths['state_file'])], paths)
             with locked(paths['state_file'], timeout=LOCK_TIMEOUT):
                 yield
         else:
             yield
-
-
-def _desktop_guard(paths):
-    if 'bridge_component' in paths:
-        from ct_bridge_install import guard
-        guard(Path(paths['lock_file']))
 
 
 def _transaction(paths, operation, platform, scope, targets, created_dirs, cleanup=None, *, default=None):
@@ -645,8 +597,8 @@ def _transaction(paths, operation, platform, scope, targets, created_dirs, clean
         journal = {'schema_version': 1, 'operation': operation, 'platform': platform, 'scope': scope,
                    'started_at': _now(), 'backup_dir': backup_dir and _posix(backup_dir),
                    'staging_dir': _posix(staging), 'created_dirs': created_dirs, 'targets': entries}
-        if 'bridge_component' in paths:
-            journal.update(_bridge_binding(paths))
+        if paths['platform'] == 'codex':
+            journal.update(_native_binding(paths))
         atomic_write(journal_path, _json_bytes(journal))
         for target, entry in zip(targets, entries):
             # Compare with the bytes backed up before touching this target.
@@ -697,14 +649,11 @@ def _lock_path(path):
 
 
 def _infra_paths(paths, *, rules=False, state=False):
-    """Paths touched by this component; native state only belongs to a Leader."""
+    """Native installer paths requiring link validation before access."""
     items = [paths['lock_file'], _lock_path(paths['lock_file']), paths['journal_file'],
              paths['backup_root'], Path(paths['skill_dir']) / MANIFEST_NAME]
-    if paths.get('bridge_component') == 'leader':
-        items += [paths['state_file'], _lock_path(paths['state_file']),
-                  Path(paths['lock_file']).parent / 'bridge-worktrees.json']
-    elif paths.get('bridge_component') == 'worker':
-        items.append(Path(paths['lock_file']).parent / 'bridge-worktrees.json')
+    if paths['platform'] == 'codex':
+        items += [paths['state_file'], _lock_path(paths['state_file'])]
     elif state:
         items.append(paths['state_file'])
     if rules and paths['global_rules_file'] is not None:
@@ -745,11 +694,10 @@ def apply_plan(plan, *, dry_run, replace_unmanaged=False, overwrite_modified=Fal
                     root = label_roots[target.label.split('/', 1)[0]]
                     _prune(target.path.parent, root, include_root=False)
 
-            _desktop_guard(paths)
             backup_dir = _transaction(paths, 'install', plan.platform, plan.scope, r['targets'],
                                       r['created_dirs'], cleanup, default=plan.state_default)
         state = None
-        if plan.scope == 'user' and paths.get('bridge_component') != 'worker':
+        if plan.scope == 'user':
             state = ct_policy.load_state(paths['state_file'])
     return {'dry_run': False, 'written': r['written'], 'unchanged': r['unchanged'],
             'removed_stale': r['removed_stale'], 'kept_modified_stale': r['kept_modified_stale'],
@@ -779,25 +727,25 @@ def _load_journal(path):
     return journal
 
 
-def recover(cfg, *, scope, env, home, project_dir=None, desktop_worker=False) -> dict:
+def recover(cfg, *, scope, env, home, project_dir=None) -> dict:
     """Restore every journaled target from verified backups, then drop journal and staging."""
-    paths = _resolve_paths(cfg, scope, env, home, project_dir, desktop_worker)
+    paths = _resolve_paths(cfg, scope, env, home, project_dir)
     roots, journal_path = paths['managed_roots'], Path(paths['journal_file'])
     _check_links(_infra_paths(paths), paths)
     with _component_lock(paths):
         _check_links(_infra_paths(paths), paths)
-        if 'bridge_component' in paths:
+        if paths['platform'] == 'codex':
             try:
                 current_manifest = _load_manifest(paths['skill_dir'])
             except ValueError:
                 # A recovery journal can repair a manifest whose current bytes are unreadable.
                 current_manifest = None
-            _check_bridge_binding(current_manifest, paths)
+            _check_native_binding(current_manifest, paths)
         if not journal_path.exists():
             return {'restored': [], 'deleted_new': [], 'kept_unexpected': [], 'kept_links': [],
                     'journal_removed': False, 'backup_dir': None}
         journal = _load_journal(journal_path)
-        _check_bridge_binding(journal, paths)
+        _check_native_binding(journal, paths)
         if (journal.get('platform'), journal.get('scope')) != (cfg['platform'], scope):
             raise RecoveryUnsafeError('journal belongs to a different platform or scope; '
                                       'rerun with the matching --platform/--scope/--project-dir', [journal_path])
@@ -811,12 +759,10 @@ def recover(cfg, *, scope, env, home, project_dir=None, desktop_worker=False) ->
         if bad:
             raise RecoveryUnsafeError('backups are missing or do not match the journal; nothing restored', bad)
         links = []
-        _desktop_guard(paths)
         restored, deleted, unexpected, failed = _restore(entries, journal['created_dirs'], paths, links)
         if failed:
             raise IncompleteTransactionError(f'recovery incomplete; journal kept; {_RECOVER_HINT} again',
                                              failed)
-        # The journal blocks Desktop admission until restoration finishes under this lock.
         journal_path.unlink()
         staging = journal.get('staging_dir')
         if (isinstance(staging, str) and _inside(staging, paths['backup_root'])
@@ -828,9 +774,8 @@ def recover(cfg, *, scope, env, home, project_dir=None, desktop_worker=False) ->
 
 # --- uninstall -----------------------------------------------------------------------------
 
-def uninstall(cfg, *, scope, env, home, project_dir=None, dry_run=False, remove_modified=False,
-              desktop_worker=False) -> dict:
-    paths = _resolve_paths(cfg, scope, env, home, project_dir, desktop_worker)
+def uninstall(cfg, *, scope, env, home, project_dir=None, dry_run=False, remove_modified=False) -> dict:
+    paths = _resolve_paths(cfg, scope, env, home, project_dir)
     skill_dir = Path(paths['skill_dir'])
     if not dry_run:
         _check_links(_infra_paths(paths), paths)
@@ -842,7 +787,7 @@ def uninstall(cfg, *, scope, env, home, project_dir=None, dry_run=False, remove_
         if manifest is None:
             raise ValueError(f'not a coding-team managed installation: {_posix(skill_dir)}')
         _check_identity(manifest, cfg['platform'], scope, skill_dir)
-        _check_bridge_binding(manifest, paths)
+        _check_native_binding(manifest, paths)
         targets, removed, kept, missing = [], [], [], []
         kept_files = {label: {} for label in ROOT_LABELS}
         for label in ROOT_LABELS:
@@ -897,6 +842,5 @@ def uninstall(cfg, *, scope, env, home, project_dir=None, dry_run=False, remove_
                     _rmdir_if_empty(directory, result['kept_links'])
 
         if targets:
-            _desktop_guard(paths)
             result['backup_dir'] = _transaction(paths, 'uninstall', cfg['platform'], scope, targets, [], cleanup)
     return result

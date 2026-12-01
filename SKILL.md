@@ -7,7 +7,7 @@ description: "Handle /coding-team controls and coordinate substantial coding, de
 
 Use the smallest amount of coordination that improves the result. Leader owns scope, integration, verification and the final answer. Follow higher-priority instructions, project rules and the user's authorization; this skill adds no permissions.
 
-When complex work needs a formal Spec or Plan, or adopts one, apply [adaptive planning](references/adaptive-planning.md) before drafting or presenting it. Leader personally writes and revises both. For each artifact, require current agreement from at least two distinct independent subagents selected for its actual review questions. Eligible external Desktop workers can review. Leader approves each artifact and proceeds when it fits authorized scope and architecture. Ask for user approval for a new scope expansion or major architecture change, or when the user explicitly requires it. Approve the Spec before drafting the Plan and the Plan before implementation. Small, clear work can use direct work or a checklist. Adaptive planning uses flexible reviewer roles. Runtime enforcement is ADVISORY.
+When complex work needs a formal Spec or Plan, or adopts one, apply [adaptive planning](references/adaptive-planning.md) before drafting or presenting it. Leader personally writes and revises both. For each artifact, require current agreement from at least two distinct independent subagents selected for its actual review questions. Eligible external CLI workers can review. Leader approves each artifact and proceeds when it fits authorized scope and architecture. Ask for user approval for a new scope expansion or major architecture change, or when the user explicitly requires it. Approve the Spec before drafting the Plan and the Plan before implementation. Small, clear work can use direct work or a checklist. Adaptive planning uses flexible reviewer roles. Runtime enforcement is ADVISORY.
 
 ## Choose the orchestrator
 
@@ -53,11 +53,7 @@ Use [`scripts/coding_team.py`](scripts/coding_team.py) for the seven commands: `
 
 ## Roles and delegation
 
-For [external Desktop workers](references/control-policy.md#external-workers), handle direct controls with the installed `command` entry from the worktree. Check Leader authority, policy, opt-in and the selected chat's readiness. Choose the role and work item before choosing a native or Desktop executor. Open a round before dispatch, reserve its file scope, and keep the round open through review. Follow the installed platform guide for listeners, receipt collection, corrections and recovery.
-
-When the user has opened Desktop worker chats for this worktree, follow the installed platform guide to prepare the chats needed for the assignment. Match chat identity, model and readiness before publishing. Use a ready paired chat or native agent when Desktop input or listener startup is unavailable.
-
-For direct `/coding-team status`, `/coding-team help` or `/coding-team listen`, check the [external worker routing](references/control-policy.md#external-workers) before responding. If this chat is the Desktop worker, follow its installed worker skill for these commands. Handle native policy changes with the native command entry.
+For [external CLI workers](references/cli-workers.md), handle direct controls with the installed `command` entry from the worktree. Choose the role and work item first. When the user enabled a compatible CLI worker, check native eligibility, inspect the provider's current models and quota, select an exact model for the assignment, and use the installed `external run` entry. Assign file work to the CLI and run terminal checks through native execution. Verify scope and reconcile the result before reusing its worktree. Use a native subagent when the external worker is unavailable and the assignment is safe to transfer.
 
 | Role | Purpose | Ledger role |
 | --- | --- | --- |
@@ -70,7 +66,7 @@ For direct `/coding-team status`, `/coding-team help` or `/coding-team listen`, 
 
 Before dispatch, read [agent contracts](references/agent-contracts.md), [model routing](references/model-routing.md) and [numeric defaults](references/governance-defaults.json). Tiers: default tiers come from the installed `platforms/<platform>.json`; Leader may raise or lower them. Guarantees: report ENFORCED/ADVISORY honestly; never present ADVISORY as a guarantee.
 
-**No nested delegation.** Workers never dispatch, spawn or define agents, including through a shell. Use `max_subagents` for native runtime capacity, excluding Leader. The Leader chooses how many ready Desktop chats to use according to independent work, actual capacity and user limits. Rejected assignments do not count as participation. Give each file one writer, keep first reviews independent and route findings through Leader.
+**No nested delegation.** Workers never dispatch, spawn or define agents, including through a shell. Use `max_subagents` for native runtime capacity, excluding Leader. Select external turns from independent work, authorized workspace capacity and provider availability. Give each file one writer, keep first reviews independent and route findings through Leader.
 
 ## Gates and disagreement
 

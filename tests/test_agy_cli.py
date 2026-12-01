@@ -1,0 +1,285 @@
+"""Fixture-only Agy protocol and owned process-tree acceptance tests."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import ct_agy_cli as agy
+import ct_cli_process as process
+
+
+class AgyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.workspace = self.root / 'work'
+        self.workspace.mkdir()
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        self.binary = self.root / ('agy.exe' if os.name == 'nt' else 'agy')
+        self.binary.write_bytes(b'fixture')
+        if os.name != 'nt':
+            self.binary.chmod(0o700)
+
+    def capture(self, events, code=0, reason='EXITED', stopped=True):
+        return process.Capture(code, b''.join(json.dumps(e).encode() + b'\n' for e in events),
+                               b'', reason, stopped)
+
+    def events(self, **changes):
+        init = {'model': 'gemini-4-hydrogen-low', 'cwd': str(self.workspace)}
+        init.update(changes)
+        return [{'event': 'init', 'conversation_id': 'conversation-1', 'init': init},
+                {'event': 'result', 'result': {'conversation_id': 'conversation-1',
+                 'status': 'SUCCESS', 'response': 'fixture result', 'num_turns': 1}}]
+
+    def test_prepare_pins_model_uses_stdin_and_never_adds_permission_bypass(self):
+        invocation = agy.prepare(self.binary, self.workspace, {}, self.home,
+            prompt='a task with ; $() and unicode \u03bb', model='gemini-4-hydrogen-low',
+            conversation_id='conversation-1', timeout=35, can_write=False, can_shell=False)
+        self.assertEqual(invocation.cwd, self.workspace)
+        self.assertEqual(invocation.argv[invocation.argv.index('--model') + 1], 'gemini-4-hydrogen-low')
+        self.assertEqual(invocation.argv[invocation.argv.index('--conversation') + 1], 'conversation-1')
+        event = json.loads(invocation.stdin)
+        self.assertEqual(event['message']['content'], 'a task with ; $() and unicode \u03bb')
+        self.assertNotIn('a task with', ' '.join(invocation.argv))
+        self.assertIn('--disable-slash-commands', invocation.argv)
+        self.assertNotIn('--yolo', invocation.argv)
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(list(self.workspace.iterdir()), [])
+
+    def test_discovery_rejects_workspace_decoys_including_path_entry(self):
+        decoy = self.workspace / self.binary.name
+        decoy.write_bytes(b'project decoy')
+        with self.assertRaises(agy.AdapterError) as raised:
+            agy.find_executable(self.workspace, {'PATH': str(self.workspace)}, self.home)
+        self.assertEqual(raised.exception.reason, 'CLI_NOT_FOUND')
+        found = agy.find_executable(self.workspace, {'PATH': str(self.root)}, self.home)
+        self.assertEqual(found, self.binary)
+
+    def test_external_process_only_receives_cli_environment(self):
+        environment = {'CODEX_THREAD_ID': 'native-leader', 'CLAUDE_CODE_SESSION_ID': 'another-leader',
+                       'ANTIGRAVITY_CONVERSATION_ID': 'desktop-chat', 'GEMINI_API_KEY': 'fake-key',
+                       'AWS_SESSION_TOKEN': 'fake-token', 'CUSTOM_SECRET': 'fake-secret',
+                       'USERPROFILE': str(self.home), 'PATH': os.pathsep.join([str(self.workspace), str(self.root)])}
+        invocation = agy.prepare(
+            self.binary, self.workspace, environment, self.home,
+            prompt='Read the fixture.', model='gemini-4-hydrogen-low',
+            conversation_id=None, timeout=35, can_write=False, can_shell=False)
+        self.assertEqual(invocation.env, {'USERPROFILE': str(self.home), 'PATH': str(self.root)})
+        with patch.object(process, 'start', side_effect=agy.AdapterError('FIXTURE')):
+            with self.assertRaises(agy.AdapterError):
+                agy.inspect(self.binary, self.workspace, environment)
+            self.assertEqual(process.start.call_args.args[0].env, invocation.env)
+
+    def test_cli_writer_has_file_edits_and_no_terminal_permission(self):
+        invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='Edit a file',
+            model='model', conversation_id=None, timeout=20, can_write=True, can_shell=True)
+        settings = json.loads(invocation.argv[invocation.argv.index('--settings') + 1])
+        self.assertIn('command(*)', settings['permissions']['deny'])
+        self.assertNotIn('write_file(*)', settings['permissions']['deny'])
+        self.assertIn('--sandbox', invocation.argv)
+        self.assertNotIn('--mode', invocation.argv)
+
+    def test_decode_requires_init_result_and_exact_workspace_session_model(self):
+        result = agy.decode(self.capture(self.events()), workspace=self.workspace,
+                            model='gemini-4-hydrogen-low', conversation_id=None)
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['response'], 'fixture result')
+        self.assertEqual(result['conversation_id'], 'conversation-1')
+        self.assertEqual(result['effective_model'], 'gemini-4-hydrogen-low')
+        for events in [self.events(cwd=str(self.home)), self.events(model='other'),
+                       self.events()[1:], self.events() + self.events(),
+                       self.events()[:1], list(reversed(self.events()))]:
+            with self.subTest(events=events):
+                result = agy.decode(self.capture(events), workspace=self.workspace,
+                                    model='gemini-4-hydrogen-low', conversation_id=None)
+                self.assertNotEqual(result['status'], 'SUCCESS')
+                self.assertIsNone(result.get('conversation_id'))
+        result = agy.decode(self.capture(self.events()), workspace=self.workspace,
+                            model='gemini-4-hydrogen-low', conversation_id='wrong-session')
+        self.assertEqual(result['reason'], 'SESSION_MISMATCH')
+
+    def test_decode_malformed_errors_and_nonzero_are_not_success(self):
+        fixtures = [process.Capture(0, b'not json\n', b'secret stderr', 'EXITED', True),
+                    self.capture(self.events(), code=2),
+                    self.capture(self.events(), reason='TIMEOUT'),
+                    self.capture(self.events(), stopped=False)]
+        for capture in fixtures:
+            result = agy.decode(capture, workspace=self.workspace,
+                                model='gemini-4-hydrogen-low', conversation_id=None)
+            self.assertNotEqual(result['status'], 'SUCCESS')
+            self.assertNotIn('secret stderr', json.dumps(result))
+
+    def test_decode_rejects_failed_tools_and_nested_agents_from_real_event_shape(self):
+        for step, reason in (
+            ({'step_type': 'tool', 'tool_name': 'write_to_file',
+              'tool_info': {'error': {'type': 'permission_denied', 'message': 'permission denied'}}},
+             'PERMISSION_DENIED'),
+            ({'step_type': 'tool', 'subagent_info': {'subagents': [{'type_name': 'worker'}]}},
+             'NESTED_EXECUTION'),
+        ):
+            with self.subTest(reason=reason):
+                init, terminal = self.events()
+                event = {'event': 'step_update', 'step_update': step}
+                result = agy.decode(self.capture([init, event, terminal]), workspace=self.workspace,
+                                    model='gemini-4-hydrogen-low', conversation_id=None)
+                self.assertEqual((result['status'], result['reason']), ('ERROR', reason))
+
+    def test_terminal_must_supply_the_verified_session_id(self):
+        init, terminal = self.events()
+        init['init']['conversation_id'] = init['conversation_id']
+        del terminal['result']['conversation_id']
+        result = agy.decode(self.capture([init, terminal]), workspace=self.workspace,
+                            model='gemini-4-hydrogen-low', conversation_id=None)
+        self.assertEqual(result['reason'], 'SESSION_MISMATCH')
+
+    def test_inspect_matches_description_reasoning_suffix_and_limiting_bucket(self):
+        models = b'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-neon\tGemini 4 Neon\nother\tOther\n'
+        usage = {'status': 'SUCCESS', 'command': {'data': {'groups': [
+            {'name': 'group-1', 'description': 'Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen, Orchestrator (Neon)',
+             'buckets': [{'remaining_fraction': 0.6, 'reset_time': '2026-12-01T00:00:00Z'},
+                         {'remaining_fraction': 0.0, 'reset_time': '2026-12-02T00:00:00Z'}]}]}}}
+        captures = [process.Capture(0, models, b'', 'EXITED', True),
+                    process.Capture(0, json.dumps(usage).encode(), b'', 'EXITED', True)]
+        class Handle:
+            def wait(self, timeout):
+                return captures.pop(0)
+        with patch.object(process, 'start', side_effect=lambda invocation: Handle()):
+            result = agy.inspect(self.binary, self.workspace, {})
+        self.assertEqual(result['models'][0]['quota_group'], 'group-1')
+        self.assertEqual(result['models'][0]['remaining_fraction'], 0.0)
+        self.assertIsNone(result['models'][2]['remaining_fraction'])
+
+    def test_catalog_failure_is_stable_and_quota_failure_is_unknown(self):
+        class Handle:
+            def __init__(self, capture): self.capture = capture
+            def wait(self, timeout): return self.capture
+        with patch.object(process, 'start', return_value=Handle(process.Capture(1, b'', b'private', 'EXITED', True))):
+            with self.assertRaises(agy.AdapterError) as raised:
+                agy.inspect(self.binary, self.workspace, {})
+        self.assertEqual(raised.exception.reason, 'MODELS_UNAVAILABLE')
+        with patch.object(process, 'start', side_effect=[
+            Handle(process.Capture(0, b'id\tModel\n', b'', 'EXITED', True)),
+            Handle(process.Capture(1, b'', b'private', 'EXITED', True))]):
+            result = agy.inspect(self.binary, self.workspace, {})
+        self.assertEqual(result['quota_status'], 'UNKNOWN')
+        self.assertIsNone(result['models'][0]['remaining_fraction'])
+
+    def test_permissions_preserve_existing_rules_and_never_modify_settings(self):
+        folder = self.home / '.gemini' / 'antigravity-cli'
+        folder.mkdir(parents=True)
+        settings = folder / 'settings.json'
+        original = json.dumps({'permissions': {'allow': ['read_file(*)'],
+            'ask': ['command(git status)'], 'deny': ['write_file(secret)']},
+            'unrelated': {'preserved': True}}).encode()
+        settings.write_bytes(original)
+        invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='read',
+            model='model', conversation_id=None, timeout=20, can_write=False, can_shell=False)
+        per_turn = json.loads(invocation.argv[invocation.argv.index('--settings') + 1])
+        self.assertEqual(per_turn['permissions']['allow'], ['read_file(*)'])
+        self.assertEqual(per_turn['permissions']['ask'], ['command(git status)'])
+        self.assertIn('write_file(secret)', per_turn['permissions']['deny'])
+        for rule in ('write_file(*)', 'command(*)', 'mcp(*)', 'unsandboxed(*)'):
+            self.assertIn(rule, per_turn['permissions']['deny'])
+        self.assertFalse(per_turn['allowNonWorkspaceAccess'])
+        self.assertEqual(settings.read_bytes(), original)
+        settings.write_text('{"permissions":{"allow":"unknown-shape"}}')
+        with self.assertRaises(agy.AdapterError):
+            agy.prepare(self.binary, self.workspace, {}, self.home, prompt='read',
+                model='model', conversation_id=None, timeout=20, can_write=False, can_shell=False)
+
+    def test_unknown_init_event_and_duplicate_json_keys_are_rejected(self):
+        for payload in [b'{"event":"init","event":"result"}\n',
+                        b'{"event":"init","init":{},"conversation_id":"id"}\n']:
+            decoded = agy.decode(process.Capture(0, payload, b'', 'EXITED', True),
+                workspace=self.workspace, model='model', conversation_id=None)
+            self.assertEqual(decoded['status'], 'ERROR')
+
+    def test_prepare_rejects_nonfinite_timeout_and_invalid_slug(self):
+        for timeout, model in [(float('nan'), 'model'), (0, 'model'), (20, '--bypass')]:
+            with self.assertRaises(agy.AdapterError):
+                agy.prepare(self.binary, self.workspace, {}, self.home, prompt='task', model=model,
+                    conversation_id=None, timeout=timeout, can_write=True, can_shell=True)
+
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows official install fallback')
+    def test_discovery_uses_official_localappdata_install_with_stale_path(self):
+        local = self.root / 'local'
+        binary = local / 'agy' / 'bin' / 'agy.exe'
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'fixture')
+        self.assertEqual(agy.find_executable(self.workspace, {'LOCALAPPDATA': str(local)}, self.home), binary)
+
+    def test_quota_maps_xhigh_label_and_explicit_model_objects(self):
+        models = [{'id': 'neon-xhigh', 'label': 'Gemini 4 Neon (XHigh)',
+                   'quota_group': None, 'remaining_fraction': None},
+                  {'id': 'other', 'label': 'Other label', 'quota_group': None, 'remaining_fraction': None}]
+        payload = {'status': 'SUCCESS', 'command': {'data': {'groups': [
+            {'id': 'neon', 'description': 'Models within this group: Gemini 4 Neon',
+             'models': [{'id': 'other'}], 'buckets': [{'remaining_fraction': 0, 'reset_time': 'later'}]}]}}}
+        agy._quota(payload, models)
+        self.assertEqual([model['remaining_fraction'] for model in models], [0.0, 0.0])
+
+
+
+@unittest.skipUnless(os.name == 'nt', 'Windows Job containment acceptance')
+class ProcessTests(unittest.TestCase):
+    def setUp(self):
+        self.assertIsNotNone(process, 'owned process containment must exist')
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+
+    def invoke(self, code, stdin=b''):
+        return process.Invocation(Path(sys.executable).resolve(), ('-c', code), self.root,
+                                  dict(os.environ), stdin)
+
+    def test_capture_eof_argv_unicode_and_stderr(self):
+        invocation = self.invoke('import sys; print(sys.stdin.read()); print("err",file=sys.stderr)', b'fixture stdin')
+        capture = process.start(invocation).wait(10)
+        self.assertEqual(capture.returncode, 0)
+        self.assertIn(b'fixture stdin', capture.stdout)
+        self.assertIn(b'err', capture.stderr)
+        if os.name == 'nt': self.assertTrue(capture.stopped)
+
+    def test_timeout_stops_descendant_after_root_exit_and_prevents_late_write(self):
+        marker = self.root / 'late.txt'
+        child = 'import time; from pathlib import Path; time.sleep(1.5); Path("late.txt").write_text("late")'
+        code = 'import subprocess,sys; subprocess.Popen([sys.executable,"-c",' + repr(child) + ']); print("root done")'
+        capture = process.start(self.invoke(code)).wait(.2)
+        self.assertEqual(capture.reason, 'TIMEOUT')
+        if os.name == 'nt': self.assertTrue(capture.stopped)
+        time.sleep(1.6)
+        self.assertFalse(marker.exists(), 'descendant wrote after runner reported containment stop')
+
+    def test_output_overflow_is_bounded_and_tree_stopped(self):
+        capture = process.start(self.invoke('import sys; sys.stdout.write("x"*4000000); sys.stdout.flush()')).wait(10)
+        self.assertEqual(capture.reason, 'OUTPUT_LIMIT')
+        self.assertLessEqual(len(capture.stdout), 1_048_576)
+        if os.name == 'nt': self.assertTrue(capture.stopped)
+
+    def test_cancel_stops_owned_tree(self):
+        handle = process.start(self.invoke('import time; time.sleep(30)'))
+        handle.cancel()
+        capture = handle.wait(10)
+        self.assertEqual(capture.reason, 'CANCELLED')
+        if os.name == 'nt': self.assertTrue(capture.stopped)
+
+    def test_invalid_wait_timeout_cleans_owned_child_without_false_stop_claim(self):
+        handle = process.start(self.invoke('import time; time.sleep(30)'))
+        with self.assertRaises(process.ProcessError) as raised:
+            handle.wait(float('nan'))
+        self.assertTrue(raised.exception.started)
+        # A bad wait argument must not leave a writable child alive.
+        if os.name == 'nt':
+            self.assertIsNone(handle.job._job)
+
+
+
+if __name__ == '__main__': unittest.main()

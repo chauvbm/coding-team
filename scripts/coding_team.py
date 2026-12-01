@@ -1,5 +1,5 @@
-"""Unified coding-team CLI: install, uninstall, policy status/commands, doctor, config check
-and orchestration ownership. Every invocation prints exactly one JSON object.
+"""Unified coding-team CLI for installation, policy, orchestration and external workers.
+Every invocation prints exactly one JSON object.
 
 Exit codes: 0 success or healthy; 1 valid but negative (doctor found problems,
 `orchestrator status` cannot claim); 2 error (including install conflicts).
@@ -305,9 +305,12 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
     report['problems'] = problems
     report['healthy'] = not problems
     if cfg['platform'] == 'codex':
-        from ct_bridge_cli import doctor_status
+        from ct_cli_workers import CliWorkerError, status
 
-        report['antigravity_desktop'] = doctor_status(skill_dir, project_dir or Path.cwd(), env, home)
+        try:
+            report['external_workers'] = status(cfg, env, home)
+        except CliWorkerError as error:
+            report['external_workers'] = error.as_dict()
     return report
 
 
@@ -331,14 +334,12 @@ def _parser():
     item.add_argument('--replace-unmanaged', action='store_true')
     item.add_argument('--overwrite-modified', action='store_true')
     item.add_argument('--recover', action='store_true')
-    item.add_argument('--desktop-worker', action='store_true')
 
     item = sub.add_parser('uninstall')
     item.add_argument('--platform', choices=PLATFORMS, required=True)
     scoped(item)
     item.add_argument('--dry-run', action='store_true')
     item.add_argument('--remove-modified', action='store_true')
-    item.add_argument('--desktop-worker', action='store_true')
 
     for name in ('status', 'command'):
         item = sub.add_parser(name)
@@ -348,16 +349,10 @@ def _parser():
         item.add_argument('--chat-id')
         item.add_argument('--state', type=Path)
 
-    from ct_bridge_cli import OPERATIONS
-
-    item = sub.add_parser('bridge')
-    item.add_argument('operation', choices=OPERATIONS)
-    item.add_argument('--platform', choices=PLATFORMS, required=True)
-    item.add_argument('--workspace', type=Path, required=True)
-    item.add_argument('--task-id')
-    item.add_argument('--attempt', type=int)
-    item.add_argument('--payload-stdin', action='store_true')
-    item.add_argument('--wait-seconds', type=int, default=0)
+    item = sub.add_parser('external')
+    item.add_argument('operation', choices=('inspect', 'run', 'ack'))
+    item.add_argument('provider', choices=('agy', 'claude', 'codex'))
+    item.add_argument('--platform', choices=PLATFORMS)
 
     item = sub.add_parser('doctor')
     item.add_argument('--platform', choices=PLATFORMS)
@@ -398,13 +393,13 @@ def _install(args, env, home):
                                            ('--overwrite-modified', args.overwrite_modified)) if value]
         if extra:
             raise CliError('--recover performs a real recovery and cannot be combined with '
-                           + ', '.join(extra) + '; only --platform, --scope, --project-dir and --desktop-worker apply')
-        result = ct_install.recover(cfg, desktop_worker=args.desktop_worker, **_context(args, env, home))
+                           + ', '.join(extra) + '; only --platform, --scope and --project-dir apply')
+        result = ct_install.recover(cfg, **_context(args, env, home))
         return dict(result, platform=cfg['platform']), 0
-    default_rules = args.scope == 'user' and not args.desktop_worker
+    default_rules = args.scope == 'user'
     plan = ct_install.build_plan(SOURCE_ROOT, cfg, default=args.default,
                                  global_rules=default_rules if args.global_rules is None else args.global_rules,
-                                 python=sys.executable, docs_mcp=args.docs_mcp, desktop_worker=args.desktop_worker,
+                                 python=sys.executable, docs_mcp=args.docs_mcp,
                                  **_context(args, env, home))
     result = ct_install.apply_plan(plan, dry_run=args.dry_run, replace_unmanaged=args.replace_unmanaged,
                                    overwrite_modified=args.overwrite_modified)
@@ -414,48 +409,70 @@ def _install(args, env, home):
 def _uninstall(args, env, home):
     cfg = _config(args.platform)
     result = ct_install.uninstall(cfg, dry_run=args.dry_run, remove_modified=args.remove_modified,
-                                  desktop_worker=args.desktop_worker,
                                   **_context(args, env, home))
     return dict(result, platform=cfg['platform'], scope=args.scope), 0
 
 
 def _policy(args, env, home):
     cfg = _config(resolve_platform(args.platform, env))
-    public = None
-    if args.action == 'command':
-        from ct_bridge_cli import command, is_bridge_control
-        from ct_bridge_commands import help_view, is_public_family, parse_public
-
-        public = parse_public(args.text)
-        if public == (None, 'help'):
-            return help_view(cfg['platform'], 'native'), 0
-        if public == (None, 'listen'):
-            return {'ok': False, 'state': 'NOT_READY', 'reason': 'WORKER_REQUIRED',
-                    'next_action': 'Install the managed Antigravity desktop worker, then /coding-team listen'}, 1
-        if is_public_family(args.text) or is_bridge_control(args.text):
-            return command(args, SOURCE_ROOT, cfg['platform'], env, home)
     state = args.state or target_paths(cfg, 'user', env, home, None)['state_file']
-    chat_id = args.chat_id if args.chat_id is not None else chat_id_from_env(cfg, env)
-    if public == (None, 'status'):
-        from ct_bridge_cli import connection_view
-
-        inter_app = connection_view(cfg['platform'], SOURCE_ROOT, env, home)
-        try:
-            result = ct_policy.describe(ct_policy.load_state(state), chat_id)
-        except Exception as error:
-            return dict(_error(error, args.action), inter_app=inter_app), 2
-        return dict(result, platform=cfg['platform'], state_path=Path(state).as_posix(), inter_app=inter_app), 0
+    runtime_id = chat_id_from_env(cfg, env)
+    chat_id = args.chat_id if args.chat_id is not None else runtime_id
     if args.action == 'status':
         result = ct_policy.describe(ct_policy.load_state(state), chat_id)
     else:
+        import ct_cli_workers
+
+        external = ct_cli_workers.parse_command(args.text)
+        if external is not None:
+            provider, action = external
+            if args.chat_id is not None:
+                raise ct_cli_workers.CliWorkerError('CHAT_OVERRIDE')
+            result = ct_cli_workers.control(cfg, env, home, provider, action,
+                                            state_path=args.state)
+            return result, (0 if result.get('ok', True) else 1)
+        scope, _ = ct_policy.parse_command(args.text)
         result = ct_policy.apply_command(state, args.text, chat_id)
+        if scope == 'help':
+            return {'help': [*result['help'], *ct_cli_workers.help_lines()]}, 0
+        if scope == 'status' and args.chat_id is None:
+            configured = target_paths(cfg, 'user', env, home, None)['state_file']
+            if Path(state).resolve() == Path(configured).resolve():
+                try:
+                    result['external_workers'] = ct_cli_workers.status(cfg, env, home)
+                except ct_cli_workers.CliWorkerError as error:
+                    result['external_workers'] = error.as_dict()
     return dict(result, platform=cfg['platform'], state_path=Path(state).as_posix()), 0
 
 
-def _bridge(args, env, home):
-    from ct_bridge_cli import bridge_command
+def _external(args, env, home):
+    from ct_cli_workers import CliWorkerError, execute
 
-    return bridge_command(args, SOURCE_ROOT, env, home, sys.stdin.buffer)
+    cfg = _config(resolve_platform(args.platform, env))
+    payload = {}
+    if args.operation != 'inspect':
+        limit = 256 * 1024
+        raw = sys.stdin.buffer.read(limit + 1)
+        if len(raw) > limit:
+            raise CliWorkerError('INVALID_PAYLOAD')
+        try:
+            payload = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields)
+        except (UnicodeError, ValueError, RecursionError):
+            raise CliWorkerError('INVALID_PAYLOAD') from None
+        if not isinstance(payload, dict):
+            raise CliWorkerError('INVALID_PAYLOAD')
+    result = execute(cfg, env, home, args.provider, args.operation, payload, SOURCE_ROOT)
+    failed = result.get('ok') is False or result.get('status') in ('ERROR', 'UNKNOWN')
+    return result, (1 if failed else 0)
+
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate payload field')
+        result[key] = value
+    return result
 
 
 def _doctor(args, env, home):
@@ -532,12 +549,22 @@ def _orchestrator(args, env, home):
 
 HANDLERS = {'install': _install, 'uninstall': _uninstall, 'status': _policy, 'command': _policy,
             'doctor': _doctor, 'check-config': _check_config, 'orchestrator': _orchestrator,
-            'bridge': _bridge}
+            'external': _external}
 
 
 def _error(error, action):
-    if action == 'bridge':
-        return {'ok': False, 'state': 'NOT_READY', 'reason': 'INVALID_BRIDGE_COMMAND'}
+    try:
+        from ct_cli_workers import CliWorkerError
+    except ImportError:
+        CliWorkerError = ()
+
+    if isinstance(error, CliWorkerError):
+        result = error.as_dict()
+        if action == 'command':
+            result['automatic_use_allowed'] = False
+        return result
+    if action == 'external':
+        return {'ok': False, 'reason': 'EXTERNAL_COMMAND_FAILED'}
     result: dict[str, object] = {'error': str(error), 'error_type': type(error).__name__}
     paths = getattr(error, 'paths', None)
     if paths:

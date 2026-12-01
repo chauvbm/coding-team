@@ -63,42 +63,29 @@ class RuntimePackageTests(unittest.TestCase):
         self.assertNotIn('platforms/a.json', manifest['files'])
         self.assertEqual(manifest['platform'], 'b')
 
-    def test_worker_source_is_available_only_in_full_or_antigravity_packages(self):
+    def test_desktop_worker_directory_is_not_a_runtime_resource(self):
         worker = self.root / 'workers/antigravity/SKILL.md'
         worker.parent.mkdir(parents=True)
-        worker.write_bytes(b'worker instructions\r\n')
-        (self.root / 'platforms/codex.json').write_text('{}')
-        (self.root / 'platforms/antigravity.json').write_text('{}')
-        for platform in (None, 'codex', 'antigravity'):
-            with self.subTest(platform=platform):
-                output = self.root.parent / ((platform or 'all') + '.zip')
-                builder.build_package(self.root, output, platform)
-                with zipfile.ZipFile(output) as archive:
-                    manifest = json.loads(archive.read('coding-team/runtime-package.json'))
-                    self.assertEqual('workers/antigravity/SKILL.md' in manifest['files'],
-                                     platform in (None, 'antigravity'))
-                    if platform in (None, 'antigravity'):
-                        self.assertEqual(archive.read('coding-team/workers/antigravity/SKILL.md'),
-                                         b'worker instructions\n')
-
-    def test_retired_cli_resources_are_not_distributed(self):
-        (self.root / 'scripts/ct_external.py').write_bytes(b'retired')
-        (self.root / 'references/antigravity-cli.md').write_bytes(b'retired')
+        worker.write_bytes(b'obsolete instructions\n')
         builder.build_package(self.root, self.out)
         with zipfile.ZipFile(self.out) as archive:
-            self.assertNotIn('coding-team/scripts/ct_external.py', archive.namelist())
-            self.assertNotIn('coding-team/references/antigravity-cli.md', archive.namelist())
+            self.assertFalse(any(name.startswith('coding-team/workers/') for name in archive.namelist()))
 
-    def test_release_packages_install_native_and_desktop_components(self):
-        required = {'scripts/ct_bridge_install.py', 'scripts/ct_bridge_binding.py',
-                    'scripts/ct_bridge_store.py', 'scripts/ct_bridge_files.py',
-                    'scripts/ct_bridge_control.py', 'scripts/ct_bridge_attempts.py',
-                    'scripts/ct_bridge_cli.py', 'scripts/ct_bridge_roles.py',
-                    'scripts/ct_bridge_scopes.py', 'scripts/ct_roles.py',
-                    'agents/roles/roles.json'}
-        retired = {'scripts/ct_antigravity.py', 'scripts/ct_winjob.py', 'scripts/ct_external.py',
-                   'scripts/ct_external_store.py', 'scripts/ct_external_workspace.py',
-                   'references/antigravity-cli.md'}
+    def test_cli_runtime_resources_are_distributed(self):
+        (self.root / 'scripts/ct_cli_workers.py').write_bytes(b'# controller\n')
+        (self.root / 'references/antigravity-cli.md').write_bytes(b'adapter guide\n')
+        (self.root / 'references/cli-workers.md').write_bytes(b'worker guide\n')
+        builder.build_package(self.root, self.out)
+        with zipfile.ZipFile(self.out) as archive:
+            self.assertIn('coding-team/references/antigravity-cli.md', archive.namelist())
+            self.assertEqual(archive.read('coding-team/references/antigravity-cli.md'), b'adapter guide\n')
+            self.assertEqual(archive.read('coding-team/references/cli-workers.md'), b'worker guide\n')
+            self.assertEqual(archive.read('coding-team/scripts/ct_cli_workers.py'), b'# controller\n')
+
+    def test_release_packages_install_native_roles_and_cli_controls(self):
+        required = {'scripts/ct_cli_workers.py', 'scripts/ct_cli_worker_state.py',
+                    'scripts/ct_agy_cli.py', 'scripts/ct_cli_process.py', 'scripts/ct_roles.py',
+                    'references/cli-workers.md', 'agents/roles/roles.json'}
         for platform in (None, 'codex', 'antigravity', 'claude-code'):
             with self.subTest(platform=platform):
                 root = self.root.parent / ('release-' + (platform or 'all'))
@@ -107,7 +94,8 @@ class RuntimePackageTests(unittest.TestCase):
                 with zipfile.ZipFile(bundle) as archive:
                     document = json.loads(archive.read('coding-team/runtime-package.json'))
                     self.assertTrue(required <= document['files'].keys())
-                    self.assertFalse(retired & document['files'].keys())
+                    self.assertFalse(any(name.startswith(('scripts/ct_bridge_', 'workers/'))
+                                         for name in document['files']))
                     self.assertFalse({'tests', 'giai-doan1', 'evaluations', 'graphify-out'}
                                      & {name.split('/', 1)[0] for name in document['files']})
                     for name, metadata in document['files'].items():
@@ -117,7 +105,9 @@ class RuntimePackageTests(unittest.TestCase):
                 home = root / 'home'
                 home.mkdir()
                 env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
-                           CODEX_HOME=str(home / '.codex'), PYTHONIOENCODING='utf-8')
+                           CODEX_HOME=str(home / '.codex'), PYTHONIOENCODING='utf-8',
+                           CODEX_THREAD_ID='package-fixture', CLAUDE_CODE_SESSION_ID='package-fixture',
+                           ANTIGRAVITY_CONVERSATION_ID='package-fixture')
                 for name in ('CLAUDE_CONFIG_DIR', 'GEMINI_CONFIG_DIR'):
                     env.pop(name, None)
                 cli = root / 'extracted/coding-team/scripts/coding_team.py'
@@ -127,17 +117,31 @@ class RuntimePackageTests(unittest.TestCase):
                                             cwd=root, env=env, capture_output=True, text=True, timeout=45)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     installed = json.loads(Path(json.loads(result.stdout)['manifest']).read_bytes())
+                    self.assertIn('agents_dir', installed['files'])
+                    for name in required:
+                        self.assertIn(name, installed['files']['skill_dir'])
+                    status = subprocess.run([sys.executable, str(cli), 'command', '/coding-team status',
+                                             '--platform', target], cwd=root, env=env,
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+                    data = json.loads(status.stdout)
+                    self.assertEqual(data['effective_policy'], 'ON')
                     if target == 'codex':
-                        self.assertEqual((installed['bridge_abi'], installed['component']), (2, 'leader'))
-                        self.assertEqual(installed['state_path'],
-                                         (home / '.codex/coding-team/state.json').as_posix())
-                    if target == 'antigravity':
-                        worker = subprocess.run([sys.executable, str(cli), 'install', '--platform', target,
-                                                 '--desktop-worker'], cwd=root, env=env,
-                                                capture_output=True, text=True, timeout=45)
-                        self.assertEqual(worker.returncode, 0, worker.stdout + worker.stderr)
-                        installed = json.loads(Path(json.loads(worker.stdout)['manifest']).read_bytes())
-                        self.assertEqual((installed['bridge_abi'], installed['component']), (2, 'worker'))
+                        self.assertFalse(data['external_workers']['agy']['enabled'])
+                        self.assertEqual(data['external_workers']['agy']['active_runs'], 0)
+                        for action, expected in (('on', True), ('off', False)):
+                            control = subprocess.run(
+                                [sys.executable, str(cli), 'command', '/coding-team agy ' + action,
+                                 '--platform', target], cwd=root, env=env,
+                                capture_output=True, text=True, timeout=30)
+                            self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
+                            observed = subprocess.run(
+                                [sys.executable, str(cli), 'command', '/coding-team status',
+                                 '--platform', target], cwd=root, env=env,
+                                capture_output=True, text=True, timeout=30)
+                            self.assertEqual(observed.returncode, 0, observed.stdout + observed.stderr)
+                            self.assertEqual(json.loads(observed.stdout)['external_workers']['agy']['enabled'],
+                                             expected)
                 self.assertFalse((home / '.codex/coding-team/external').exists())
 
     def test_unknown_platform_rejected_before_output(self):
