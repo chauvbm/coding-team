@@ -14,7 +14,7 @@ The Leader runs the installed `command` entry for these controls using the curre
 
 Use the installed `coding_team.py` with the workspace selected as the tool's working directory. The examples use `python` as shorthand for the interpreter needed by your installation.
 
-1. Select the role and scope. Check the workspace before delegating. Keep a single writer for a workspace occupied by a CLI turn, including work by the Leader and native agents. Use independent authorized worktrees for simultaneous CLI turns. The runner checks Agy opt-in again at launch and reserves the workspace through acknowledgment.
+1. Select the role and scope, then apply the [executor priorities](../SKILL.md#roles-and-delegation). Check the workspace before delegating. Keep a single writer for a workspace occupied by a CLI turn, including work by the Leader and native agents. Use independent authorized worktrees for simultaneous CLI turns. The runner checks Agy opt-in again at launch and reserves the workspace through acknowledgment.
 2. Use `python <skill-dir>/scripts/coding_team.py external inspect agy --platform codex`. Choose a model ID from the returned catalog using the work's difficulty, the available quota groups and the user's preferences. Make a fresh selection each turn. The runtime refuses an ID that disappeared or has exhausted known quota. An unknown quota leaves availability unverified. If usable models are unavailable, check the workspace before transferring the assignment to a native agent.
 3. Use `python <skill-dir>/scripts/coding_team.py external run agy --platform codex` with one UTF-8 JSON object on standard input. Use a unique `run_id` for each turn and preserve the `work_item_id` for related turns. Pass the original user requirements and exact artifact or baseline in the assignment when asking for review. The runner checks the model and quota again, then returns one JSON result.
 
@@ -33,7 +33,7 @@ Use the installed `coding_team.py` with the workspace selected as the tool's wor
 
 Give writing roles explicit relative file paths. For `ct-test-engineer`, provide `test_paths` covering the assigned writes. Use `check_outputs` for any approved output of a verification role. Treat runtime results as worker evidence. Check scope, actual changes and tests before accepting the work. Report the effective model only when it is observed from the runtime. Keep a captured result with your normal planning record when you need it across context changes.
 
-Agy turns use file tools for reading and editing, with the existing account and per-turn restrictions. The Leader or a native worker runs required terminal checks. The job holds ownership until the actor checks the actual file changes and the runner confirms process quiescence.
+Agy turns use file tools for reading and editing. Give the worker the relevant files, documentation or excerpts, and any captured output it needs to reason from. The Leader or a native worker runs required terminal and browser checks. The job holds ownership until the actor checks the actual file changes and the runner confirms process quiescence.
 
 ## Acknowledge and continue
 

@@ -53,7 +53,14 @@ Use Coding Team when the host makes the skill available and the task calls for t
 
 ## Roles and delegation
 
-Choose the role and work item first. For an enabled CLI worker, inspect the provider's current models and quota, select an exact model for the assignment, and use `external run`. Assign file work to the CLI and run terminal checks through native execution. Verify scope and reconcile the result before reusing its worktree. A native subagent can take the work when the CLI worker is unavailable and the worktree is free. [External CLI workers](references/cli-workers.md)
+Choose the role and work item first. Prefer an opted-in Agy CLI worker when its tools, model, quota and workspace fit the assignment:
+
+- Visual UI design and implementation, including layout, typography and responsive behavior.
+- Bounded routine file work, including codebase exploration, summaries of supplied docs, test drafting and analysis of captured test output.
+
+Consider Agy alongside native workers for demanding work such as architecture analysis, diagnosis from evidence, complex implementation and independent review. Choose by the assignment's quality needs and required tools. Before each Agy turn, inspect current models and quota and select the exact model for the work. Favor an economical model that meets the quality needs of routine work.
+
+The Leader or a native worker runs terminal and browser checks. A native subagent can take the work when Agy is unsuitable or unavailable and the worktree is free. Verify scope and reconcile the result before reusing the worktree. [External CLI workers](references/cli-workers.md)
 
 | Role | Purpose | Ledger role |
 | --- | --- | --- |
