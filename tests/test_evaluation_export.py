@@ -1,11 +1,17 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
+import stat
+import subprocess
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/export_evaluation_inputs.py'
+sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location('export_evaluation', SCRIPT)
 exporter = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(exporter)
@@ -54,18 +60,33 @@ class ExportTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_link_preflight_precedes_explicit_and_temporary_destinations(self):
-        original = Path.is_symlink
-        # Match the canonical path used by export_inputs (Windows may expand 8.3 temp paths).
-        for folder in ('scripts', 'platforms'):
-            self.check_link_preflight(original, (self.root / folder / 'example.txt').resolve())
+        for folder, mode, attributes in (('scripts', stat.S_IFLNK, 0), ('platforms', stat.S_IFREG, 0x400)):
+            with self.subTest(folder=folder):
+                path = (self.root / folder / 'example.txt').resolve()
+                self.check_link_preflight(path, SimpleNamespace(st_mode=mode, st_file_attributes=attributes))
 
-    def check_link_preflight(self, original, linked):
-        with mock.patch.object(Path, 'is_symlink', lambda p: p == linked or original(p)), \
+    def check_link_preflight(self, linked, info):
+        original = Path.lstat
+        with mock.patch.object(Path, 'lstat', lambda p: info if p == linked else original(p)), \
                 mock.patch.object(exporter.tempfile, 'mkdtemp') as create_temp:
             for output in (self.output, None):
                 with self.assertRaises(ValueError):
                     exporter.export_inputs(self.root, self.fixture, output)
             create_temp.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows directory junction')
+    def test_junction_is_rejected_before_export_creates_output(self):
+        folder = self.root / 'scripts' / 'junction-fixture'
+        other = self.root.parent / 'fixture-directory'
+        other.mkdir()
+        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(folder), str(other)],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            self.skipTest('junctions unavailable: ' + result.stderr)
+        self.addCleanup(folder.rmdir)
+        with self.assertRaisesRegex(ValueError, 'linked skill resource'):
+            exporter.export_inputs(self.root, self.fixture, self.output)
         self.assertFalse(self.output.exists())
 
     def test_real_links_are_rejected_without_copy_or_output(self):

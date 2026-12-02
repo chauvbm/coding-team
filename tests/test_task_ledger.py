@@ -160,6 +160,24 @@ class LedgerTests(unittest.TestCase):
         saved = ledger.read_json(self.path)
         self.assertEqual(saved['audit'][-1]['work_states'], saved['work_items'])
 
+    def test_cancellation_requires_reaffirmation_after_snapshot_change(self):
+        state = self.start()
+        state['work_items'] = [{'id': 'job', 'owner': 'writer', 'files': [], 'status': 'CANCELLED',
+                               'cancellation': {'reason': 'duplication', 'authority': 'user request',
+                                                'spec': 's1', 'plan': 'p1', 'snapshot': 'tree1',
+                                                'acceptance_unchanged': True}}]
+        self.review(state)
+        self.assertEqual(ledger.update(self.path, state, 0, 'record cancellation')['delivery'], 'PASS')
+        state = ledger.read_json(self.path)
+        state['baseline']['snapshot'] = 'tree2'
+        self.review(state)
+        report = ledger.update(self.path, state, 1, 'verify new snapshot')
+        self.assertEqual(report['delivery'], 'HOLD')
+        self.assertTrue(any('job' in blocker and 'reaffirm' in blocker for blocker in report['blockers']))
+        state = ledger.read_json(self.path)
+        state['work_items'][0]['cancellation']['snapshot'] = 'tree2'
+        self.assertEqual(ledger.update(self.path, state, 2, 'reaffirm cancellation')['delivery'], 'PASS')
+
     def test_final_qa_rejection_cannot_be_hidden_by_another_reviewer(self):
         state = self.start()
         self.review(state, person='qa-a', verdict='REJECTED')
@@ -401,6 +419,89 @@ class LedgerTests(unittest.TestCase):
         closure = self.review(state, 'QA', 'independent', issues=['bug'])
         state['issues'][0]['closed_by'] = closure['id']
         self.assertEqual(self.fixture_readiness(state)['delivery'], 'PASS')
+
+    def test_new_writer_originators_require_roles_on_all_recording_routes(self):
+        new = self.initial()
+        self.material(new)
+        issue = new['issues'][0]
+        origin = {'reviewer': 'writer', 'statement': 'original defect'}
+        issue['originators'] = [origin]
+        with self.assertRaisesRegex(ValueError, 'writer originator.*role'):
+            ledger.initialize(self.path, new)
+        self.assertFalse(self.path.exists())
+
+        self.start()
+        before = self.path.read_bytes()
+        state = ledger.read_json(self.path)
+        state['issues'].append(issue)
+        with self.assertRaisesRegex(ValueError, 'writer originator.*role'):
+            ledger.update(self.path, state, 0, 'new issue')
+        with self.assertRaisesRegex(ValueError, 'writer originator.*role'):
+            ledger.mutate(self.path, 'add-issue', 0, 'new issue', issue)
+        self.assertEqual(self.path.read_bytes(), before)
+
+        state = ledger.read_json(self.path)
+        self.material(state)
+        ledger.mutate(self.path, 'add-issue', 0, 'record nonwriter origin', state['issues'][0])
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'writer originator.*role'):
+            ledger.mutate(self.path, 'update-issue', 1, 'append writer origin',
+                          {'id': 'bug', 'append_originators': [origin]})
+        self.assertEqual(self.path.read_bytes(), before)
+        ledger.mutate(self.path, 'update-issue', 1, 'record writer origin',
+                      {'id': 'bug', 'append_originators': [{**origin, 'role': 'Developer'}]})
+
+    def test_originator_role_must_be_a_nonempty_string_when_present(self):
+        state = self.start()
+        self.material(state)
+        for role in ('', None, []):
+            state['issues'][0]['originators'][0]['role'] = role
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, 'originator role'):
+                ledger.validate(state)
+
+    def test_legacy_writer_role_clarification_is_audited_and_preserves_attribution(self):
+        state = self.start()
+        self.material(state)
+        original = {'reviewer': 'writer', 'statement': 'original defect'}
+        state['issues'][0]['originators'] = [original]
+        ledger.save(self.path, state)  # Stored pre-role ledger.
+        state = ledger.read_json(self.path)
+        confirmation = self.review(state, 'Developer', 'writer', issues=['bug'])
+        state['issues'][0].update(status='RESOLVED', closed_by=confirmation['id'])
+        self.review(state)
+        report = ledger.update(self.path, state, 0, 'original confirmation')
+        self.assertEqual(report['delivery'], 'HOLD')
+        state = ledger.read_json(self.path)
+        closure = self.review(state, 'QA', 'independent', issues=['bug'])
+        state['issues'][0]['closed_by'] = closure['id']
+        report = ledger.update(self.path, state, 1, 'independent closure')
+        self.assertEqual(report['delivery'], 'HOLD')
+        self.assertTrue(any('bug' in blocker and 'role' in blocker for blocker in report['blockers']))
+
+        before = self.path.read_bytes()
+        state = ledger.read_json(self.path)
+        state['issues'][0]['originators'][0]['role'] = 'Developer'
+        with self.assertRaisesRegex(ValueError, 'attribution cannot be rewritten'):
+            ledger.update(self.path, state, 2, 'direct attribution edit')
+        clarification = {'id': 'bug', 'clarify_originator_role':
+                         {'index': 0, 'reviewer': 'writer', 'role': 'Developer'}}
+        with self.assertRaisesRegex(ValueError, 'reviewer'):
+            ledger.mutate(self.path, 'update-issue', 2, 'wrong origin identity',
+                          {**clarification, 'clarify_originator_role':
+                           {**clarification['clarify_originator_role'], 'reviewer': 'someone else'}})
+        self.assertEqual(self.path.read_bytes(), before)
+
+        result = self.narrow_cli('update-issue', 2, clarification)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['delivery'], 'PASS')
+        saved = ledger.read_json(self.path)
+        self.assertEqual(saved['issues'][0]['originators'], [{**original, 'role': 'Developer'}])
+        self.assertEqual(saved['audit'][-1]['originator_role_clarification'],
+                         {'issue': 'bug', 'index': 0, 'reviewer': 'writer', 'role': 'Developer'})
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'already.*role'):
+            ledger.mutate(self.path, 'update-issue', 3, 'replace clarified role', clarification)
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_stale_pair_snapshot_and_self_qa_hold(self):
         state = self.start()
@@ -712,6 +813,12 @@ class LedgerTests(unittest.TestCase):
         state = self.start()
         self.material(state)
         self.assertEqual(self.narrow_cli('add-issue', 0, state['issues'][0]).returncode, 0)
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'legacy writer'):
+            ledger.mutate(self.path, 'update-issue', 1, 'change nonwriter legacy attribution',
+                          {'id': 'bug', 'clarify_originator_role':
+                           {'index': 0, 'reviewer': 'original', 'role': 'Architect'}})
+        self.assertEqual(self.path.read_bytes(), before)
         extra = {'reviewer': 'other', 'statement': 'same reproduced failure'}
         result = self.narrow_cli('update-issue', 1,
                                  {'id': 'bug', 'append_aliases': ['duplicate'], 'append_originators': [extra]})

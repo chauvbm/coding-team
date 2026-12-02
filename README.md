@@ -93,7 +93,7 @@ python ~/src/coding-team/scripts/coding_team.py install --platform <p> --recover
 python ~/src/coding-team/scripts/coding_team.py doctor --platform <p>
 ```
 
-`doctor` reports the manifest and managed files, unfinished journals, legacy rules requiring cleanup, role readiness, model configuration and Superpowers discovery. The Leader checks which skills the current session offers. An installed copy infers its platform from its manifest.
+`doctor` reports the manifest and managed files, unfinished journals, legacy rules requiring cleanup, role readiness, model configuration and Superpowers discovery. It reports role guarantees as `unverified` when the installed agent or adapter lacks matching manifest and render evidence. The Leader checks which skills the current session offers. An installed copy infers its platform from its manifest.
 
 ### Upgrade an existing installation
 
@@ -152,11 +152,11 @@ An L2 task that matches no earlier condition goes to coding-team. File count alo
 
 | Platform | Runtime smoke test | Runtime version | Date |
 | --- | --- | --- | --- |
-| Claude Code | not yet verified | - | - |
+| Claude Code | [not yet verified](evaluations/2026-11-14-platform-smoke/claude-code.json) | 2.1.321 (desktop) | 2026-11-14 |
 | Codex | not yet verified | - | - |
 | Antigravity | not yet verified | - | - |
 
-This table is filled only from a published smoke record, `evaluations/<date>-platform-smoke/release.json` (per-platform results in `evaluations/<date>-platform-smoke/<platform>.json`), produced with the [platform smoke kit](docs/smoke/platform-smoke.md). Passing unit tests and a valid platform config do not verify a runtime.
+The [published smoke record](evaluations/2026-11-14-platform-smoke/release.json) identifies the source commit and which checks ran. Use the [platform smoke kit](docs/smoke/platform-smoke.md) to verify a new build on the installed runtimes.
 
 ## Known limitations
 

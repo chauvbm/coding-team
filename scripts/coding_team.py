@@ -90,10 +90,7 @@ def resolve_platform(arg, env) -> str:
     platform = _manifest_platform()
     if platform:
         return platform
-    try:
-        platform = detect_platform(env)
-    except (OSError, ValueError):  # an installed copy only ships its own platform config
-        platform = None
+    platform = detect_platform(env)
     if platform is None:
         raise ValueError('cannot determine platform; pass --platform')
     return platform
@@ -239,7 +236,10 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
         report['manifest'], report['manifest_error'] = 'invalid', str(error)
 
     modified, missing = [], []
-    for label, entries in (manifest or {}).get('files', {}).items():
+    managed = (manifest or {}).get('files', {})
+    config_matches = False
+    config_rel = f'platforms/{cfg["platform"]}.json'
+    for label, entries in managed.items():
         for rel, digest in entries.items():
             path = Path(paths[label]) / rel
             try:
@@ -252,6 +252,11 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
                 continue
             if _sha(data) != digest:
                 modified.append(path.as_posix())
+            elif label == 'skill_dir' and rel == config_rel:
+                try:
+                    config_matches = json.loads(data.decode('utf-8-sig')) == cfg
+                except ValueError:
+                    pass
     report['modified_files'], report['missing_files'] = sorted(modified), sorted(missing)
     report['journal_present'] = Path(paths['journal_file']).exists()
 
@@ -262,17 +267,22 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
     agents = {}
     for role_id, role in roles.items():
         for variant_id, caps in role['variants'].items():
-            rel, _ = render_agent(role_id, variant_id, roles, cfg, mcp_tools)
+            rel, expected = render_agent(role_id, variant_id, roles, cfg, mcp_tools)
             path = Path(paths['agents_dir']) / rel
             try:
                 data = path.read_bytes()
             except OSError:
                 data = None
+            evidence_matches = (config_matches and data == expected
+                                and _sha(data) == managed.get('agents_dir', {}).get(rel))
+            role_guarantees = guarantees(caps, cfg, mcp_tools)
+            if not evidence_matches:
+                role_guarantees = dict.fromkeys(role_guarantees, 'unverified')
             agents[variant_id] = {
                 'present': data is not None,
                 'requested_tier': resolve_tier(cfg, role_id)['tier'],
                 'model_in_file': None if data is None else _model_in_file(data, cfg['agent_format']),
-                'guarantees': guarantees(caps, cfg, mcp_tools),
+                'guarantees': role_guarantees,
             }
     report['agents'] = agents
     report['model_availability'] = 'unverified'

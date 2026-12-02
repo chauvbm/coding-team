@@ -241,7 +241,10 @@ def target_paths(cfg, scope: str, env: Mapping[str, str], home: Path,
 def detect_platform(env: Mapping[str, str]) -> str | None:
     matches = []
     for name in PLATFORMS:
-        cfg = load_platform(name)
+        try:
+            cfg = load_platform(name)
+        except FileNotFoundError:  # A filtered package ships just one adapter.
+            continue
         if any(_env_value(env, key) is not None for key in cfg['detect_env']):
             matches.append(name)
     return matches[0] if len(matches) == 1 else None

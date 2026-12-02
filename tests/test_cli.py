@@ -264,6 +264,32 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 2, data)
         self.assertIn('error', data)
 
+    def test_doctor_guarantees_require_intact_installed_agent_and_config(self):
+        self.install()
+        agent = self.agents / 'ct-reviewer.md'
+        original = agent.read_bytes()
+        agent.write_bytes(original + b'\nlocal edit\n')
+        code, report, _ = self.run_cli('doctor', '--platform', 'claude-code')
+        self.assertEqual(code, 1, report)
+        self.assertEqual(set(report['agents']['ct-reviewer']['guarantees'].values()), {'unverified'})
+        self.assertEqual(report['agents']['ct-architect']['guarantees']['no_delegate'], 'ENFORCED')
+
+        agent.write_bytes(original)
+        config = self.skill / 'platforms/claude-code.json'
+        original_config = config.read_bytes()
+        config.write_bytes(original_config + b'\n')
+        code, report, _ = self.run_cli('doctor', '--platform', 'claude-code')
+        self.assertEqual(code, 1, report)
+        self.assertEqual(set(report['agents']['ct-architect']['guarantees'].values()), {'unverified'})
+
+        config.write_bytes(original_config)
+        manifest = self.skill / 'install-manifest.json'
+        info = json.loads(manifest.read_text(encoding='utf-8'))
+        info['files']['agents_dir'].pop('ct-reviewer.md')
+        manifest.write_text(json.dumps(info), encoding='utf-8')
+        _, report, _ = self.run_cli('doctor', '--platform', 'claude-code')
+        self.assertEqual(set(report['agents']['ct-reviewer']['guarantees'].values()), {'unverified'})
+
     def test_retired_controls_explain_host_skill_and_preserve_legacy_data(self):
         self.state.parent.mkdir(parents=True)
         legacy = b'{"schema_version": 1, "global_policy": "ON", "chat_policies": {}}'

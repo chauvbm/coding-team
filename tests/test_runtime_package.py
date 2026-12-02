@@ -71,6 +71,23 @@ class RuntimePackageTests(unittest.TestCase):
         with zipfile.ZipFile(self.out) as archive:
             self.assertFalse(any(name.startswith('coding-team/workers/') for name in archive.namelist()))
 
+    def test_filtered_package_detects_platform_and_reports_invalid_adapter(self):
+        bundle = builder.build_package(SCRIPT.parents[1], self.out, platform='claude-code')
+        extracted = self.out.parent / 'extracted'
+        with zipfile.ZipFile(bundle) as archive:
+            archive.extractall(extracted)
+        package = extracted / 'coding-team'
+        env = dict(os.environ, CLAUDECODE='1')
+        cli = [sys.executable, str(package / 'scripts/coding_team.py'), 'check-config']
+        result = subprocess.run(cli, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['platform'], 'claude-code')
+
+        (package / 'platforms/codex.json').write_text('{}', encoding='utf-8')
+        invalid = subprocess.run(cli, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(invalid.returncode, 2, invalid.stdout + invalid.stderr)
+        self.assertIn('schema', json.loads(invalid.stdout)['error'])
+
     def test_cli_runtime_resources_are_distributed(self):
         (self.root / 'scripts/ct_cli_workers.py').write_bytes(b'# controller\n')
         (self.root / 'references/antigravity-cli.md').write_bytes(b'adapter guide\n')

@@ -18,7 +18,7 @@ import shutil
 import ct_rules
 from ct_platform import resolve_config_root, target_paths
 from ct_roles import load_roles, render_all
-from ct_storage import LinkedPathError, atomic_write, locked, reject_links
+from ct_storage import LinkedPathError, atomic_write, lock_path, locked, reject_links
 
 MANIFEST_NAME = 'install-manifest.json'
 LOCK_TIMEOUT = 30
@@ -453,33 +453,39 @@ def _stamp(backup_root):
 
 
 def _verify_backups(entries, backup_root):
-    bad = []
+    """Return verified backup bytes in journal order and any paths that failed validation."""
+    verified, bad = [], []
     for entry in entries:
         if not entry['existed']:
+            verified.append(None)
             continue
         backup = entry.get('backup')
         try:
-            ok = (isinstance(backup, str) and _inside(backup, backup_root)
-                  and _sha(Path(backup).read_bytes()) == entry.get('backup_sha256'))
-        except OSError:
-            ok = False
-        if not ok:
-            bad.append(str(backup))
-    return bad
+            if isinstance(backup, str):
+                path = Path(os.path.abspath(backup))
+                reject_links(path, backup_root)
+                data = path.read_bytes()
+                if _sha(data) == entry.get('backup_sha256'):
+                    verified.append(data)
+                    continue
+        except (OSError, ValueError):
+            pass
+        verified.append(None)
+        bad.append(str(backup))
+    return verified, bad
 
 
-def _restore_entry(entry):
+def _restore_entry(entry, backup_data):
     path = Path(entry['path'])
     current = _read(path)
     ours = (current is not None and entry.get('new_sha256') is not None
             and _sha(current) == entry['new_sha256'])
     if entry['existed']:
-        data = Path(entry['backup']).read_bytes()
-        if current == data:
+        if current == backup_data:
             return None
         if current is not None and not ours:
             return 'kept'
-        atomic_write(path, data)
+        atomic_write(path, backup_data)
         return 'restored'
     if current is not None:
         if not ours:
@@ -489,7 +495,7 @@ def _restore_entry(entry):
     return None
 
 
-def _restore(entries, created_dirs, paths, kept_links=None):
+def _restore(entries, verified, created_dirs, paths, kept_links=None):
     """Undo journaled targets (newest first).
 
     A target is only overwritten or deleted while it still holds exactly what the
@@ -500,9 +506,9 @@ def _restore(entries, created_dirs, paths, kept_links=None):
     """
     restored, deleted, kept, failed = [], [], [], []
     outputs = {'restored': restored, 'deleted': deleted, 'kept': kept}
-    for entry in reversed(entries):
+    for entry, backup_data in zip(reversed(entries), reversed(verified), strict=True):
         try:
-            result = _restore_entry(entry)
+            result = _restore_entry(entry, backup_data)
             if result is not None:
                 outputs[result].append(entry['path'])
         except Exception:  # keep going; the journal stays for a later recover
@@ -521,10 +527,11 @@ def _discard_staging(staging, backup_root):
 @contextmanager
 def _component_lock(paths):
     """Hold the installation and Codex component locks through publication and rollback."""
-    with locked(paths['lock_file'], timeout=LOCK_TIMEOUT):
+    install_lock = paths['lock_file']
+    with locked(install_lock, timeout=LOCK_TIMEOUT, stop_at=_stop_at(lock_path(install_lock), paths)):
         if paths['platform'] == 'codex':
-            _check_links([_lock_path(paths['state_file'])], paths)
-            with locked(paths['state_file'], timeout=LOCK_TIMEOUT):
+            state = paths['state_file']
+            with locked(state, timeout=LOCK_TIMEOUT, stop_at=_stop_at(lock_path(state), paths)):
                 yield
         else:
             yield
@@ -553,7 +560,8 @@ def _transaction(paths, operation, platform, scope, targets, created_dirs, clean
                 _write_new(backup, target.old)
                 entry['backup'], entry['backup_sha256'] = _posix(backup), _sha(target.old)
             entries.append(entry)
-        if _verify_backups(entries, backup_root):
+        _, bad = _verify_backups(entries, backup_root)
+        if bad:
             raise OSError('backup verification failed')
         journal = {'schema_version': 1, 'operation': operation, 'platform': platform, 'scope': scope,
                    'started_at': _now(), 'backup_dir': backup_dir and _posix(backup_dir),
@@ -576,10 +584,10 @@ def _transaction(paths, operation, platform, scope, targets, created_dirs, clean
         journal_path.unlink()
     except Exception as exc:
         touched = entries[:started]
-        failed = _verify_backups(touched, backup_root)  # never restore from an unverified backup
+        verified, failed = _verify_backups(touched, backup_root)
         unexpected, links = [], []
         if touched and not failed:
-            _, _, unexpected, failed = _restore(touched, created_dirs, paths, links)
+            _, _, unexpected, failed = _restore(touched, verified, created_dirs, paths, links)
         if failed:
             raise IncompleteTransactionError(
                 f'{operation} failed ({exc}) and rollback is incomplete; journal kept at '
@@ -599,16 +607,12 @@ def _transaction(paths, operation, platform, scope, targets, created_dirs, clean
     return backup_dir and _posix(backup_dir)
 
 
-def _lock_path(path):
-    return Path(str(path) + '.lock')
-
-
 def _infra_paths(paths, *, rules=False):
     """Native installer paths requiring link validation before access."""
-    items = [paths['lock_file'], _lock_path(paths['lock_file']), paths['journal_file'],
+    items = [paths['lock_file'], lock_path(paths['lock_file']), paths['journal_file'],
              paths['backup_root'], Path(paths['skill_dir']) / MANIFEST_NAME]
     if paths['platform'] == 'codex':
-        items.append(_lock_path(paths['state_file']))
+        items.append(lock_path(paths['state_file']))
     if rules and paths['global_rules_file'] is not None:
         items.append(paths['global_rules_file'])
     return items
@@ -681,6 +685,20 @@ def _load_journal(path):
     return journal
 
 
+def _journal_staging(staging, backup_root):
+    if not isinstance(staging, str):
+        return None
+    path = Path(os.path.abspath(staging))
+    if not _inside(path, backup_root) or not path.name.startswith('.staging-'):
+        return None
+    try:
+        reject_links(path, backup_root)
+    except (OSError, ValueError) as error:
+        raise RecoveryUnsafeError(f'cannot safely clean up staging ({error}); nothing restored',
+                                  [_posix(path)]) from None
+    return path
+
+
 def recover(cfg, *, scope, env, home, project_dir=None) -> dict:
     """Restore every journaled target from verified backups, then drop journal and staging."""
     paths = _resolve_paths(cfg, scope, env, home, project_dir)
@@ -703,25 +721,25 @@ def recover(cfg, *, scope, env, home, project_dir=None) -> dict:
         if (journal.get('platform'), journal.get('scope')) != (cfg['platform'], scope):
             raise RecoveryUnsafeError('journal belongs to a different platform or scope; '
                                       'rerun with the matching --platform/--scope/--project-dir', [journal_path])
-        entries = journal['targets']
+        entries = [dict(entry, path=_posix(os.path.abspath(entry['path']))) for entry in journal['targets']]
         outside = [e['path'] for e in entries if not any(_inside(e['path'], r) for r in roots)]
         if outside:
             raise RecoveryUnsafeError('journal targets are outside the managed roots of this '
                                       'platform/scope; rerun with the matching --scope/--project-dir', outside)
         _check_links([e['path'] for e in entries], paths)
-        bad = _verify_backups(entries, paths['backup_root'])
+        backup_root = Path(paths['backup_root'])
+        staging = _journal_staging(journal.get('staging_dir'), backup_root)
+        verified, bad = _verify_backups(entries, backup_root)
         if bad:
-            raise RecoveryUnsafeError('backups are missing or do not match the journal; nothing restored', bad)
+            raise RecoveryUnsafeError('backups are unsafe, missing or do not match the journal; nothing restored', bad)
         links = []
-        restored, deleted, unexpected, failed = _restore(entries, journal['created_dirs'], paths, links)
+        restored, deleted, unexpected, failed = _restore(entries, verified, journal['created_dirs'], paths, links)
         if failed:
             raise IncompleteTransactionError(f'recovery incomplete; journal kept; {_RECOVER_HINT} again',
                                              failed)
         journal_path.unlink()
-        staging = journal.get('staging_dir')
-        if (isinstance(staging, str) and _inside(staging, paths['backup_root'])
-                and Path(staging).name.startswith('.staging-')):
-            _discard_staging(Path(staging), Path(paths['backup_root']))
+        if staging is not None:
+            _discard_staging(staging, backup_root)
     return {'restored': restored, 'deleted_new': deleted, 'kept_unexpected': unexpected,
             'kept_links': links, 'journal_removed': True, 'backup_dir': journal.get('backup_dir')}
 

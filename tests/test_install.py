@@ -3,10 +3,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -668,6 +670,60 @@ class InstallTests(unittest.TestCase):
         with self.assertRaises(ct_install.RecoveryUnsafeError):
             self.recover()
         self.assertTrue(self.paths()['journal_file'].is_file())
+
+    def test_recovery_rejects_linked_backup_ancestors_and_staging_before_restore(self):
+        self.killed_install()
+        journal = self.paths()['journal_file']
+        record = json.loads(journal.read_bytes())
+        backup = next(Path(entry['backup']) for entry in record['targets'] if entry['backup'])
+        before = snapshot(self.home)
+        lstat = Path.lstat
+
+        for unsafe in (backup.parent, Path(record['staging_dir'])):
+            with self.subTest(path=unsafe):
+                def inspect(path):
+                    if path == unsafe:
+                        return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
+                    return lstat(path)
+
+                with mock.patch.object(Path, 'lstat', inspect):
+                    with self.assertRaises(ct_install.RecoveryUnsafeError):
+                        self.recover()
+                self.assertEqual(snapshot(self.home), before)
+                self.assertTrue(journal.is_file())
+
+    def test_recovery_restores_from_the_bytes_it_verified(self):
+        _, before = self.killed_install()
+        paths = self.paths()
+        journal = json.loads(paths['journal_file'].read_bytes())
+        backups = {Path(entry['backup']) for entry in journal['targets'] if entry['backup']}
+        consumed = set()
+        read_bytes = Path.read_bytes
+
+        def read_once(path):
+            if path in backups:
+                if path in consumed:
+                    raise OSError('fixture backup is no longer readable')
+                consumed.add(path)
+            return read_bytes(path)
+
+        with mock.patch.object(Path, 'read_bytes', read_once):
+            result = self.recover()
+        self.assertTrue(result['restored'])
+        self.assertEqual(consumed, backups)
+        self.assertEqual(snapshot(self.home, exclude=[paths['backup_root']]), before)
+
+    def test_verified_backups_keep_each_entry_read_separate(self):
+        backup = (self.tmp / 'backup-file').as_posix()
+        entries = [
+            {'existed': True, 'backup': backup, 'backup_sha256': hashlib.sha256(b'first').hexdigest()},
+            {'existed': False},
+            {'existed': True, 'backup': backup, 'backup_sha256': hashlib.sha256(b'second').hexdigest()},
+        ]
+        with mock.patch.object(Path, 'read_bytes', side_effect=[b'first', b'second']):
+            verified, bad = ct_install._verify_backups(entries, self.tmp)
+        self.assertEqual(bad, [])
+        self.assertEqual(verified, [b'first', None, b'second'])
 
     def test_concurrent_install_waits_for_lock(self):
         paths = self.paths()

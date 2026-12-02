@@ -119,8 +119,9 @@ class PlatformConfigTests(unittest.TestCase):
 
     def test_antigravity_read_tools_narrow(self):
         agy = cfg('antigravity')
-        self.assertEqual(agy['tools']['read'], ['send_message', 'view_file'])
-        self.assertEqual(agy['tools']['docs_lookup'], ['read_url_content', 'search_web'])
+        self.assertEqual(agy['tools']['read'], ['send_message', 'read_file'])
+        self.assertEqual(agy['tools']['docs_lookup'], ['search_web'])
+        self.assertEqual(agy['tools']['write'], ['write_file', 'edit_file'])
         for name in ct_platform.PLATFORMS:
             for key, items in cfg(name)['tools'].items():
                 self.assertNotIn('schedule', items, (name, key))

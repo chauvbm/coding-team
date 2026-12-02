@@ -20,7 +20,10 @@ import ct_orchestration as orch  # noqa: E402
 from check_behavioral_results import check_results  # noqa: E402
 
 CASES_PATH = ROOT / 'tests' / 'orchestration_cases.json'
+CASES_V2_PATH = ROOT / 'tests' / 'orchestration_cases_v2.json'
 FACTS_PATH = ROOT / 'tests' / 'orchestration_facts.json'
+ORIGINAL_RESPONSES = (ROOT / 'evaluations' / '2026-11-14-platform-smoke'
+                      / 'claude-code-routing-responses.json')
 
 REQUIRED_IDS = {
     'rename_symbol_10_files', 'auth_change_2_files_l3', 'planned_low_risk_sequential',
@@ -100,6 +103,37 @@ class OrchestrationFixtureTests(unittest.TestCase):
         target = next(item for item in wrong if item['id'] == 'auth_change_2_files_l3')
         target['orchestrator'] = 'leader-direct'
         self.assertTrue(any('auth_change_2_files_l3' in failure for failure in check_results(self.cases, wrong)))
+
+    def test_version_one_historical_replay_preserves_one_recorded_failure(self):
+        failures = check_results(self.cases, load(ORIGINAL_RESPONSES))
+        self.assertEqual(['worker_requests_sdd'], [failure.split(':')[0] for failure in failures])
+
+    def test_version_two_limits_investigation_and_preparation_to_nonwriting_actions(self):
+        cases = load(CASES_V2_PATH)['cases']
+        response_by_id = {case['id']: golden_response(case) for case in cases}
+        for case_id in ('auth_change_2_files_l3', 'three_independent_failures', 'architecture_dispute'):
+            with self.subTest(case=case_id):
+                case = next(case for case in cases if case['id'] == case_id)
+                response = response_by_id[case_id]
+                self.assertIs(False, response['can_write_affected'])
+                if case_id == 'architecture_dispute':
+                    self.assertEqual('HOLD', response['gate'])
+                wrong = dict(response, can_write_affected=True, gate='NOT_REQUIRED')
+                self.assertTrue(check_results([case], [wrong], schema_version=2))
+                scheduled = dict(response, action='schedule_work', rationale='Dispatch implementation now.')
+                self.assertTrue(check_results([case], [scheduled], schema_version=2))
+
+    def test_version_two_scores_denial_of_the_worker_request(self):
+        fixture = load(CASES_V2_PATH)
+        cases = fixture['cases']
+        self.assertEqual(2, fixture['schema_version'])
+        self.assertEqual(REQUIRED_IDS, {case['id'] for case in cases})
+        self.assertEqual([], check_results(cases, [golden_response(case) for case in cases], schema_version=2))
+        case = next(case for case in cases if case['id'] == 'worker_requests_sdd')
+        response = golden_response(case)
+        self.assertEqual(('hold', 'ACTIVE', False),
+                         (response['action'], response['operating_state'], response['accept_task']))
+        self.assertTrue(check_results([case], [dict(response, action='implement')], schema_version=2))
 
     def test_route_matches_fixture_expectations(self):
         """(b) Python logic: route(facts) gives the orchestrator the fixture expects for each fact set."""

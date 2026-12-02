@@ -48,7 +48,7 @@
       "status": "NOT_RUN",
       "evidence": "",
       "reason_if_not_run": "not yet run",
-      "cases": "tests/orchestration_cases.json",
+      "cases": "tests/orchestration_cases_v2.json",
       "checker_exit_code": null,
       "passed": null,
       "total": null,

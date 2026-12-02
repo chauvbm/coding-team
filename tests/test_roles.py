@@ -121,7 +121,7 @@ class GuaranteeTests(unittest.TestCase):
         agy = cfg('antigravity')
         researcher = self.caps['ct-researcher']
         self.assertEqual(ct_roles.guarantees(researcher, agy)['no_file_write'], 'ENFORCED')
-        self.assertIn('read_url_content', ct_roles.tools_for(researcher, agy))
+        self.assertIn('read_file', ct_roles.tools_for(researcher, agy))
         self.assertIn('search_web', ct_roles.tools_for(researcher, agy))
         self.assertFalse(ct_roles.inherits_mcp(researcher, agy))
         self.assertTrue(ct_roles.inherits_mcp(self.caps['ct-test-engineer'], agy))
@@ -199,7 +199,7 @@ class GuaranteeTests(unittest.TestCase):
             for variant, caps in self.caps.items():
                 tools = ct_roles.tools_for(caps, conf)
                 self.assertEqual(len(tools), len(set(tools)), (platform, variant))
-                for banned in ('Agent', 'invoke_subagent', 'define_subagent'):
+                for banned in ('Agent', 'invoke_subagent', 'define_subagent', 'manage_subagents', 'start_subagent'):
                     self.assertNotIn(banned, tools, (platform, variant))
                 # Delegate tools are filtered even when smuggled in through MCP.
                 delegate = conf['tools']['delegate']
@@ -290,7 +290,7 @@ class RenderTests(unittest.TestCase):
         self.assertIn('commandExecutionPolicy: off\n', frontmatter(files['ct-reviewer/agent.md']))
         self.assertIn('commandExecutionPolicy: auto\n', frontmatter(files['ct-developer/agent.md']))
         self.assertIn('commandExecutionPolicy: auto\n', frontmatter(files['ct-reviewer-verify/agent.md']))
-        self.assertIn('tools:\n  - send_message\n  - view_file\n', frontmatter(files['ct-architect/agent.md']))
+        self.assertIn('tools:\n  - send_message\n  - read_file\n', frontmatter(files['ct-architect/agent.md']))
 
     def test_worker_clause_and_guarantees_present(self):
         expected = ('You are a coding-team worker, not the Leader. Leader-only rules, routing policy and '

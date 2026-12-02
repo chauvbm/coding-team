@@ -217,6 +217,7 @@ def validate(state, *, inspect_paths=True):
         require(isinstance(issue.get('originators'), list) and issue['originators'], 'issue originators required')
         for origin in issue['originators']:
             fields(origin, ('reviewer', 'statement'), 'originator')
+            require('role' not in origin or nonempty(origin['role']), 'originator role must be nonempty text')
         require(isinstance(issue.get('aliases'), list) and all(nonempty(x) for x in issue['aliases']), 'aliases required')
     for review in state['reviews']:
         fields(review, ('id', 'reviewer', 'role', 'scope', 'spec', 'plan', 'snapshot', 'evidence'), 'review')
@@ -278,6 +279,17 @@ def approved(review, baseline):
     return current(review, baseline) and review['verdict'] == 'APPROVED' and review['directly_verified']
 
 
+def validate_new_originator_roles(state, previous_issues=()):
+    """Check new attribution without invalidating older records on read or update."""
+    previous_lengths = {issue['id']: len(issue['originators']) for issue in previous_issues}
+    writers = set(state['baseline']['writers'])
+    for issue in state['issues']:
+        for origin in issue['originators'][previous_lengths.get(issue['id'], 0):]:
+            if origin['reviewer'] in writers:
+                require('role' in origin and origin['role'] not in ('QA', 'FinalQA'),
+                        'writer originator requires an explicit role other than QA or FinalQA')
+
+
 def readiness(state, ledger_path=None):
     # Changed filesystem state is a readiness HOLD, not a malformed historical record.
     validate(state, inspect_paths=False)
@@ -335,6 +347,9 @@ def readiness(state, ledger_path=None):
     for issue in state['issues']:
         if issue['severity'] not in ('BLOCKER', 'MAJOR'):
             continue
+        if any(origin['reviewer'] in b['writers'] and 'role' not in origin for origin in issue['originators']):
+            block(True, 'unresolved material issue: ' + issue['id'] + '; clarify legacy writer originator role')
+            continue
         closure = next((r for r in state['reviews'] if r['id'] == issue.get('closed_by')), None)
         accepted = issue['status'] == 'RESOLVED' and closure is not None and accepted_review(closure) and closure['role'] in ('QA', 'FinalQA') and issue['id'] in closure['issues'] and closure['scope'] == issue['scope']
         if accepted:
@@ -360,9 +375,11 @@ def readiness(state, ledger_path=None):
         if not work.get('required', True):
             continue
         cancellation = work.get('cancellation') or {}
-        cancelled = (work['status'] == 'CANCELLED' and bool(cancellation)
-                     and current(cancellation, b))
-        block(work['status'] != 'DONE' and not cancelled, 'unfinished required work: ' + work['id'])
+        if work['status'] == 'CANCELLED':
+            block(not cancellation or not current(cancellation, b),
+                  'unfinished required work: ' + work['id'] + '; reaffirm cancellation for the current baseline')
+        else:
+            block(work['status'] != 'DONE', 'unfinished required work: ' + work['id'])
     for scope in b['scopes']:
         role = 'SelfCheck' if verification_policy(b) == 'self_check' else 'FinalQA'
         reviews = [r for r in state['reviews'] if r['role'] == role and r['scope'] == scope and current(r, b)]
@@ -400,7 +417,7 @@ def monotonic(old, new):
             require(new[key] >= value, 'cumulative counters cannot decrease')
 
 
-def transition(old, new, *, repair_responsibilities=False, resuming=False):
+def transition(old, new, *, repair_responsibilities=False, resuming=False, originator_role_clarification=None):
     for key in ('task_id', 'project_root', 'schema_version', 'revision', 'audit'):
         require(new.get(key) == old[key], key + ' is helper-managed or immutable')
     require(resuming or old['operating_state'] not in ('STOP_HOLD', 'PAUSED')
@@ -454,8 +471,15 @@ def transition(old, new, *, repair_responsibilities=False, resuming=False):
         require(updated is not None, 'issue history cannot be deleted')
         for key in ('scope', 'severity', 'closure_criteria'):
             require(updated[key] == issue[key], 'original issue field cannot change: ' + key)
-        for key in ('originators', 'aliases'):
-            require(updated[key][:len(issue[key])] == issue[key], 'issue attribution cannot be rewritten')
+        origins = issue['originators']
+        if originator_role_clarification and originator_role_clarification['issue'] == issue['id']:
+            index = originator_role_clarification['index']
+            origins = list(origins)
+            origins[index] = {**origins[index], 'role': originator_role_clarification['role']}
+        require(updated['originators'][:len(origins)] == origins
+                and updated['aliases'][:len(issue['aliases'])] == issue['aliases'],
+                'issue attribution cannot be rewritten')
+    validate_new_originator_roles(new, old['issues'])
     monotonic(old['counters'], new['counters'])
 
 
@@ -486,6 +510,7 @@ def initialize(path, candidate, reason='initial baseline'):
         state.update(revision=0, audit=[])
         event(state, 'init', reason)
         validate(state)
+        validate_new_originator_roles(state)
         bind_new_reviews(state, ledger_path=path)
         result = readiness(state, path)
         save(path, state)
@@ -577,6 +602,23 @@ def resume(path, payload, expected_revision, reason):
         return result
 
 
+def clarify_originator_role(issue, clarification, writers):
+    """Fill a legacy writer's missing role while preserving the original attribution."""
+    require(isinstance(clarification, dict) and set(clarification) == {'index', 'reviewer', 'role'},
+            'originator role clarification needs only index, reviewer and role')
+    index = clarification['index']
+    require(type(index) is int and 0 <= index < len(issue['originators']), 'invalid originator index')
+    origin = issue['originators'][index]
+    require(clarification['reviewer'] == origin['reviewer'], 'originator reviewer does not match that index')
+    require(origin['reviewer'] in writers, 'originator role clarification is only for legacy writer origins')
+    require('role' not in origin, 'originator already has an explicit role')
+    role = clarification['role']
+    require(nonempty(role), 'originator role must be nonempty text')
+    require(role not in ('QA', 'FinalQA'), 'writer originator requires an explicit role other than QA or FinalQA')
+    origin['role'] = role
+    return {'issue': issue['id'], 'index': index, 'reviewer': origin['reviewer'], 'role': role}
+
+
 def mutate(path, action, expected_revision, reason, payload=None, *, counter_name=None,
            key=None, amount=1, phase='both'):
     """Apply a narrow change to the current document in one locked transaction."""
@@ -585,13 +627,15 @@ def mutate(path, action, expected_revision, reason, payload=None, *, counter_nam
         require(type(expected_revision) is int and old['revision'] == expected_revision,
                 'stale expected revision')
         new = copy.deepcopy(old)
+        clarification = None
         if action in ('record-review', 'add-issue', 'update-issue'):
             require(isinstance(payload, dict), 'operation input must be an object')
             allowed = {
                 'record-review': {'id', 'reviewer', 'role', 'scope', 'spec', 'plan', 'snapshot',
                                   'evidence', 'verdict', 'directly_verified', 'issues', 'verified_at'},
                 'add-issue': {'id', 'scope', 'severity', 'status', 'closure_criteria', 'aliases', 'originators'},
-                'update-issue': {'id', 'status', 'closed_by', 'append_aliases', 'append_originators'},
+                'update-issue': {'id', 'status', 'closed_by', 'append_aliases', 'append_originators',
+                                 'clarify_originator_role'},
             }[action]
             require(set(payload) <= allowed, 'unknown operation input fields')
             if action == 'record-review':
@@ -604,6 +648,9 @@ def mutate(path, action, expected_revision, reason, payload=None, *, counter_nam
                 issue = next((i for i in new['issues'] if i['id'] == payload['id']), None)
                 require(issue is not None, 'unknown issue ID')
                 require(len(payload) > 1, 'issue update needs a change')
+                if 'clarify_originator_role' in payload:
+                    clarification = clarify_originator_role(issue, payload['clarify_originator_role'],
+                                                             old['baseline']['writers'])
                 for name in ('status', 'closed_by'):
                     if name in payload:
                         issue[name] = copy.deepcopy(payload[name])
@@ -630,10 +677,12 @@ def mutate(path, action, expected_revision, reason, payload=None, *, counter_nam
         else:
             raise ValueError('unknown mutation action')
         validate(new)
-        transition(old, new)
+        transition(old, new, originator_role_clarification=clarification)
         bind_new_reviews(new, len(old['reviews']), path)
         new['revision'] += 1
         event(new, action, reason)
+        if clarification is not None:
+            new['audit'][-1]['originator_role_clarification'] = clarification
         result = readiness(new, path)
         save(path, new)
         return result
