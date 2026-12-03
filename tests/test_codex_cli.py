@@ -212,7 +212,9 @@ class CodexTests(unittest.TestCase):
     def test_decode_rejects_bare_segments_and_encoded_commands(self):
         for command in ('cd ~; cat .ssh/id_rsa', 'Get-ChildItem $HOME\\.aws', 'cd $env:USERPROFILE; type .kube\\config',
                         'powershell -EncodedCommand SQBFAFgA', 'powershell -enc SQBFAFgA',
-                        'powershell -Command "[Convert]::FromBase64String(\'eA==\')"'):
+                        'powershell -Command "[Convert]::FromBase64String(\'eA==\')"',
+                        'type .netrc|more', 'cat <.ssh/id_rsa', 'ls .aws*', 'echo x>.git-credentials',
+                        'dir {.kube,x}', 'cat a,.gnupg/key'):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
@@ -237,6 +239,13 @@ class CodexTests(unittest.TestCase):
         (codex_home / 'config.toml').write_text('not = [valid toml', encoding='utf-8')
         with self.assertRaises(codex.AdapterError):
             mode()
+
+    def test_similar_names_are_not_credential_reads(self):
+        for command in ('cat docs/my.sshd-notes.txt', 'Get-Content tests/awsome.py', 'type x.kubeconfig-sample'):
+            with self.subTest(command=command):
+                item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
+                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+                self.assertEqual(result['status'], 'SUCCESS')
 
     def test_skill_reads_are_not_credential_reads(self):
         item = {'type': 'command_execution', 'exit_code': 0, 'status': 'completed',

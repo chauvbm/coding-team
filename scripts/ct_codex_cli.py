@@ -25,7 +25,8 @@ _DISABLED_FEATURES = ('multi_agent', 'multi_agent_v2', 'apps', 'hooks', 'memorie
 # Defense in depth only (ADVISORY): credential stores a worker must not read, and encoded PowerShell
 # that would hide the command. Skills under ~/.agents or ~/.codex/skills stay readable.
 _PROTECTED_READ = re.compile(
-    r'(?:^|[\\/\s"\'~%$;:(=`])\.(?:ssh|aws|gnupg|kube|netrc|git-credentials)(?=[\\/\s"\';)`]|$)'
+    r'(?<![A-Za-z0-9_-])\.(?:ssh|aws|gnupg|kube|netrc|git-credentials)(?![A-Za-z0-9_-])'
+    r'|\.netrc\b|\.git-credentials\b'
     r'|[\\/]\.config[\\/]gcloud\b|\bauth\.json\b|\.credentials\.json\b|\boauth_creds\.json\b'
     r'|\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:e|ec|en|enc|enco|encod|encodedcommand)\b|FromBase64String',
     re.IGNORECASE)
