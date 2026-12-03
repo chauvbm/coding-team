@@ -1,8 +1,8 @@
 """Official Codex CLI adapter (``codex exec --json``). Provider wire data stays outside the shared store.
 
-Verified against codex-cli 0.171.0-alpha on Windows. The user's own config is kept (it carries the
-Windows sandbox setup), but every turn pins the sandbox, disables approvals and turns off the
-features that can start other agents.
+Verified against codex-cli 0.171.0-alpha on Windows. The user's config.toml is not loaded; only its
+Windows sandbox mode is copied. Every turn pins the sandbox, disables approvals and turns off the
+features that can start other agents or reach outside the sandbox.
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import tomllib
 
 import ct_cli_process as process
 from ct_agy_cli import AdapterError, _inside, _json
@@ -21,10 +22,15 @@ _PROBE_TIMEOUT = 60
 _DISABLED_FEATURES = ('multi_agent', 'multi_agent_v2', 'apps', 'hooks', 'memories', 'plugins', 'image_generation',
                       'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser', 'goals',
                       'skill_search')
-# Credential stores a worker must never read. Skills under ~/.agents or ~/.codex/skills stay readable.
+# Defense in depth only (ADVISORY): credential stores a worker must not read, and encoded PowerShell
+# that would hide the command. Skills under ~/.agents or ~/.codex/skills stay readable.
 _PROTECTED_READ = re.compile(
-    r'[\\/~%]\.?(?:ssh|aws|gnupg|kube)[\\/]|\.netrc\b|\.git-credentials\b|[\\/]\.config[\\/]gcloud\b'
-    r'|\bauth\.json\b|\.credentials\.json\b|\boauth_creds\.json\b|(?:^|[\s"\'])\.netrc', re.IGNORECASE)
+    r'(?:^|[\\/\s"\'~%$;:(=`])\.(?:ssh|aws|gnupg|kube|netrc|git-credentials)(?=[\\/\s"\';)`]|$)'
+    r'|[\\/]\.config[\\/]gcloud\b|\bauth\.json\b|\.credentials\.json\b|\boauth_creds\.json\b'
+    r'|\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:e|ec|en|enc|enco|encod|encodedcommand)\b|FromBase64String',
+    re.IGNORECASE)
+_WINDOWS_SANDBOXES = ('elevated', 'unelevated')
+_MAX_CONFIG = 1_048_576
 _CLI_ENVIRONMENT = {
     'APPDATA', 'CODEX_HOME', 'COMMONPROGRAMFILES', 'COMPUTERNAME', 'COMSPEC', 'HOME', 'HOMEDRIVE',
     'HOMEPATH', 'LOCALAPPDATA', 'NUMBER_OF_PROCESSORS', 'OS', 'PATH', 'PATHEXT', 'PROCESSOR_ARCHITECTURE',
@@ -158,6 +164,25 @@ def inspect(executable, workspace, env):
             'permission_guarantee': 'ADVISORY', 'read_only_enforced': True}
 
 
+def _windows_sandbox(env, home):
+    """The user's [windows] sandbox mode, so a worker never gets a weaker sandbox than the user chose."""
+    configured = env.get('CODEX_HOME')
+    root = Path(configured) if configured and Path(configured).is_absolute() else \
+        Path(env.get('USERPROFILE') or home) / '.codex'
+    path = root / 'config.toml'
+    try:
+        if not path.exists():
+            return 'unelevated'
+        if path.stat().st_size > _MAX_CONFIG:
+            raise ValueError('oversized config')
+        mode = tomllib.loads(path.read_text(encoding='utf-8')).get('windows', {}).get('sandbox', 'unelevated')
+    except (OSError, UnicodeError, ValueError, AttributeError):
+        raise AdapterError('SANDBOX_UNVERIFIED') from None
+    if mode not in _WINDOWS_SANDBOXES:
+        raise AdapterError('SANDBOX_UNVERIFIED')
+    return mode
+
+
 def guarantees(*, can_write):
     # Codex enforces its sandbox at runtime; a writable sandbox covers the whole workspace.
     return {'write_scope': 'ADVISORY' if can_write else 'ENFORCED'}
@@ -174,8 +199,8 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
             or type(can_write) is not bool or type(can_shell) is not bool):
         raise AdapterError('INVALID_INVOCATION')
     # The user's config.toml is not loaded: it can grant danger-full-access and MCP servers that run
-    # outside the sandbox. Auth still comes from CODEX_HOME; the Windows sandbox is set explicitly.
-    options = ['--ignore-user-config', '-c', 'windows.sandbox="unelevated"',
+    # outside the sandbox. Auth still comes from CODEX_HOME; only the Windows sandbox mode is copied.
+    options = ['--ignore-user-config', '-c', 'windows.sandbox="%s"' % _windows_sandbox(env, home),
                '-c', 'sandbox_mode="%s"' % ('workspace-write' if can_write else 'read-only'),
                '-c', 'sandbox_workspace_write.network_access=false', '-c', 'web_search="disabled"',
                '-c', 'approval_policy="never"', '--skip-git-repo-check', '-m', model]

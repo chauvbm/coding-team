@@ -209,6 +209,35 @@ class CodexTests(unittest.TestCase):
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
                 self.assertEqual((result['reason'], result['response']), ('PROTECTED_READ', None))
 
+    def test_decode_rejects_bare_segments_and_encoded_commands(self):
+        for command in ('cd ~; cat .ssh/id_rsa', 'Get-ChildItem $HOME\\.aws', 'cd $env:USERPROFILE; type .kube\\config',
+                        'powershell -EncodedCommand SQBFAFgA', 'powershell -enc SQBFAFgA',
+                        'powershell -Command "[Convert]::FromBase64String(\'eA==\')"'):
+            with self.subTest(command=command):
+                item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
+                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+                self.assertEqual(result['reason'], 'PROTECTED_READ')
+
+    def test_windows_sandbox_mode_comes_from_user_config(self):
+        codex_home = self.home / '.codex'
+        codex_home.mkdir()
+        env = {'USERPROFILE': str(self.home)}
+
+        def mode():
+            argv = list(codex.prepare(self.binary, self.workspace, env, self.home, prompt='p', model='gpt-6.2-sol',
+                                      conversation_id=None, timeout=5, can_write=False, can_shell=False).argv)
+            return [value for value in arg(argv, '-c') if value.startswith('windows.sandbox=')]
+        self.assertEqual(mode(), ['windows.sandbox="unelevated"'])  # no config: the CLI's own default
+        (codex_home / 'config.toml').write_text('model = "x"\n[windows]\nsandbox = "elevated"\n', encoding='utf-8')
+        self.assertEqual(mode(), ['windows.sandbox="elevated"'])
+        (codex_home / 'config.toml').write_text('[windows]\nsandbox = "none"\n', encoding='utf-8')
+        with self.assertRaises(codex.AdapterError) as raised:
+            mode()
+        self.assertEqual(raised.exception.reason, 'SANDBOX_UNVERIFIED')
+        (codex_home / 'config.toml').write_text('not = [valid toml', encoding='utf-8')
+        with self.assertRaises(codex.AdapterError):
+            mode()
+
     def test_skill_reads_are_not_credential_reads(self):
         item = {'type': 'command_execution', 'exit_code': 0, 'status': 'completed',
                 'command': 'Get-Content C:/Users/me/.agents/skills/superpowers/using-superpowers/SKILL.md'}
