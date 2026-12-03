@@ -30,6 +30,8 @@ SUPPORTED_PAIRS = frozenset({('codex', 'agy'), ('claude-code', 'agy'), ('claude-
 _LEADER_PROVIDER = {'codex': 'codex', 'claude-code': 'claude', 'antigravity': 'agy'}
 _LEADER_NAMES = {'codex': 'Codex', 'claude-code': 'Claude Code', 'antigravity': 'Antigravity'}
 COMMAND_PREFIXES = ('/coding-team', '$coding-team')
+# Git Bash (MSYS) rewrites a leading '/coding-team' argument to a Windows path such as 'C:/Program Files/Git/coding-team status'.
+# The lazy match stops at the first 'coding-team' segment followed by whitespace or end of input, which is the command for a typical Git install path.
 _MSYS_COMMAND_PATH = re.compile(r'[A-Za-z]:[\\/](?:[^\\/]*[\\/])*?(?ai:coding-team)(?=\s|$)')
 _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', re.ASCII)
 _MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}', re.ASCII)
