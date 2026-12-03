@@ -581,6 +581,15 @@ class CliWorkerTests(unittest.TestCase):
         self.do_run()
         self.assertNotIn('effort', self.adapter.prepared)
 
+    def test_tool_issues_reach_the_leader(self):
+        self.enable()
+        decode = self.adapter.decode
+        self.adapter.decode = lambda result, **kw: dict(decode(result, **kw), tool_issues={'denied': 2, 'failed': 0})
+        self.assertEqual(self.do_run()['tool_issues'], {'denied': 2, 'failed': 0})
+        self.ack()
+        self.adapter.decode = lambda result, **kw: dict(decode(result, **kw), tool_issues={'denied': -1})
+        self.assertEqual(self.do_run(run_id='run-2')['reason'], 'ADAPTER_DECODE_FAILED')
+
     def test_adapter_guarantees_are_reported(self):
         self.enable()
         self.adapter.guarantees = lambda *, can_write: {'write_scope': 'ENFORCED'}

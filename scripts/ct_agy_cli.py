@@ -268,6 +268,10 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
     argv = ['--input-format', 'stream-json', '--output-format', 'stream-json',
             '--model', model, '--print-timeout', f'{timeout:g}s', '--disable-slash-commands', '--sandbox',
             '--settings', json.dumps(_settings(home, can_write), ensure_ascii=True, separators=(',', ':'))]
+    if can_write:
+        # Print mode cannot answer confirmations and agy asks one for every edit_file call.
+        # Commands, MCP, non-workspace access and protected reads stay denied by the settings.
+        argv += ['--mode', 'accept-edits']
     if conversation_id is not None:
         argv += ['--conversation', conversation_id]
     if can_shell:
@@ -278,26 +282,30 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
 
 
 def _tool_issue(events):
+    """Return (fatal reason or None, counts). A blocked or failed call is the guard working, not a
+    failed turn: the worker can recover, and the Leader verifies the actual changes anyway."""
     nested_tools = {'task', 'spawn_agent', 'invoke_subagent', 'delegate', 'subagent', 'agent'}
+    counts = {'denied': 0, 'failed': 0}
     for event in events:
         if event.get('event') != 'step_update':
             continue
         step = event.get('step_update')
         if not isinstance(step, dict):
-            return 'INVALID_OUTPUT'
+            return 'INVALID_OUTPUT', counts
         subagents = step.get('subagent_info')
         tool = step.get('tool_name', '')
         if (isinstance(subagents, dict) and subagents.get('subagents')
                 or isinstance(tool, str) and tool.casefold() in nested_tools):
-            return 'NESTED_EXECUTION'
+            return 'NESTED_EXECUTION', counts
         info = step.get('tool_info')
         error = info.get('error') if isinstance(info, dict) else None
         if error:
             message = json.dumps(error).casefold()
             if re.search(r'permission[ _-](?:denied|required)|requires approval|tool call denied', message):
-                return 'PERMISSION_DENIED'
-            return 'TOOL_FAILED'
-    return None
+                counts['denied'] += 1
+            else:
+                counts['failed'] += 1
+    return None, counts
 
 
 def decode(capture, *, workspace, model, conversation_id):
@@ -342,7 +350,7 @@ def decode(capture, *, workspace, model, conversation_id):
         terminal_model = terminal.get('model')
         if any(value is not None and value != model for value in (effective, terminal_model)):
             return failed('MODEL_MISMATCH')
-        issue = _tool_issue(events[1:-1])
+        issue, tool_issues = _tool_issue(events[1:-1])
         if issue:
             return failed(issue)
         if capture.returncode != 0:
@@ -354,7 +362,7 @@ def decode(capture, *, workspace, model, conversation_id):
         if not isinstance(response, str) or not response.strip():
             return failed('MISSING_RESPONSE')
         result.update(status='SUCCESS', reason='SUCCESS', effective_model=effective or terminal_model,
-                      conversation_id=sessions[0], response=response)
+                      conversation_id=sessions[0], response=response, tool_issues=tool_issues)
         return result
     except (UnicodeError, ValueError, OSError, TypeError, RecursionError):
         return failed('INVALID_OUTPUT')

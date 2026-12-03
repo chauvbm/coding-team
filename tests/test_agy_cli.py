@@ -84,7 +84,16 @@ class AgyTests(unittest.TestCase):
         self.assertIn('command(*)', settings['permissions']['deny'])
         self.assertNotIn('write_file(*)', settings['permissions']['deny'])
         self.assertIn('--sandbox', invocation.argv)
+        # Print mode cannot answer confirmations; agy asks one for every edit_file call.
+        self.assertEqual(invocation.argv[invocation.argv.index('--mode') + 1], 'accept-edits')
+        self.assertNotIn('--dangerously-skip-permissions', invocation.argv)
+
+    def test_read_only_turn_has_no_edit_mode(self):
+        invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='Review',
+            model='model', conversation_id=None, timeout=20, can_write=False, can_shell=False)
         self.assertNotIn('--mode', invocation.argv)
+        settings = json.loads(invocation.argv[invocation.argv.index('--settings') + 1])
+        self.assertIn('write_file(*)', settings['permissions']['deny'])
 
     def test_decode_requires_init_result_and_exact_workspace_session_model(self):
         result = agy.decode(self.capture(self.events()), workspace=self.workspace,
@@ -116,20 +125,37 @@ class AgyTests(unittest.TestCase):
             self.assertNotEqual(result['status'], 'SUCCESS')
             self.assertNotIn('secret stderr', json.dumps(result))
 
-    def test_decode_rejects_failed_tools_and_nested_agents_from_real_event_shape(self):
-        for step, reason in (
-            ({'step_type': 'tool', 'tool_name': 'write_to_file',
-              'tool_info': {'error': {'type': 'permission_denied', 'message': 'permission denied'}}},
-             'PERMISSION_DENIED'),
-            ({'step_type': 'tool', 'subagent_info': {'subagents': [{'type_name': 'worker'}]}},
-             'NESTED_EXECUTION'),
-        ):
-            with self.subTest(reason=reason):
-                init, terminal = self.events()
-                event = {'event': 'step_update', 'step_update': step}
-                result = agy.decode(self.capture([init, event, terminal]), workspace=self.workspace,
-                                    model='gemini-4-hydrogen-low', conversation_id=None)
-                self.assertEqual((result['status'], result['reason']), ('ERROR', reason))
+    def test_decode_rejects_nested_agents_from_real_event_shape(self):
+        init, terminal = self.events()
+        event = {'event': 'step_update',
+                 'step_update': {'step_type': 'tool', 'subagent_info': {'subagents': [{'type_name': 'worker'}]}}}
+        result = agy.decode(self.capture([init, event, terminal]), workspace=self.workspace,
+                            model='gemini-4-hydrogen-low', conversation_id=None)
+        self.assertEqual((result['status'], result['reason']), ('ERROR', 'NESTED_EXECUTION'))
+
+    def test_denied_and_failed_tools_are_counted_not_fatal(self):
+        # Shapes from agy 1.5.21: the guard blocked these calls and the turn still finished.
+        steps = [
+            {'step_type': 'tool', 'tool_name': 'mcp_agy-fast_fast_batch_search', 'tool_info': {'error': {
+                'type': 'TOOL_ERROR', 'message': 'permission check failed for mcp "agy-fast_fast/batch_search": '
+                                                 'Permission denied for mcp(agy-fast_fast/batch_search).'}}},
+            {'step_type': 'tool', 'tool_name': 'run_command', 'tool_info': {'error': {
+                'type': 'TOOL_ERROR', 'message': 'permission check failed for unsandboxed "Select-String": '
+                                                 'Permission denied'}}},
+            {'step_type': 'tool', 'tool_name': 'read_file', 'tool_info': {'error': {
+                'type': 'TOOL_ERROR', 'message': 'file not found'}}},
+        ]
+        init, terminal = self.events()
+        events = [init] + [{'event': 'step_update', 'step_update': step} for step in steps] + [terminal]
+        result = agy.decode(self.capture(events), workspace=self.workspace,
+                            model='gemini-4-hydrogen-low', conversation_id=None)
+        self.assertEqual((result['status'], result['response']), ('SUCCESS', 'fixture result'))
+        self.assertEqual(result['tool_issues'], {'denied': 2, 'failed': 1})
+
+    def test_clean_turn_reports_no_tool_issues(self):
+        result = agy.decode(self.capture(self.events()), workspace=self.workspace,
+                            model='gemini-4-hydrogen-low', conversation_id=None)
+        self.assertEqual(result['tool_issues'], {'denied': 0, 'failed': 0})
 
     def test_terminal_must_supply_the_verified_session_id(self):
         init, terminal = self.events()

@@ -260,6 +260,30 @@ class CodexTests(unittest.TestCase):
         result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'hi'})))
         self.assertEqual(result['reason'], 'NESTED_EXECUTION')
 
+    def test_launches_in_command_position_are_nested(self):
+        for command in ('& "C:\\Users\\me\\AppData\\Local\\agy\\bin\\agy.exe" --print hi',
+                        '"C:\\Windows\\powershell.exe" -Command "agy --print hi"',
+                        'cmd /c codex exec -', 'Get-Date; claude -p hi', 'git status && agy',
+                        '"C:\\Python\\python.exe" "D:/x/scripts/coding_team.py" external run agy',
+                        'Start-Process agy.exe'):
+            with self.subTest(command=command):
+                item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
+                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+                self.assertEqual(result['reason'], 'NESTED_EXECUTION')
+
+    def test_mentions_of_worker_names_are_not_nested(self):
+        # Ordinary commands in a repository that talks about these CLIs (false positives seen 2026-12-03).
+        for command in ('"C:\\Windows\\powershell.exe" -Command \'rg -n "agy" scripts\'',
+                        'powershell -Command "Select-String -Pattern agy -Path README.md"',
+                        'python -m unittest tests.test_agy_cli -v', 'Get-Content scripts/ct_agy_cli.py',
+                        'git log --oneline -- scripts/ct_codex_cli.py', 'rg -c codex references',
+                        'Get-Content scripts/coding_team.py | Select-String external',
+                        'python scripts/coding_team.py command "$coding-team agy on" --platform claude-code'):
+            with self.subTest(command=command):
+                item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
+                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+                self.assertEqual(result['status'], 'SUCCESS')
+
     def test_ordinary_commands_are_allowed(self):
         item = {'type': 'command_execution', 'command': 'powershell -Command "Get-Content calc.py; pytest -q"',
                 'exit_code': 0, 'status': 'completed'}

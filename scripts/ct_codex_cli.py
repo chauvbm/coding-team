@@ -41,10 +41,16 @@ _CLI_ENVIRONMENT = {
 }
 _PROXY_URLS = {'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'}
 # A worker command that would start another agent or AI CLI session.
+# Only a launch counts: the name must sit where a program starts (line start, after a shell separator,
+# after `powershell -Command`, `cmd /c` or `Start-Process`), optionally with a path. A mere mention such
+# as `rg "agy"` or `tests.test_agy_cli` in a repository about these CLIs is not a launch.
+_LAUNCH_POSITION = (
+    r'(?:^|[;&|(\n]|\b(?:powershell|pwsh)(?:\.exe)?["\']?(?:\s+-(?!c(?:ommand)?\s)[a-z]+)*\s+-c(?:ommand)?\s'
+    r'|\bcmd(?:\.exe)?["\']?\s+/[ck]\s|\bstart-process\s|\bstart\s)\s*["\']?(?:[^\s"\';&|]*[\\/])?')
 _NESTED_COMMAND = re.compile(
-    r'coding_team\.py\b.*\bexternal\b|(?:^|[\s"\'\\/&|;(])agy(?:\.exe)?["\']?(?:\s|$)'
-    r'|(?:^|[\s"\'\\/&|;(])codex(?:\.exe)?["\']?\s+(?:exec|e|resume)\b'
-    r'|(?:^|[\s"\'\\/&|;(])claude(?:\.exe)?["\']?\s+(?:-p|--print)\b', re.IGNORECASE)
+    r'coding_team\.py["\']?\s+external\b|' + _LAUNCH_POSITION
+    + r'(?:agy(?:\.exe)?|codex(?:\.exe)?["\']?\s+(?:exec|e|resume)|claude(?:\.exe)?["\']?\s+(?:-p|--print))'
+    r'(?=["\'\s;&|)]|$)', re.IGNORECASE)
 _NESTED_ITEMS = {'collab_tool_call', 'spawn_agent', 'subagent', 'agent_spawn'}
 
 

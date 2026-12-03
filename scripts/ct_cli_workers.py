@@ -366,6 +366,12 @@ def _checked_result(raw, payload, conversation):
         raise ValueError('missing success association')
     result.update(requested_model=payload['model'], effective_model=effective,
                   conversation_id=session, response=response)
+    issues = raw.get('tool_issues')
+    if issues is not None:
+        if (not isinstance(issues, dict) or set(issues) != {'denied', 'failed'}
+                or any(type(value) is not int or value < 0 for value in issues.values())):
+            raise ValueError('invalid tool issues')
+        result['tool_issues'] = dict(issues)
     return result
 
 
