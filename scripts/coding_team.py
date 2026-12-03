@@ -414,6 +414,7 @@ def _controls(args, env, home):
     action = 'status'
     if args.action == 'command':
         text = args.text.strip()
+        text = ct_cli_workers.normalize_command(text)
         external = ct_cli_workers.parse_command(text)
         if external is not None:
             return ct_cli_workers.control(cfg, env, home, *external), 0

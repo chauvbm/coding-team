@@ -30,6 +30,7 @@ SUPPORTED_PAIRS = frozenset({('codex', 'agy'), ('claude-code', 'agy'), ('claude-
 _LEADER_PROVIDER = {'codex': 'codex', 'claude-code': 'claude', 'antigravity': 'agy'}
 _LEADER_NAMES = {'codex': 'Codex', 'claude-code': 'Claude Code', 'antigravity': 'Antigravity'}
 COMMAND_PREFIXES = ('/coding-team', '$coding-team')
+_MSYS_COMMAND_PATH = re.compile(r'[A-Za-z]:[\\/](?:[^\\/]*[\\/])*?(?ai:coding-team)(?=\s|$)')
 _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', re.ASCII)
 _MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}', re.ASCII)
 _DEVICE_NAME = re.compile(r'(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])',
@@ -92,6 +93,16 @@ def _model_policy(source_root):
 
 def providers_for(leader):
     return tuple(provider for provider in PROVIDERS if (leader, provider) in SUPPORTED_PAIRS)
+
+
+def normalize_command(text):
+    if not isinstance(text, str) or '\n' in text or '\r' in text:
+        return text
+    command = text.lstrip()
+    match = _MSYS_COMMAND_PATH.match(command)
+    if match:
+        return '/coding-team' + command[match.end():]
+    return text
 
 
 def parse_command(text):
