@@ -81,11 +81,15 @@ def _tokens(segment):
 def _segments(command):
     """Split on shell separators outside single quotes (literal in PowerShell and POSIX shells).
     Double-quoted text can interpolate, so separators inside it still split (conservative)."""
-    parts, current, quoted = [], [], False
+    if re.search(r'\\[\'"]', command):
+        return re.split(r'[;&|\n(){}`]', command)  # escaped quotes: no quote tracking at all
+    parts, current, single, double = [], [], False, False
     for char in command:
-        if char == "'":
-            quoted = not quoted
-        if not quoted and char in ';&|\n(){}`':
+        if char == "'" and not double:
+            single = not single
+        elif char == '"' and not single:
+            double = not double
+        if not single and char in ';&|\n(){}`':
             parts.append(''.join(current))
             current = []
         else:

@@ -278,7 +278,10 @@ class CodexTests(unittest.TestCase):
                         'rg --pre-g x --pre agy y', 'rg --pr agy x',
                         'GIT_PAGER=agy git log', '$env:GIT_PAGER="agy"; git log',
                         'git grep -1O agy x', 'git grep -n1O agy x', 'rg --hostname-bin agy x',
-                        'rg --hostname-bin=agy x', 'rg --host agy x', 'rg --unknown-flag agy'):
+                        'rg --hostname-bin=agy x', 'rg --host agy x', 'rg --unknown-flag agy',
+                        # A ' inside double quotes or after a backslash must not hide a separator.
+                        'rg "a\'b"; agy --print x', "echo \\'; agy; echo \\'", 'rg "it\'s" x; agy',
+                        'Get-Content \'a\' "b\'"; agy'):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
