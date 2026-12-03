@@ -30,6 +30,41 @@ class ControllerContractTests(unittest.TestCase):
 
 
 @unittest.skipIf(workers is None, 'controller not implemented yet')
+class SupportedPairTests(unittest.TestCase):
+    def reason(self, leader, provider):
+        with self.assertRaises(workers.CliWorkerError) as caught:
+            workers.adapter_for(leader, provider)
+        return caught.exception.reason
+
+    def test_codex_and_claude_code_leaders_can_use_agy(self):
+        import ct_agy_cli
+        for leader in ('codex', 'claude-code'):
+            with self.subTest(leader=leader):
+                self.assertIs(workers.adapter_for(leader, 'agy'), ct_agy_cli)
+                self.assertEqual(workers.providers_for(leader), ('agy',))
+
+    def test_self_pairs_are_refused_by_provider_identity(self):
+        for leader, provider in (('codex', 'codex'), ('claude-code', 'claude'), ('antigravity', 'agy')):
+            with self.subTest(leader=leader):
+                self.assertEqual(self.reason(leader, provider), 'SELF_PAIR_UNSUPPORTED')
+
+    def test_unsupported_pairs_never_return_an_adapter(self):
+        for leader, provider in (('claude-code', 'codex'), ('codex', 'claude'), ('antigravity', 'codex')):
+            with self.subTest(leader=leader, provider=provider):
+                self.assertEqual(self.reason(leader, provider), 'PAIR_UNSUPPORTED')
+        self.assertEqual(self.reason('claude-code', 'gemini'), 'UNKNOWN_PROVIDER')
+        self.assertEqual(workers.providers_for('antigravity'), ())
+
+    def test_leader_platforms_match_supported_pairs(self):
+        self.assertEqual(set(ct_platform.EXTERNAL_WORKER_LEADERS),
+                         {leader for leader, _ in workers.SUPPORTED_PAIRS})
+
+    def test_help_names_the_current_leader_pair(self):
+        self.assertIn('Claude Code Leader -> Agy CLI', '\n'.join(workers.help_lines('claude-code')))
+        self.assertIn('Codex Leader -> Agy CLI', '\n'.join(workers.help_lines('codex')))
+
+
+@unittest.skipIf(workers is None, 'controller not implemented yet')
 class CliWorkerTests(unittest.TestCase):
     def setUp(self):
         self.base = ROOT / (".cli-test-" + uuid.uuid4().hex)

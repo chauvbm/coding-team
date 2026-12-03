@@ -23,6 +23,11 @@ from ct_platform import chat_id_from_env, target_paths
 from ct_cli_worker_state import StateError, Store
 
 PROVIDERS = ('agy', 'claude', 'codex')
+# Leader platform -> provider pairs with a verified adapter.
+SUPPORTED_PAIRS = frozenset({('codex', 'agy'), ('claude-code', 'agy')})
+# Provider identity of each Leader platform, used to refuse self-pairs.
+_LEADER_PROVIDER = {'codex': 'codex', 'claude-code': 'claude', 'antigravity': 'agy'}
+_LEADER_NAMES = {'codex': 'Codex', 'claude-code': 'Claude Code', 'antigravity': 'Antigravity'}
 COMMAND_PREFIXES = ('/coding-team', '$coding-team')
 _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', re.ASCII)
 _MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}', re.ASCII)
@@ -66,12 +71,16 @@ def _boundary(function):
 def adapter_for(leader, provider):
     if provider not in PROVIDERS:
         raise CliWorkerError('UNKNOWN_PROVIDER')
-    if leader == provider:
+    if _LEADER_PROVIDER.get(leader, leader) == provider:
         raise CliWorkerError('SELF_PAIR_UNSUPPORTED')
-    if (leader, provider) != ('codex', 'agy'):
+    if (leader, provider) not in SUPPORTED_PAIRS:
         raise CliWorkerError('PAIR_UNSUPPORTED')
     import ct_agy_cli
     return ct_agy_cli
+
+
+def providers_for(leader):
+    return tuple(provider for provider in PROVIDERS if (leader, provider) in SUPPORTED_PAIRS)
 
 
 def parse_command(text):
@@ -83,10 +92,20 @@ def parse_command(text):
     return None
 
 
-def help_lines():
-    return ['/coding-team agy on|off - allow or disable Agy CLI in this chat/workspace (default OFF)',
-            'Supported external pair on Windows: Codex Leader -> Agy CLI.',
-            'Leader: external inspect agy, choose a current model, external run agy, verify workspace diff, external ack agy.']
+def help_lines(leader=None):
+    leaders = [leader] if leader is not None else sorted({pair[0] for pair in SUPPORTED_PAIRS})
+    lines = []
+    for provider in PROVIDERS:
+        pairs = [name for name in leaders if (name, provider) in SUPPORTED_PAIRS]
+        if not pairs:
+            continue
+        lines += [f'/coding-team {provider} on|off - allow or disable {provider.capitalize()} CLI '
+                  'in this chat/workspace (default OFF)',
+                  'Supported external pair on Windows: '
+                  + ', '.join(f'{_LEADER_NAMES[name]} Leader -> {provider.capitalize()} CLI' for name in pairs) + '.',
+                  f'Leader: external inspect {provider}, choose a current model, external run {provider}, '
+                  f'verify workspace diff, external ack {provider}.']
+    return lines
 
 
 def current_workspace():
@@ -164,17 +183,20 @@ def control(cfg, env, home, provider, action):
 
 @_boundary
 def status(cfg, env, home):
-    adapter, _, workspace, owner, store = _context(cfg, env, home, 'agy')
-    with store.transaction(create=False) as connection:
-        result = dict(store.activation(connection, owner), active_runs=store.active_count(connection, owner),
-                      workspace_busy=store.workspace_busy(connection, owner[2]),
-                      supported=True, workspace=str(workspace))
-    try:
-        adapter.find_executable(workspace, env, home)
-        result['executable_found'] = True
-    except Exception:
-        result['executable_found'] = False
-    return {'agy': result}
+    report = {}
+    for provider in providers_for(cfg['platform']):
+        adapter, _, workspace, owner, store = _context(cfg, env, home, provider)
+        with store.transaction(create=False) as connection:
+            result = dict(store.activation(connection, owner), active_runs=store.active_count(connection, owner),
+                          workspace_busy=store.workspace_busy(connection, owner[2]),
+                          supported=True, workspace=str(workspace))
+        try:
+            adapter.find_executable(workspace, env, home)
+            result['executable_found'] = True
+        except Exception:
+            result['executable_found'] = False
+        report[provider] = result
+    return report
 
 
 def _identifier(value):

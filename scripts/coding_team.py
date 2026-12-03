@@ -205,7 +205,7 @@ def _rules_status(paths):
 
 
 def _external_status(cfg, env, home):
-    if cfg['platform'] != 'codex':
+    if not ct_cli_workers.providers_for(cfg['platform']):
         return {}
     try:
         return ct_cli_workers.status(cfg, env, home)
@@ -427,8 +427,7 @@ def _controls(args, env, home):
         if action == 'help':
             help_lines = ['/coding-team status - show this chat and its CLI worker settings',
                           '/coding-team help - show the available commands']
-            if cfg['platform'] == 'codex':
-                help_lines.extend(ct_cli_workers.help_lines())
+            help_lines.extend(ct_cli_workers.help_lines(cfg['platform']))
             return {'help': help_lines}, 0
         if action != 'status':
             return {'reason': 'UNKNOWN_COMMAND', 'hint': 'Use /coding-team help.'}, 2

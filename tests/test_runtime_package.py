@@ -151,11 +151,12 @@ class RuntimePackageTests(unittest.TestCase):
                     self.assertEqual(help_result.returncode, 0, help_result.stdout + help_result.stderr)
                     help_text = '\n'.join(json.loads(help_result.stdout)['help'])
                     self.assertIn('/coding-team status', help_text)
-                    if target == 'codex':
+                    if target in ('codex', 'claude-code'):
                         self.assertIn('/coding-team agy on|off', help_text)
                         self.assertFalse(data['external_workers']['agy']['enabled'])
                         self.assertEqual(data['external_workers']['agy']['active_runs'], 0)
-                        no_chat_env = {key: value for key, value in env.items() if key != 'CODEX_THREAD_ID'}
+                        no_chat_env = {key: value for key, value in env.items()
+                                       if key not in ('CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID')}
                         without_chat = subprocess.run([sys.executable, installed_cli, 'status'], cwd=root,
                                                       env=no_chat_env, capture_output=True, text=True, timeout=30)
                         self.assertEqual(without_chat.returncode, 0, without_chat.stdout + without_chat.stderr)

@@ -80,20 +80,64 @@ class CliTests(unittest.TestCase):
         for args in (('status',), ('command', '$coding-team status')):
             code, data, _ = self.run_cli(*args, '--platform', 'claude-code', env=session)
             self.assertEqual(code, 0, data)
-            self.assertEqual(data, {'platform': 'claude-code', 'chat_id': 's1', 'external_workers': {}})
+            self.assertEqual((data['platform'], data['chat_id']), ('claude-code', 's1'))
+            self.assertEqual(set(data['external_workers']), {'agy'})
+            self.assertIs(data['external_workers']['agy']['enabled'], False)
         self.assertFalse(self.state.exists())
 
+    def test_antigravity_status_lists_no_external_workers(self):
+        code, data, _ = self.run_cli('status', '--platform', 'antigravity',
+                                     env={'ANTIGRAVITY_CONVERSATION_ID': 'a1'})
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data['external_workers'], {})
+        code, data, _ = self.run_cli('command', '/coding-team agy on', '--platform', 'antigravity',
+                                     env={'ANTIGRAVITY_CONVERSATION_ID': 'a1'})
+        self.assertNotEqual(code, 0, data)
+        self.assertEqual(data['reason'], 'SELF_PAIR_UNSUPPORTED')
+
+    def test_claude_code_agy_control_requires_session_id(self):
+        code, data, _ = self.run_cli('command', '/coding-team agy on', '--platform', 'claude-code')
+        self.assertNotEqual(code, 0, data)
+        self.assertEqual(data['reason'], 'TRUSTED_CHAT_REQUIRED')
+
     def test_codex_agy_controls_scope_to_chat_and_workspace(self):
-        code, installed, _ = self.run_cli('install', '--platform', 'codex')
+        self.check_agy_controls('codex', '.agents/skills/coding-team', 'CODEX_THREAD_ID')
+
+    def test_claude_code_agy_controls_scope_to_chat_and_workspace(self):
+        self.check_agy_controls('claude-code', '.claude/skills/coding-team', 'CLAUDE_CODE_SESSION_ID')
+
+    def test_agy_opt_in_is_scoped_to_the_leader_platform(self):
+        for platform in ('codex', 'claude-code'):
+            code, installed, _ = self.run_cli('install', '--platform', platform)
+            self.assertEqual(code, 0, installed)
+        workspace = self.root / 'workspace'
+        workspace.mkdir()
+        env = {'CODEX_THREAD_ID': 'same', 'CLAUDE_CODE_SESSION_ID': 'same'}
+        code, data, _ = self.run_cli('command', '/coding-team agy on', '--platform', 'codex',
+                                     cwd=workspace, env=env)
+        self.assertEqual(code, 0, data)
+        code, data, _ = self.run_cli('status', '--platform', 'claude-code', cwd=workspace, env=env)
+        self.assertEqual(code, 0, data)
+        self.assertIs(data['external_workers']['agy']['enabled'], False)
+
+    def test_claude_code_help_advertises_agy_activation(self):
+        code, data, _ = self.run_cli('command', '/coding-team help', '--platform', 'claude-code')
+        self.assertEqual(code, 0, data)
+        help_text = '\n'.join(data['help'])
+        self.assertIn('/coding-team agy on|off', help_text)
+        self.assertIn('Claude Code Leader -> Agy CLI', help_text)
+
+    def check_agy_controls(self, platform, skill_rel, chat_env):
+        code, installed, _ = self.run_cli('install', '--platform', platform)
         self.assertEqual(code, 0, installed)
-        script = self.home / '.agents/skills/coding-team/scripts/coding_team.py'
+        script = self.home / skill_rel / 'scripts/coding_team.py'
         workspace, other = self.root / 'workspace', self.root / 'other'
         workspace.mkdir()
         other.mkdir()
 
         def command(text, cwd=workspace, chat='leader', *options):
-            return self.run_cli('command', text, '--platform', 'codex', *options,
-                                script=script, cwd=cwd, env={'CODEX_THREAD_ID': chat})
+            return self.run_cli('command', text, '--platform', platform, *options,
+                                script=script, cwd=cwd, env={chat_env: chat})
 
         code, data, _ = command('/coding-team status')
         self.assertEqual(code, 0, data)
@@ -177,13 +221,14 @@ class CliTests(unittest.TestCase):
                                              env={'CODEX_THREAD_ID': ' '})
                 self.assertEqual(code, 0, data)
                 self.assertEqual((data['platform'], data['chat_id']), (target, 'UNKNOWN'))
-                if target == 'codex':
+                leader = target in ('codex', 'claude-code')
+                if leader:
                     self.assertEqual(data['external_workers']['reason'], 'TRUSTED_CHAT_REQUIRED')
                 else:
                     self.assertEqual(data['external_workers'], {})
                 code, data, _ = self.run_cli('command', '/coding-team help', '--platform', target)
                 self.assertEqual(code, 0, data)
-                self.assertEqual('/coding-team agy on|off' in '\n'.join(data['help']), target == 'codex')
+                self.assertEqual('/coding-team agy on|off' in '\n'.join(data['help']), leader)
 
     def test_doctor_reports_guarantees_force_env_and_journal(self):
         self.install()

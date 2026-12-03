@@ -51,7 +51,7 @@ On Codex the commands also accept the `$coding-team` prefix. The installed metad
 
 #### Antigravity CLI worker
 
-On Windows, open your project in Codex and send `/coding-team agy on` in the Leader chat with the official `agy` CLI installed and authenticated. This opt-in is OFF by default and belongs to that chat and workspace. When useful, the Leader checks the available models and quota, chooses a model, starts a headless turn in the workspace, and reviews the result. A follow-up can resume the exact CLI conversation. Use `/coding-team agy off` to stop new turns and `/coding-team status` to inspect your settings. [CLI worker guide](references/cli-workers.md)
+On Windows, open your project in Codex or Claude Code and send `/coding-team agy on` in the Leader chat with the official `agy` CLI installed and authenticated. This opt-in is OFF by default and belongs to that chat and workspace. When useful, the Leader checks the available models and quota, chooses a model, starts a headless turn in the workspace, and reviews the result. A follow-up can resume the exact CLI conversation. Use `/coding-team agy off` to stop new turns and `/coding-team status` to inspect your settings. [CLI worker guide](references/cli-workers.md)
 
 ### Antigravity
 
@@ -109,7 +109,7 @@ Send these commands in a chat where the app makes Coding Team available. The Lea
 | --- | --- |
 | `/coding-team status` | Show the platform, this chat and supported CLI worker settings |
 | `/coding-team help` | List the commands |
-| `/coding-team agy on` | Allow this Codex chat to use Agy in the current worktree |
+| `/coding-team agy on` | Allow this Codex or Claude Code chat to use Agy in the current worktree |
 | `/coding-team agy off` | Stop new Agy turns for this chat and worktree |
 
 Agy starts OFF for each chat and worktree. The Leader checks that the current runtime provides a chat ID before handling an Agy change.

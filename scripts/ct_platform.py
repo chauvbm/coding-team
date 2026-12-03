@@ -9,6 +9,8 @@ from typing import Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ('claude-code', 'codex', 'antigravity')
+# Leader platforms that can run headless external CLI workers (see ct_cli_workers.SUPPORTED_PAIRS).
+EXTERNAL_WORKER_LEADERS = ('codex', 'claude-code')
 ROLES = ('ct-architect', 'ct-researcher', 'ct-developer',
          'ct-test-engineer', 'ct-reviewer', 'ct-security')
 TIERS = ('inherit', 'strong', 'standard', 'light')

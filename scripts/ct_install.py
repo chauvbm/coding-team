@@ -16,7 +16,7 @@ import re
 import shutil
 
 import ct_rules
-from ct_platform import resolve_config_root, target_paths
+from ct_platform import EXTERNAL_WORKER_LEADERS, resolve_config_root, target_paths
 from ct_roles import load_roles, render_all
 from ct_storage import LinkedPathError, atomic_write, lock_path, locked, reject_links
 
@@ -526,10 +526,10 @@ def _discard_staging(staging, backup_root):
 
 @contextmanager
 def _component_lock(paths):
-    """Hold the installation and Codex component locks through publication and rollback."""
+    """Hold the installation lock, and the CLI worker state lock on worker Leaders, through publication."""
     install_lock = paths['lock_file']
     with locked(install_lock, timeout=LOCK_TIMEOUT, stop_at=_stop_at(lock_path(install_lock), paths)):
-        if paths['platform'] == 'codex':
+        if paths['platform'] in EXTERNAL_WORKER_LEADERS:
             state = paths['state_file']
             with locked(state, timeout=LOCK_TIMEOUT, stop_at=_stop_at(lock_path(state), paths)):
                 yield
@@ -611,7 +611,7 @@ def _infra_paths(paths, *, rules=False):
     """Native installer paths requiring link validation before access."""
     items = [paths['lock_file'], lock_path(paths['lock_file']), paths['journal_file'],
              paths['backup_root'], Path(paths['skill_dir']) / MANIFEST_NAME]
-    if paths['platform'] == 'codex':
+    if paths['platform'] in EXTERNAL_WORKER_LEADERS:
         items.append(lock_path(paths['state_file']))
     if rules and paths['global_rules_file'] is not None:
         items.append(paths['global_rules_file'])

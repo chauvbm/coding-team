@@ -252,6 +252,22 @@ class IntegrationInstallTests(unittest.TestCase):
         self.assertTrue(calls)
         self.assertFalse(paths['state_file'].exists())
 
+    def test_claude_code_install_holds_the_cli_worker_state_lock(self):
+        paths = self.paths('claude-code')
+        original_write = ct_install.atomic_write
+        calls = []
+
+        def check_lock(path, data):
+            with self.assertRaises(TimeoutError), ct_install.locked(paths['state_file'], timeout=0):
+                self.fail('CLI worker state writer raced the installer')
+            calls.append(Path(path))
+            original_write(path, data)
+
+        with mock.patch.object(ct_install, 'atomic_write', side_effect=check_lock):
+            self.install('claude-code')
+        self.assertTrue(calls)
+        self.assertFalse(paths['state_file'].exists())
+
     def test_upgrade_journal_restores_managed_files(self):
         self.install('codex')
         paths = self.paths('codex')
