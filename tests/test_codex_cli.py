@@ -68,10 +68,15 @@ class CodexTests(unittest.TestCase):
         self.assertIn('sandbox_mode="read-only"', arg(argv, '-c'))
         self.assertIn('approval_policy="never"', arg(argv, '-c'))
         self.assertEqual(arg(argv, '-m'), ['gpt-6.2-sol'])
-        self.assertEqual(set(arg(argv, '--disable')),
-                         {'multi_agent', 'multi_agent_v2', 'apps', 'hooks', 'memories'})
-        for forbidden in ('--dangerously-bypass-approvals-and-sandbox', '--ignore-user-config',
-                          '--ignore-rules', 'danger-full-access', '--yolo'):
+        self.assertTrue({'multi_agent', 'multi_agent_v2', 'apps', 'hooks', 'memories', 'plugins',
+                         'image_generation', 'browser_use', 'computer_use'} <= set(arg(argv, '--disable')))
+        # User config (MCP servers, plugins, danger-full-access) is not loaded; the sandbox is set explicitly.
+        self.assertIn('--ignore-user-config', argv)
+        for setting in ('windows.sandbox="unelevated"', 'web_search="disabled"',
+                        'sandbox_workspace_write.network_access=false'):
+            self.assertIn(setting, arg(argv, '-c'))
+        for forbidden in ('--dangerously-bypass-approvals-and-sandbox', '--ignore-rules', 'danger-full-access',
+                          '--yolo', 'mcp_servers'):
             self.assertNotIn(forbidden, ' '.join(argv))
         self.assertEqual(invocation.stdin.decode('utf-8').split('\n\n')[0], 'review ; $() \u03bb')
         self.assertNotIn('review', ' '.join(argv))
@@ -192,6 +197,29 @@ class CodexTests(unittest.TestCase):
                 self.assertEqual(result['reason'], 'NESTED_EXECUTION')
         spawn = {'type': 'collab_tool_call', 'tool': 'spawn_agent'}
         result = self.decode(self.capture(self.events(spawn, {'type': 'agent_message', 'text': 'ok'})))
+        self.assertEqual(result['reason'], 'NESTED_EXECUTION')
+
+    def test_decode_rejects_credential_reads(self):
+        for command in ('powershell -Command "Get-Content C:/Users/me/.ssh/id_ed25519"',
+                        'type %USERPROFILE%\\.aws\\credentials', 'cat ~/.codex/auth.json',
+                        'Get-Content C:\\Users\\me\\.claude\\.credentials.json', 'cat ~/.git-credentials',
+                        'cat ~/.config/gcloud/application_default_credentials.json', 'more .netrc'):
+            with self.subTest(command=command):
+                item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
+                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+                self.assertEqual((result['reason'], result['response']), ('PROTECTED_READ', None))
+
+    def test_skill_reads_are_not_credential_reads(self):
+        item = {'type': 'command_execution', 'exit_code': 0, 'status': 'completed',
+                'command': 'Get-Content C:/Users/me/.agents/skills/superpowers/using-superpowers/SKILL.md'}
+        result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+        self.assertEqual(result['status'], 'SUCCESS')
+
+    def test_spawn_shows_as_collab_wait_and_is_nested(self):
+        # Shape observed when the alpha CLI spawned a helper despite the disabled multi-agent features.
+        item = {'type': 'collab_tool_call', 'tool': 'wait', 'sender_thread_id': THREAD,
+                'receiver_thread_ids': [], 'prompt': None, 'agents_states': {}, 'status': 'completed'}
+        result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'hi'})))
         self.assertEqual(result['reason'], 'NESTED_EXECUTION')
 
     def test_ordinary_commands_are_allowed(self):

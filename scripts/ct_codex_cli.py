@@ -17,7 +17,14 @@ from ct_agy_cli import AdapterError, _inside, _json
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,159}\Z')
 _EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
 _PROBE_TIMEOUT = 60
-_DISABLED_FEATURES = ('multi_agent', 'multi_agent_v2', 'apps', 'hooks', 'memories')
+# The alpha CLI still exposes collaboration.spawn_agent with these off; decode() fails such turns.
+_DISABLED_FEATURES = ('multi_agent', 'multi_agent_v2', 'apps', 'hooks', 'memories', 'plugins', 'image_generation',
+                      'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser', 'goals',
+                      'skill_search')
+# Credential stores a worker must never read. Skills under ~/.agents or ~/.codex/skills stay readable.
+_PROTECTED_READ = re.compile(
+    r'[\\/~%]\.?(?:ssh|aws|gnupg|kube)[\\/]|\.netrc\b|\.git-credentials\b|[\\/]\.config[\\/]gcloud\b'
+    r'|\bauth\.json\b|\.credentials\.json\b|\boauth_creds\.json\b|(?:^|[\s"\'])\.netrc', re.IGNORECASE)
 _CLI_ENVIRONMENT = {
     'APPDATA', 'CODEX_HOME', 'COMMONPROGRAMFILES', 'COMPUTERNAME', 'COMSPEC', 'HOME', 'HOMEDRIVE',
     'HOMEPATH', 'LOCALAPPDATA', 'NUMBER_OF_PROCESSORS', 'OS', 'PATH', 'PATHEXT', 'PROCESSOR_ARCHITECTURE',
@@ -166,7 +173,11 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
             or not math.isfinite(timeout) or not 0 < timeout <= 86400
             or type(can_write) is not bool or type(can_shell) is not bool):
         raise AdapterError('INVALID_INVOCATION')
-    options = ['-c', 'sandbox_mode="%s"' % ('workspace-write' if can_write else 'read-only'),
+    # The user's config.toml is not loaded: it can grant danger-full-access and MCP servers that run
+    # outside the sandbox. Auth still comes from CODEX_HOME; the Windows sandbox is set explicitly.
+    options = ['--ignore-user-config', '-c', 'windows.sandbox="unelevated"',
+               '-c', 'sandbox_mode="%s"' % ('workspace-write' if can_write else 'read-only'),
+               '-c', 'sandbox_workspace_write.network_access=false', '-c', 'web_search="disabled"',
                '-c', 'approval_policy="never"', '--skip-git-repo-check', '-m', model]
     if effort is not None:
         options += ['-c', f'model_reasoning_effort="{effort}"']
@@ -226,6 +237,10 @@ def decode(capture, *, workspace, model, conversation_id):
                     return failed('INVALID_OUTPUT')
                 if _nested(item):
                     return failed('NESTED_EXECUTION')
+                command = item.get('command')
+                if (item.get('type') == 'command_execution' and isinstance(command, str)
+                        and _PROTECTED_READ.search(command)):
+                    return failed('PROTECTED_READ')
                 if event['type'] == 'item.completed' and item.get('type') == 'agent_message':
                     text = item.get('text')
                     if not isinstance(text, str):
