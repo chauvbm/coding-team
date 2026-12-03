@@ -34,7 +34,7 @@ In PowerShell, call the actual Python executable and quote paths with spaces.
 & '<actual Python executable>' '<skill dir>/scripts/coding_team.py' command '/coding-team agy off'
 ```
 
-In Git Bash, use the literal `$coding-team` prefix in single quotes. Use an isolated profile when testing a command outside the app.
+In Git Bash, which is the default shell of a Claude Code Leader on Windows, use the literal `$coding-team` prefix in single quotes: Git Bash rewrites an argument starting with `/` into a Windows path, so `'/coding-team status'` reaches the CLI as `UNKNOWN_COMMAND`. Pass the script path in Windows form (`C:/...`), not `/c/...`. Use an isolated profile when testing a command outside the app.
 
 ```text
 coding_team.py install   --platform P [--scope user|project] [--project-dir DIR]
