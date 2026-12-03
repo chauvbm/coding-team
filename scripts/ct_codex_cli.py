@@ -54,6 +54,10 @@ _READ_ONLY_PROGRAMS = {'rg', 'grep', 'findstr', 'select-string', 'sls', 'get-con
                        'more', 'head', 'tail', 'get-childitem', 'ls', 'dir', 'select-object', 'measure-object',
                        'sort-object', 'wc'}
 _READ_ONLY_GIT = {'log', 'grep', 'diff', 'show', 'status', 'blame', 'ls-files'}
+# Options that make rg or git run another program (rg --pre, git grep -O, external diff/textconv, exec).
+_EXEC_OPTIONS = re.compile(r'(?<!\S)(?:--pre(?:-glob)?\b|-O\b|--open-files-in-pager\b|--ext-diff\b|--textconv\b'
+                           r'|--exec\b|--upload-pack\b|--receive-pack\b)', re.IGNORECASE)
+_GIT_EXEC_OPTIONS = re.compile(r'(?<!\S)(?:-c\b|--config(?:-env)?\b)', re.IGNORECASE)
 
 
 def _program(word):
@@ -84,9 +88,12 @@ def _launches_worker(command, depth=0):
                 if _launches_worker(inner, depth + 1):
                     return True
                 continue
-        if program in _READ_ONLY_PROGRAMS:
+        # An allowlisted tool stays read-only only without options that run another program.
+        executes = _EXEC_OPTIONS.search(segment)
+        if program in _READ_ONLY_PROGRAMS and not executes:
             continue
-        if (program == 'git' and len(words) > 1 and words[1].lower() in _READ_ONLY_GIT
+        if (program == 'git' and len(words) > 1 and words[1].lower() in _READ_ONLY_GIT and not executes
+                and not _GIT_EXEC_OPTIONS.search(segment)
                 and not _WORKER_TOKEN.search(' '.join(words[:2]))):
             continue
         if _WORKER_TOKEN.search(segment):

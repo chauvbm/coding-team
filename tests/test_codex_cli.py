@@ -270,7 +270,10 @@ class CodexTests(unittest.TestCase):
                         'cmd /d /s /c "agy --print hi"', 'Write-Output $(agy)', 'env agy',
                         'python scripts/coding_team.py --platform codex external run agy',
                         'python scripts/coding_team.py command "$coding-team agy on" --platform claude-code',
-                        'git -c alias.x="!agy" x', 'rg agy; agy --print hi'):
+                        'git -c alias.x="!agy" x', 'rg agy; agy --print hi',
+                        'rg --pre agy pattern .', 'rg --pre=agy x', 'git grep -O agy x', 'git grep --open-files-in-pager=agy x',
+                        'git diff --ext-diff agy', 'git log --exec agy', 'git grep -c core.pager=agy x',
+                        'git log --config-env=core.pager=X agy'):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
@@ -284,7 +287,7 @@ class CodexTests(unittest.TestCase):
                         'git log --oneline -- scripts/ct_codex_cli.py', 'rg -c codex references',
                         'Get-Content scripts/coding_team.py | Select-String external',
                         '"C:\\Windows\\powershell.exe" -Command \'rg -n "agy" scripts | Select-Object -First 5\'',
-                        'git grep -n agy -- scripts', 'grep -rn "claude -p" docs',
+                        'git grep -n agy -- scripts', 'grep -rn "claude -p" docs', 'rg -c agy scripts',
                         'Get-ChildItem $env:LOCALAPPDATA\\agy\\bin'):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
