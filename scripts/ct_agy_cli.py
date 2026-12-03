@@ -228,7 +228,7 @@ def inspect(executable, workspace, env):
             'permission_guarantee': 'ADVISORY', 'read_only_enforced': False}
 
 
-def _settings(home, can_write):
+def _settings(home, can_write, can_shell=False):
     path = Path(home) / '.gemini' / 'antigravity-cli' / 'settings.json'
     permissions = {}
     if path.exists():
@@ -253,9 +253,13 @@ def _settings(home, can_write):
     # agy's built-in read-only search. Other MCP tools need a confirmation print mode refuses.
     if _SEARCH_TOOL not in allows:
         allows.append(_SEARCH_TOOL)
+    # Shell roles get the terminal with the user's full rights (user decision 2026-12-03): agy's
+    # --sandbox does not confine command writes, and print mode would refuse every confirmation.
+    # Roles without a shell keep it denied so independent reviews stay read-only.
+    if can_shell and 'command(*)' not in allows:
+        allows.append('command(*)')
     permissions['allow'] = allows
-    # Terminal stays denied: agy's --sandbox does not confine command writes (verified 2026-12-03).
-    restrictions = ['command(*)', 'unsandboxed(*)', 'execute_url(*)']
+    restrictions = ['execute_url(*)'] if can_shell else ['command(*)', 'unsandboxed(*)', 'execute_url(*)']
     restrictions.extend('read_file(' + (Path(home) / path).as_posix() + ')' for path in _PROTECTED_READS)
     if not can_write:
         restrictions.append('write_file(*)')
@@ -276,15 +280,16 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
         raise AdapterError('INVALID_INVOCATION')
     argv = ['--input-format', 'stream-json', '--output-format', 'stream-json',
             '--model', model, '--print-timeout', f'{timeout:g}s', '--disable-slash-commands', '--sandbox',
-            '--settings', json.dumps(_settings(home, can_write), ensure_ascii=True, separators=(',', ':'))]
+            '--settings', json.dumps(_settings(home, can_write, can_shell), ensure_ascii=True, separators=(',', ':'))]
     if can_write:
         # Print mode cannot answer confirmations and agy asks one for every edit_file call.
-        # Commands, MCP, non-workspace access and protected reads stay denied by the settings.
+        # Other MCP tools, non-workspace file tools and protected file reads stay denied by the settings.
         argv += ['--mode', 'accept-edits']
     if conversation_id is not None:
         argv += ['--conversation', conversation_id]
     if can_shell:
-        prompt += '\n\nThis CLI turn has file tools. Report terminal checks for the Leader to run.'
+        prompt += ('\n\nThis CLI turn can run terminal commands: run the checks yourself and report the '
+                   'exact commands and outputs. Never start another agent or AI CLI.')
     event = {'event': 'user', 'message': {'content': prompt}}
     payload = (json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
     return _invocation(executable, workspace, env, argv, payload)

@@ -8,8 +8,8 @@ The Leader usually runs a premium model. Spend it on coordination, Specs, Plans 
 
 | Work | Executor | Model guidance (choose from `inspect`) |
 | --- | --- | --- |
-| Implementation, default from L1 up | Agy | An economical eligible family (for example Gemini Hydrogen) at high or xhigh; a stronger family (for example Neon) for hard parts or after a failed repair |
-| Writing and running tests, diagnosis that needs reproduction, review that runs checks | Codex | The eligible Sol model, effort `high`; `xhigh` for hard diagnosis |
+| Implementation with its own test runs, default from L1 up | Agy | An economical eligible family (for example Gemini Hydrogen) at high or xhigh; a stronger family (for example Neon) for hard parts or after a failed repair |
+| Independent tests and checks, diagnosis that needs an isolated sandbox, review that runs checks | Codex | The eligible Sol model, effort `high`; `xhigh` for hard diagnosis |
 | Independent review of a CLI worker's change | The other CLI, or the same CLI with a different family | Never the author's executor and model |
 | No CLI worker suitable or available | Native subagent | Tier from the platform config |
 | L0 edits and explanations | Leader | - |
@@ -59,7 +59,7 @@ On Claude Code, allow the Leader's own CLI calls so it never stops for a permiss
 
 Worker turns never wait for a person: Codex runs with approvals off, and agy runs in print mode where a confirmation is refused. A refused or failed agy tool call is counted in `tool_issues` (`denied`, `failed`) instead of failing the turn.
 
-Agy turns use file tools (writers run with `--mode accept-edits`) and agy's own search tool, and have no terminal: agy's `--sandbox` does not stop a command from writing outside the workspace (verified on agy 1.5.21), so allowing commands would give the worker the user's full rights. Give the worker the relevant files, documentation or excerpts, and any captured output it needs to reason from. The Leader, a Codex turn or a native worker runs required terminal and browser checks.
+Agy turns use file tools (writers run with `--mode accept-edits`) and agy's own search tool. Roles with a shell (`ct-developer`, `ct-test-engineer`, `ct-reviewer-verify`) also run terminal commands with the user's full rights (user decision, 2026-12-03): agy's `--sandbox` does not stop a command from writing outside the workspace (verified on agy 1.5.21), so for these roles every scope limit is ADVISORY and a prompt injection in project content could act with the user's rights. Roles without a shell keep the terminal denied, so independent reviews stay read-only. Agy implementers run their own tests and report the exact commands and outputs; the Leader still verifies the result.
 
 Codex turns run `codex exec --json` inside the Codex sandbox. The user's `config.toml` is not loaded (`--ignore-user-config`), so its sandbox mode, MCP servers and plugins never reach a worker; sign-in still comes from `CODEX_HOME`, and only its `[windows] sandbox` mode (`elevated` or `unelevated`, default `unelevated`) is copied; any other value or an unreadable config stops the turn with `SANDBOX_UNVERIFIED`. Roles without writes run `read-only` (write scope ENFORCED by the sandbox); writers run `workspace-write`; writes outside the workspace and `TEMP` are blocked (verified on Codex 0.171), while any workspace file is writable (write scope ADVISORY). Network is off unless the Leader adds `"network": true` to a writer turn that must install packages: the sandbox does not stop reads of credential files, so network plus reads could send them out. Grant it only for that step. Approvals and web search are off, and multi-agent, apps, hooks, memories, plugins, image generation, browser and computer use are disabled. Codex reads files and runs tests and checks through its sandboxed shell, so roles without a terminal capability still get a shell that cannot write or reach the network.
 

@@ -77,16 +77,28 @@ class AgyTests(unittest.TestCase):
                 agy.inspect(self.binary, self.workspace, environment)
             self.assertEqual(process.start.call_args.args[0].env, invocation.env)
 
-    def test_cli_writer_has_file_edits_and_no_terminal_permission(self):
+    def test_shell_role_gets_terminal_with_full_user_rights(self):
+        # User decision 2026-12-03: agy shell roles run commands with the user's rights (agy's
+        # --sandbox does not confine command writes), so the turn never stops for a confirmation.
         invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='Edit a file',
             model='model', conversation_id=None, timeout=20, can_write=True, can_shell=True)
         settings = json.loads(invocation.argv[invocation.argv.index('--settings') + 1])
-        self.assertIn('command(*)', settings['permissions']['deny'])
+        self.assertNotIn('command(*)', settings['permissions']['deny'])
+        self.assertIn('command(*)', settings['permissions']['allow'])
         self.assertNotIn('write_file(*)', settings['permissions']['deny'])
+        prompt = json.loads(invocation.stdin)['message']['content']
+        self.assertIn('run the checks yourself', prompt)
         self.assertIn('--sandbox', invocation.argv)
         # Print mode cannot answer confirmations; agy asks one for every edit_file call.
         self.assertEqual(invocation.argv[invocation.argv.index('--mode') + 1], 'accept-edits')
         self.assertNotIn('--dangerously-skip-permissions', invocation.argv)
+
+    def test_role_without_shell_keeps_terminal_denied(self):
+        invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='Review',
+            model='model', conversation_id=None, timeout=20, can_write=False, can_shell=False)
+        settings = json.loads(invocation.argv[invocation.argv.index('--settings') + 1])
+        self.assertIn('command(*)', settings['permissions']['deny'])
+        self.assertNotIn('command(*)', settings['permissions']['allow'])
 
     def test_read_only_turn_has_no_edit_mode(self):
         invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='Review',
