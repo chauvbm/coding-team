@@ -54,10 +54,12 @@ _READ_ONLY_PROGRAMS = {'rg', 'grep', 'findstr', 'select-string', 'sls', 'get-con
                        'more', 'head', 'tail', 'get-childitem', 'ls', 'dir', 'select-object', 'measure-object',
                        'sort-object', 'wc'}
 _READ_ONLY_GIT = {'log', 'grep', 'diff', 'show', 'status', 'blame', 'ls-files'}
-# Options that make rg or git run another program (rg --pre, git grep -O, external diff/textconv, exec).
-_EXEC_OPTIONS = re.compile(r'(?<!\S)(?:--pre(?:-glob)?\b|-O\b|--open-files-in-pager\b|--ext-diff\b|--textconv\b'
-                           r'|--exec\b|--upload-pack\b|--receive-pack\b)', re.IGNORECASE)
-_GIT_EXEC_OPTIONS = re.compile(r'(?<!\S)(?:-c\b|--config(?:-env)?\b)', re.IGNORECASE)
+# Options that can make rg or git run another program. Matched broadly because both CLIs accept
+# abbreviated long options and bundled short flags: rg --pre*, any git short cluster with O or c,
+# any git long option starting with --o/--ext/--tex/--exe/--up/--rec/--conf, and any `=` value.
+_EXEC_OPTIONS = re.compile(r'(?<!\S)--pr', re.IGNORECASE)
+_GIT_EXEC_OPTIONS = re.compile(
+    r'(?<!\S)(?:-[A-Za-z]*[Oc][A-Za-z]*\b|--(?:o|ext|tex|exe|up|rec|conf)[\w-]*)|=')
 
 
 def _program(word):

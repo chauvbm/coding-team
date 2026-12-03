@@ -273,7 +273,10 @@ class CodexTests(unittest.TestCase):
                         'git -c alias.x="!agy" x', 'rg agy; agy --print hi',
                         'rg --pre agy pattern .', 'rg --pre=agy x', 'git grep -O agy x', 'git grep --open-files-in-pager=agy x',
                         'git diff --ext-diff agy', 'git log --exec agy', 'git grep -c core.pager=agy x',
-                        'git log --config-env=core.pager=X agy'):
+                        'git log --config-env=core.pager=X agy', 'git grep -nO agy x', 'git grep --open agy x',
+                        'git grep --open-files=agy x', 'git diff --ext agy', 'git log --tex agy',
+                        'git grep --color=always agy', 'rg --pre-g x --pre agy y', 'rg --pr agy x',
+                        'GIT_PAGER=agy git log', '$env:GIT_PAGER="agy"; git log'):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
