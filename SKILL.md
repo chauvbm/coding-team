@@ -29,7 +29,7 @@ File count alone is never the criterion. Without Superpowers in the session, row
 | Level | Meaning | Action |
 | --- | --- | --- |
 | **L0** | Routine explanation, obvious reversible local edit | Leader works directly; no team, plan or ledger. |
-| **L1** | Bounded bug or feature | Leader works directly with a checklist and may use technique skills; coding-team only on user request. |
+| **L1** | Bounded bug or feature | With an enabled CLI worker, delegate the implementation and keep coordination and acceptance; otherwise Leader works directly with a checklist. coding-team only on user request. |
 | **L2** | Cross-module work, unclear root cause, interface risk | Concise plan; delegate useful investigation, implementation or review. Read [workflow](references/workflow.md). |
 | **L3** | Meaningful security, integrity, production or irreversible consequences | Independent review before the affected operation, a `ct-security` report, validation and recovery. Read workflow and [quality guidance](references/quality-safety.md). |
 
@@ -53,14 +53,16 @@ Use Coding Team when the host makes the skill available and the task calls for t
 
 ## Roles and delegation
 
-Choose the role and work item first. Prefer an opted-in Agy CLI worker when its tools, model, quota and workspace fit the assignment:
+Choose the role and work item first. The Leader spends its own model on coordination, Specs, Plans and acceptance; token-heavy work goes to opted-in CLI workers when their tools, model, quota and workspace fit. Follow the [executor priorities](references/cli-workers.md#executor-priorities):
 
-- Visual UI design and implementation, including layout, typography and responsive behavior.
-- Bounded routine file work, including codebase exploration, summaries of supplied docs, test drafting and analysis of captured test output.
+- Implementation, from L1 up, goes to an enabled Agy worker by default.
+- Writing and running tests, diagnosis that needs reproduction and review that runs checks go to an enabled CLI worker that can run commands in its sandbox.
+- Independent review uses a different executor or model family from the author.
+- The Leader implements only L0 work itself.
 
-Consider Agy alongside native workers for demanding work such as architecture analysis, diagnosis from evidence, complex implementation and independent review. Choose by the assignment's quality needs and required tools. Before each Agy turn, inspect current models and quota and select the exact model for the work. Favor an economical model that meets the quality needs of routine work.
+Before each CLI turn, inspect current models and select an eligible one. The runtime refuses a model that is not the latest version of an allowed vendor and family ([worker model policy](references/worker-model-policy.json)). Choose effort by difficulty and raise the model or effort after a failed repair.
 
-The Leader or a native worker runs terminal and browser checks. A native subagent can take the work when Agy is unsuitable or unavailable and the worktree is free. Verify scope and reconcile the result before reusing the worktree. [External CLI workers](references/cli-workers.md)
+Workers without terminal access report the checks to run; the Leader or a worker with a sandboxed shell runs them. A native subagent takes the work when no CLI worker is suitable or available and the worktree is free. Verify scope and reconcile the result before reusing the worktree. [External CLI workers](references/cli-workers.md)
 
 | Role | Purpose | Ledger role |
 | --- | --- | --- |

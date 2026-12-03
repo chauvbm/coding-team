@@ -49,9 +49,11 @@ python ~/src/coding-team/scripts/coding_team.py install --platform codex
 
 On Codex the commands also accept the `$coding-team` prefix. The installed metadata permits automatic invocation. Disable Coding Team through the Codex skill settings when you want to remove it from discovery. Codex role files omit the model so the Leader can select it at dispatch. [Codex skill settings](https://learn.chatgpt.com/docs/build-skills#enable-or-disable-local-codex-skills)
 
-#### Antigravity CLI worker
+#### CLI workers (Agy, Codex)
 
-On Windows, open your project in Codex or Claude Code and send `/coding-team agy on` in the Leader chat with the official `agy` CLI installed and authenticated. This opt-in is OFF by default and belongs to that chat and workspace. When useful, the Leader checks the available models and quota, chooses a model, starts a headless turn in the workspace, and reviews the result. A follow-up can resume the exact CLI conversation. Use `/coding-team agy off` to stop new turns and `/coding-team status` to inspect your settings. [CLI worker guide](references/cli-workers.md)
+On Windows, open your project in Codex or Claude Code and send `/coding-team agy on` in the Leader chat with the official `agy` CLI installed and authenticated. This opt-in is OFF by default and belongs to that chat and workspace. When useful, the Leader checks the available models and quota, chooses a model, starts a headless turn in the workspace, and reviews the result. A follow-up can resume the exact CLI conversation. Use `/coding-team agy off` to stop new turns and `/coding-team status` to inspect your settings.
+
+A Claude Code Leader can also enable Codex CLI with `/coding-team codex on`. Codex turns run inside the Codex sandbox (read-only for review roles, workspace-write for writers) and can run tests themselves. Workers may only use the newest model version of an allowed vendor and family: Agy is Gemini-only, Codex uses the latest Sol. The policy is in [worker-model-policy.json](references/worker-model-policy.json). [CLI worker guide](references/cli-workers.md)
 
 ### Antigravity
 
@@ -111,6 +113,7 @@ Send these commands in a chat where the app makes Coding Team available. The Lea
 | `/coding-team help` | List the commands |
 | `/coding-team agy on` | Allow this Codex or Claude Code chat to use Agy in the current worktree |
 | `/coding-team agy off` | Stop new Agy turns for this chat and worktree |
+| `/coding-team codex on` / `off` | Claude Code only: allow or stop Codex CLI turns for this chat and worktree |
 
 Agy starts OFF for each chat and worktree. The Leader checks that the current runtime provides a chat ID before handling an Agy change.
 

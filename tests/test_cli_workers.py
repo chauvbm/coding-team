@@ -41,7 +41,12 @@ class SupportedPairTests(unittest.TestCase):
         for leader in ('codex', 'claude-code'):
             with self.subTest(leader=leader):
                 self.assertIs(workers.adapter_for(leader, 'agy'), ct_agy_cli)
-                self.assertEqual(workers.providers_for(leader), ('agy',))
+        self.assertEqual(workers.providers_for('codex'), ('agy',))
+
+    def test_claude_code_leader_can_use_codex(self):
+        import ct_codex_cli
+        self.assertIs(workers.adapter_for('claude-code', 'codex'), ct_codex_cli)
+        self.assertEqual(workers.providers_for('claude-code'), ('agy', 'codex'))
 
     def test_self_pairs_are_refused_by_provider_identity(self):
         for leader, provider in (('codex', 'codex'), ('claude-code', 'claude'), ('antigravity', 'agy')):
@@ -49,7 +54,7 @@ class SupportedPairTests(unittest.TestCase):
                 self.assertEqual(self.reason(leader, provider), 'SELF_PAIR_UNSUPPORTED')
 
     def test_unsupported_pairs_never_return_an_adapter(self):
-        for leader, provider in (('claude-code', 'codex'), ('codex', 'claude'), ('antigravity', 'codex')):
+        for leader, provider in (('codex', 'claude'), ('antigravity', 'codex'), ('antigravity', 'claude')):
             with self.subTest(leader=leader, provider=provider):
                 self.assertEqual(self.reason(leader, provider), 'PAIR_UNSUPPORTED')
         self.assertEqual(self.reason('claude-code', 'gemini'), 'UNKNOWN_PROVIDER')
@@ -62,6 +67,8 @@ class SupportedPairTests(unittest.TestCase):
     def test_help_names_the_current_leader_pair(self):
         self.assertIn('Claude Code Leader -> Agy CLI', '\n'.join(workers.help_lines('claude-code')))
         self.assertIn('Codex Leader -> Agy CLI', '\n'.join(workers.help_lines('codex')))
+        self.assertIn('/coding-team codex on|off', '\n'.join(workers.help_lines('claude-code')))
+        self.assertNotIn('/coding-team codex', '\n'.join(workers.help_lines('codex')))
 
 
 @unittest.skipIf(workers is None, 'controller not implemented yet')
@@ -84,6 +91,8 @@ class CliWorkerTests(unittest.TestCase):
         mock.patch.object(workers, 'current_workspace', return_value=self.workspace).start()
         mock.patch.object(workers, 'adapter_for', return_value=self.adapter).start()
         mock.patch.object(workers, 'process_start', self.start).start()
+        self.policy = mock.patch.object(workers, '_model_policy', return_value={})
+        self.policy.start()
 
     def enable(self):
         return workers.control(self.cfg, self.env, self.home, 'agy', 'on')
@@ -546,6 +555,38 @@ class CliWorkerTests(unittest.TestCase):
             if handle is not None:
                 handle.job.close()
 
+    def test_model_policy_refuses_ineligible_model_before_launch(self):
+        self.enable()
+        self.policy.stop()
+        with mock.patch.object(workers, '_model_policy',
+                               return_value={'agy': {'vendors': frozenset({'gemini'}), 'families': None}}):
+            catalog = self.inspect()
+            self.assertEqual((catalog['models'][0]['eligible'], catalog['models'][0]['ineligible_reason']),
+                             (False, 'UNRECOGNIZED_MODEL'))
+            self.rejected('MODEL_NOT_ELIGIBLE', self.do_run)
+        self.start.assert_not_called()
+        self.policy.start()
+
+    def test_effort_must_be_listed_for_the_model(self):
+        self.enable()
+        self.rejected('EFFORT_UNAVAILABLE', lambda: self.do_run(effort='high'))
+        self.start.assert_not_called()
+        self.rejected('INVALID_PAYLOAD', lambda: self.do_run(effort='bad effort'))
+        self.adapter.efforts = ['low', 'high']
+        self.do_run(effort='high')
+        self.assertEqual(self.adapter.prepared['effort'], 'high')
+
+    def test_no_effort_is_not_forwarded(self):
+        self.enable()
+        self.do_run()
+        self.assertNotIn('effort', self.adapter.prepared)
+
+    def test_adapter_guarantees_are_reported(self):
+        self.enable()
+        self.adapter.guarantees = lambda *, can_write: {'write_scope': 'ENFORCED'}
+        result = self.do_run(write_paths=[], variant='ct-reviewer')
+        self.assertEqual(result['guarantees'], {'write_scope': 'ENFORCED'})
+
     def test_plain_complete_command_grammar(self):
         self.assertEqual(workers.parse_command('/coding-team agy on'), ('agy', 'on'))
         self.assertEqual(workers.parse_command('$coding-team agy off'), ('agy', 'off'))
@@ -575,6 +616,7 @@ class FakeAdapter:
         self.remaining = 1.0
         self.decode_error = None
         self.prepared = None
+        self.efforts = None
 
     def find_executable(self, workspace, env, home):
         return home / 'agy.exe'
@@ -583,8 +625,10 @@ class FakeAdapter:
         self.inspections += 1
         if self.on_inspect:
             self.on_inspect()
-        return {'models': [{'id': 'model-a', 'label': 'Model A', 'quota_group': None,
-                            'remaining_fraction': self.remaining}],
+        model = {'id': 'model-a', 'label': 'Model A', 'quota_group': None, 'remaining_fraction': self.remaining}
+        if self.efforts is not None:
+            model['efforts'] = self.efforts
+        return {'models': [model],
                 'quota_groups': [], 'quota_status': 'KNOWN'}
 
     def prepare(self, executable, workspace, env, home, **kwargs):
@@ -625,6 +669,7 @@ def crash_supervisor(base):
                'read_paths': ['input.txt'], 'write_paths': ['output.txt']}
     with (mock.patch.object(workers, 'current_workspace', return_value=workspace),
           mock.patch.object(workers, 'adapter_for', return_value=adapter),
+          mock.patch.object(workers, '_model_policy', return_value={}),
           mock.patch.object(adapter, 'prepare', return_value=invocation),
           mock.patch.object(workers, 'process_start', side_effect=start_and_crash)):
         result = workers.execute(cfg, {'CODEX_THREAD_ID': 'chat-one'}, home, 'agy', 'run', payload, ROOT)

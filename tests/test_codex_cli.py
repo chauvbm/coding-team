@@ -1,0 +1,209 @@
+"""Fixture-only Codex CLI adapter tests; event shapes captured from codex-cli 0.171.0-alpha."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import ct_codex_cli as codex  # noqa: E402
+import ct_cli_process as process  # noqa: E402
+
+THREAD = '01a23a5b-8472-7630-83a1-ac9afe4db66c'
+EXE = 'codex.exe' if os.name == 'nt' else 'codex'
+
+
+def arg(argv, flag):
+    return [argv[i + 1] for i, value in enumerate(argv) if value == flag]
+
+
+class CodexTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.workspace = self.root / 'work'
+        self.workspace.mkdir()
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        self.binary = self.root / 'bin' / EXE
+        self.binary.parent.mkdir()
+        self.binary.write_bytes(b'fixture')
+        if os.name != 'nt':
+            self.binary.chmod(0o700)
+
+    def capture(self, events, code=0, reason='EXITED', stopped=True):
+        return process.Capture(code, b''.join(json.dumps(e).encode() + b'\n' for e in events),
+                               b'', reason, stopped)
+
+    def events(self, *items, thread=THREAD, terminal='turn.completed'):
+        body = [{'type': 'item.completed', 'item': {'id': f'item_{i}', **item}} for i, item in enumerate(items)]
+        if not items:
+            body = [{'type': 'item.completed', 'item': {'id': 'item_0', 'type': 'error',
+                                                        'message': 'Codex is ignoring 1 unrecognized setting'}},
+                    {'type': 'item.completed', 'item': {'id': 'item_1', 'type': 'agent_message',
+                                                        'text': 'No; add() subtracts.'}}]
+        return ([{'type': 'thread.started', 'thread_id': thread}, {'type': 'turn.started'}] + body
+                + [{'type': terminal, 'usage': {'input_tokens': 1, 'output_tokens': 1}}])
+
+    def decode(self, capture, conversation_id=None):
+        return codex.decode(capture, workspace=self.workspace, model='gpt-6.2-sol', conversation_id=conversation_id)
+
+    def prepare(self, **changes):
+        options = dict(prompt='review ; $() \u03bb', model='gpt-6.2-sol', conversation_id=None, timeout=60,
+                       can_write=False, can_shell=False)
+        options.update(changes)
+        return codex.prepare(self.binary, self.workspace, {}, self.home, **options)
+
+    # --- prepare -----------------------------------------------------------------------------
+
+    def test_read_only_turn_overrides_user_sandbox_and_never_prompts(self):
+        invocation = self.prepare()
+        argv = list(invocation.argv)
+        self.assertEqual(argv[:2], ['exec', '--json'])
+        self.assertEqual(argv[-1], '-')
+        self.assertIn('sandbox_mode="read-only"', arg(argv, '-c'))
+        self.assertIn('approval_policy="never"', arg(argv, '-c'))
+        self.assertEqual(arg(argv, '-m'), ['gpt-6.2-sol'])
+        self.assertEqual(set(arg(argv, '--disable')),
+                         {'multi_agent', 'multi_agent_v2', 'apps', 'hooks', 'memories'})
+        for forbidden in ('--dangerously-bypass-approvals-and-sandbox', '--ignore-user-config',
+                          '--ignore-rules', 'danger-full-access', '--yolo'):
+            self.assertNotIn(forbidden, ' '.join(argv))
+        self.assertEqual(invocation.stdin.decode('utf-8').split('\n\n')[0], 'review ; $() \u03bb')
+        self.assertNotIn('review', ' '.join(argv))
+        self.assertEqual(invocation.cwd, self.workspace)
+
+    def test_writer_gets_workspace_write_and_effort(self):
+        argv = list(self.prepare(can_write=True, effort='high').argv)
+        self.assertIn('sandbox_mode="workspace-write"', arg(argv, '-c'))
+        self.assertIn('model_reasoning_effort="high"', arg(argv, '-c'))
+
+    def test_resume_uses_thread_id(self):
+        argv = list(self.prepare(conversation_id=THREAD).argv)
+        self.assertEqual(argv[:3], ['exec', 'resume', '--json'])
+        self.assertEqual(argv[-2:], [THREAD, '-'])
+        self.assertIn('sandbox_mode="read-only"', arg(argv, '-c'))
+
+    def test_prepare_rejects_bad_input(self):
+        for changes in ({'model': 'bad model'}, {'effort': 'turbo'}, {'timeout': float('nan')},
+                        {'conversation_id': '../x'}, {'prompt': ' '}, {'can_write': 1}):
+            with self.subTest(changes=changes), self.assertRaises(codex.AdapterError):
+                self.prepare(**changes)
+
+    def test_environment_is_filtered(self):
+        environment = {'CLAUDE_CODE_SESSION_ID': 'leader', 'OPENAI_API_KEY': 'fake', 'CUSTOM_SECRET': 'x',
+                       'USERPROFILE': str(self.home), 'CODEX_HOME': str(self.home / '.codex'),
+                       'PATH': os.pathsep.join([str(self.workspace), str(self.root)])}
+        invocation = codex.prepare(self.binary, self.workspace, environment, self.home, prompt='p',
+                                   model='gpt-6.2-sol', conversation_id=None, timeout=5,
+                                   can_write=False, can_shell=False)
+        self.assertEqual(invocation.env, {'USERPROFILE': str(self.home), 'CODEX_HOME': str(self.home / '.codex'),
+                                          'PATH': str(self.root)})
+
+    # --- discovery ---------------------------------------------------------------------------
+
+    def test_discovery_prefers_path_and_rejects_workspace_decoys(self):
+        (self.workspace / EXE).write_bytes(b'decoy')
+        with self.assertRaises(codex.AdapterError):
+            codex.find_executable(self.workspace, {'PATH': str(self.workspace)}, self.home)
+        self.assertEqual(codex.find_executable(self.workspace, {'PATH': str(self.binary.parent)}, self.home),
+                         self.binary)
+
+    @unittest.skipUnless(os.name == 'nt', 'app bundle layout is Windows-only')
+    def test_discovery_uses_newest_complete_app_bundle(self):
+        local = self.root / 'local'
+        bins = local / 'OpenAI' / 'Codex' / 'bin'
+        complete_old, complete_new, partial = bins / 'aaa', bins / 'bbb', bins / 'ccc'
+        for index, folder in enumerate((complete_old, complete_new, partial)):
+            folder.mkdir(parents=True)
+            (folder / 'codex.exe').write_bytes(b'x')
+            if folder is not partial:
+                (folder / 'codex-code-mode-host.exe').write_bytes(b'x')
+            stamp = time.time() - 100 + index * 10
+            os.utime(folder / 'codex.exe', (stamp, stamp))
+        found = codex.find_executable(self.workspace, {'LOCALAPPDATA': str(local), 'PATH': ''}, self.home)
+        self.assertEqual(found, complete_new / 'codex.exe')
+
+    # --- inspect -----------------------------------------------------------------------------
+
+    def test_inspect_lists_visible_models_with_efforts(self):
+        catalog = {'models': [
+            {'slug': 'gpt-6.2-sol', 'display_name': 'GPT-6.2-Sol', 'visibility': 'list',
+             'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'high'}], 'default_reasoning_level': 'low'},
+            {'slug': 'gpt-reserve', 'display_name': 'GPT-Reserve', 'visibility': 'hide',
+             'supported_reasoning_levels': [], 'default_reasoning_level': 'medium'}]}
+        with patch.object(codex, '_probe', return_value=json.dumps(catalog)) as probe:
+            result = codex.inspect(self.binary, self.workspace, {})
+        self.assertEqual(probe.call_args.args[3], ('debug', 'models'))
+        self.assertEqual(result['models'], [{'id': 'gpt-6.2-sol', 'label': 'GPT-6.2-Sol', 'efforts': ['low', 'high'],
+                                             'default_effort': 'low', 'quota_group': None,
+                                             'remaining_fraction': None}])
+        self.assertEqual(result['quota_status'], 'UNKNOWN')
+
+    def test_inspect_failure_is_stable(self):
+        for payload in ('not json', json.dumps({'models': []}), json.dumps({'models': [{'slug': 'bad slug'}]})):
+            with self.subTest(payload=payload), patch.object(codex, '_probe', return_value=payload):
+                with self.assertRaises(codex.AdapterError) as raised:
+                    codex.inspect(self.binary, self.workspace, {})
+                self.assertEqual(raised.exception.reason, 'MODELS_UNAVAILABLE')
+
+    # --- decode ------------------------------------------------------------------------------
+
+    def test_decode_success_takes_last_agent_message_and_thread(self):
+        result = self.decode(self.capture(self.events()))
+        self.assertEqual((result['status'], result['response'], result['conversation_id']),
+                         ('SUCCESS', 'No; add() subtracts.', THREAD))
+        self.assertIsNone(result['effective_model'])
+
+    def test_decode_failures(self):
+        good = self.events()
+        cases = [
+            (self.capture(good, code=1), 'CLI_FAILED'),
+            (self.capture(good, reason='TIMEOUT'), 'TIMEOUT'),
+            (self.capture(good, stopped=False), 'TREE_UNCONFIRMED'),
+            (self.capture(self.events(terminal='turn.failed')), 'CLI_FAILED'),
+            (self.capture(good[1:]), 'INVALID_OUTPUT'),
+            (self.capture(good + good[-1:]), 'INVALID_OUTPUT'),
+            (self.capture(self.events({'type': 'reasoning', 'text': 'x'})), 'MISSING_RESPONSE'),
+            (process.Capture(0, b'not json\n', b'secret', 'EXITED', True), 'INVALID_OUTPUT'),
+        ]
+        for capture, reason in cases:
+            with self.subTest(reason=reason):
+                result = self.decode(capture)
+                self.assertEqual((result['status'], result['reason']), ('ERROR', reason))
+                self.assertIsNone(result['conversation_id'])
+
+    def test_decode_resume_must_keep_thread(self):
+        self.assertEqual(self.decode(self.capture(self.events()), conversation_id='other')['reason'],
+                         'SESSION_MISMATCH')
+        self.assertEqual(self.decode(self.capture(self.events()), conversation_id=THREAD)['status'], 'SUCCESS')
+
+    def test_decode_rejects_nested_agents_and_cli_sessions(self):
+        commands = ['python C:/x/coding_team.py external run agy --platform codex',
+                    '"agy.exe" --print hi', 'codex exec --json -', 'claude -p "do it"']
+        for command in commands:
+            with self.subTest(command=command):
+                item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
+                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+                self.assertEqual(result['reason'], 'NESTED_EXECUTION')
+        spawn = {'type': 'collab_tool_call', 'tool': 'spawn_agent'}
+        result = self.decode(self.capture(self.events(spawn, {'type': 'agent_message', 'text': 'ok'})))
+        self.assertEqual(result['reason'], 'NESTED_EXECUTION')
+
+    def test_ordinary_commands_are_allowed(self):
+        item = {'type': 'command_execution', 'command': 'powershell -Command "Get-Content calc.py; pytest -q"',
+                'exit_code': 0, 'status': 'completed'}
+        result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+        self.assertEqual(result['status'], 'SUCCESS')
+
+    def test_guarantees_follow_sandbox(self):
+        self.assertEqual(codex.guarantees(can_write=False), {'write_scope': 'ENFORCED'})
+        self.assertEqual(codex.guarantees(can_write=True), {'write_scope': 'ADVISORY'})
+
+
+if __name__ == '__main__':
+    unittest.main()

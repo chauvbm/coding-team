@@ -18,13 +18,14 @@ import subprocess
 
 import ct_roles
 import ct_storage
+import ct_worker_models
 from ct_cli_process import job_is_stopped, new_job_identity, start as process_start
 from ct_platform import chat_id_from_env, target_paths
 from ct_cli_worker_state import StateError, Store
 
 PROVIDERS = ('agy', 'claude', 'codex')
 # Leader platform -> provider pairs with a verified adapter.
-SUPPORTED_PAIRS = frozenset({('codex', 'agy'), ('claude-code', 'agy')})
+SUPPORTED_PAIRS = frozenset({('codex', 'agy'), ('claude-code', 'agy'), ('claude-code', 'codex')})
 # Provider identity of each Leader platform, used to refuse self-pairs.
 _LEADER_PROVIDER = {'codex': 'codex', 'claude-code': 'claude', 'antigravity': 'agy'}
 _LEADER_NAMES = {'codex': 'Codex', 'claude-code': 'Claude Code', 'antigravity': 'Antigravity'}
@@ -33,7 +34,7 @@ _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', re.ASCII)
 _MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}', re.ASCII)
 _DEVICE_NAME = re.compile(r'(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])',
                           re.IGNORECASE)
-_RUN_KEYS = {'run_id', 'work_item_id', 'variant', 'prompt', 'model', 'read_paths',
+_RUN_KEYS = {'run_id', 'work_item_id', 'variant', 'prompt', 'model', 'effort', 'read_paths',
              'write_paths', 'test_paths', 'check_outputs', 'resume_run_id', 'timeout_seconds'}
 _REQUIRED = {'run_id', 'work_item_id', 'variant', 'prompt', 'model', 'read_paths', 'write_paths'}
 _SCOPE_FIELDS = ('read_paths', 'write_paths', 'test_paths', 'check_outputs')
@@ -75,8 +76,18 @@ def adapter_for(leader, provider):
         raise CliWorkerError('SELF_PAIR_UNSUPPORTED')
     if (leader, provider) not in SUPPORTED_PAIRS:
         raise CliWorkerError('PAIR_UNSUPPORTED')
+    if provider == 'codex':
+        import ct_codex_cli
+        return ct_codex_cli
     import ct_agy_cli
     return ct_agy_cli
+
+
+def _model_policy(source_root):
+    try:
+        return ct_worker_models.load_policy(source_root)
+    except ValueError:
+        raise CliWorkerError('MODEL_POLICY_UNAVAILABLE') from None
 
 
 def providers_for(leader):
@@ -236,6 +247,8 @@ def _assignment(raw, source_root):
         raise CliWorkerError('INVALID_PAYLOAD')
     if not isinstance(payload['model'], str) or not _MODEL.fullmatch(payload['model']):
         raise CliWorkerError('INVALID_PAYLOAD')
+    if 'effort' in payload and (not isinstance(payload['effort'], str) or not _IDENTIFIER.fullmatch(payload['effort'])):
+        raise CliWorkerError('INVALID_PAYLOAD')
     timeout = payload.get('timeout_seconds', 600)
     if type(timeout) not in (int, float) or not 1 <= timeout <= 3600:
         raise CliWorkerError('INVALID_PAYLOAD')
@@ -356,21 +369,29 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
     try:
         executable = adapter.find_executable(workspace, env, home)
         catalog = adapter.inspect(executable, workspace, env)
-        models = catalog['models']
+        models = ct_worker_models.annotate(owner[3], catalog['models'], _model_policy(source_root))
         selected = [item for item in models if item['id'] == payload['model']]
         if len(selected) != 1:
             raise CliWorkerError('MODEL_UNAVAILABLE')
+        if not selected[0]['eligible']:
+            raise CliWorkerError('MODEL_NOT_ELIGIBLE')
+        if 'effort' in payload and payload['effort'] not in (selected[0].get('efforts') or ()):
+            raise CliWorkerError('EFFORT_UNAVAILABLE')
         remaining = selected[0].get('remaining_fraction')
         if remaining is not None and (type(remaining) not in (int, float) or not math.isfinite(remaining) or not 0 <= remaining <= 1):
             raise CliWorkerError('INVALID_MODEL_CATALOG')
         if remaining == 0:
             raise CliWorkerError('MODEL_QUOTA_EXHAUSTED')
         baseline = _fingerprints(workspace, payload)
+        can_write = bool(payload['write_paths'] or payload['check_outputs'])
+        extra = {'effort': payload['effort']} if 'effort' in payload else {}
         invocation = adapter.prepare(executable, workspace, env, home, prompt=_prompt(payload, role, caps),
                                      model=payload['model'], conversation_id=conversation,
-                                     timeout=payload['timeout_seconds'],
-                                     can_write=bool(payload['write_paths'] or payload['check_outputs']),
-                                     can_shell=any(cap in caps for cap in ('shell', 'shell:checks', 'browser_testing')))
+                                     timeout=payload['timeout_seconds'], can_write=can_write,
+                                     can_shell=any(cap in caps for cap in ('shell', 'shell:checks', 'browser_testing')),
+                                     **extra)
+        guarantees = (adapter.guarantees(can_write=can_write) if hasattr(adapter, 'guarantees')
+                      else {'write_scope': 'ADVISORY'})
         job_identity = new_job_identity()
     except CliWorkerError:
         raise
@@ -419,7 +440,8 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
                         # No stopped proof was persisted. Ack can still query this Job.
                         pass
                 raise
-            return _wait_for_result(handle, adapter, store, workspace, payload, baseline, conversation)
+            return _wait_for_result(handle, adapter, store, workspace, payload, baseline, conversation,
+                                    guarantees)
     except _STATE_FAILURES:
         if not reservation_written:
             raise
@@ -427,7 +449,7 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
                 'requested_model': payload['model'], 'requires_ack': True, 'baseline': baseline}
 
 
-def _wait_for_result(handle, adapter, store, workspace, payload, baseline, conversation):
+def _wait_for_result(handle, adapter, store, workspace, payload, baseline, conversation, guarantees):
     run_id = payload['run_id']
     try:
         capture = handle.wait(payload['timeout_seconds'])
@@ -457,7 +479,7 @@ def _wait_for_result(handle, adapter, store, workspace, payload, baseline, conve
             store.finish(connection, run_id, stopped=stopped, reason=result['reason'],
                          conversation_id=result.get('conversation_id'))
     return dict(result, run_id=run_id, requires_ack=True, baseline=baseline,
-                workspace=str(workspace), reservation='EXCLUSIVE', guarantees={'write_scope': 'ADVISORY'})
+                workspace=str(workspace), reservation='EXCLUSIVE', guarantees=dict(guarantees))
 
 
 def _ack_metadata(raw):
@@ -536,9 +558,12 @@ def execute(cfg, env, home, provider, operation, payload, source_root):
             with store.transaction(create=False) as connection:
                 if not store.activation(connection, owner)['enabled']:
                     raise CliWorkerError('WORKER_OFF')
+        policy = _model_policy(source_root)
         try:
             executable = adapter.find_executable(workspace, env, home)
-            return dict(adapter.inspect(executable, workspace, env), provider=provider, workspace=str(workspace))
+            catalog = dict(adapter.inspect(executable, workspace, env), provider=provider, workspace=str(workspace))
+            catalog['models'] = ct_worker_models.annotate(provider, catalog['models'], policy)
+            return catalog
         except Exception as exc:
             raise CliWorkerError(_adapter_failure(exc, 'ADAPTER_INSPECT_FAILED')) from None
     raise CliWorkerError('INVALID_OPERATION')

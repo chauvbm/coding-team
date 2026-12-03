@@ -1,0 +1,101 @@
+"""Worker model policy: latest vendor version, allowed vendors and families."""
+import json
+from pathlib import Path
+import shutil
+import sys
+import unittest
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import ct_worker_models as wm  # noqa: E402
+
+AGY_IDS = ['gemini-4-neon-high', 'gemini-4-hydrogen-xhigh', 'gemini-4-carbon-low', 'gemini-pro-orchestrator-neon',
+           'claude-opus-5-5-high', 'claude-sonnet-5-5-low']
+CODEX_IDS = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-luna', 'gpt-5.6-luna',
+             'codex-auto-review']
+
+
+def models(ids):
+    return [{'id': model, 'label': model} for model in ids]
+
+
+def verdicts(provider, ids, policy=None):
+    policy = wm.load_policy(ROOT) if policy is None else policy
+    return {m['id']: m['ineligible_reason'] if not m['eligible'] else 'OK'
+            for m in wm.annotate(provider, models(ids), policy)}
+
+
+class ParseTests(unittest.TestCase):
+    def test_parses_vendor_version_family(self):
+        self.assertEqual(wm.parse('gemini-4-neon-high'), ('gemini', (4,), 'neon'))
+        self.assertEqual(wm.parse('gpt-6.2-sol'), ('gpt', (6, 2), 'sol'))
+        self.assertEqual(wm.parse('gpt-6-luna'), ('gpt', (6,), 'luna'))
+        self.assertEqual(wm.parse('claude-opus-5-5-low'), ('claude', (5, 5), 'opus'))
+        for unknown in ('gemini-pro-orchestrator', 'codex-auto-review', 'gpt-reserve', 'model-a'):
+            with self.subTest(model=unknown):
+                self.assertIsNone(wm.parse(unknown))
+
+    def test_minor_version_is_newer_than_major(self):
+        self.assertLess((6,), (6, 2))
+
+
+class PolicyTests(unittest.TestCase):
+    def test_agy_is_gemini_only_latest_version(self):
+        self.assertEqual(verdicts('agy', AGY_IDS), {
+            'gemini-4-neon-high': 'OK', 'gemini-4-hydrogen-xhigh': 'OK', 'gemini-4-carbon-low': 'OK',
+            'gemini-pro-orchestrator-neon': 'UNRECOGNIZED_MODEL',
+            'claude-opus-5-5-high': 'VENDOR_NOT_ALLOWED', 'claude-sonnet-5-5-low': 'VENDOR_NOT_ALLOWED'})
+
+    def test_codex_uses_only_latest_sol(self):
+        self.assertEqual(verdicts('codex', CODEX_IDS), {
+            'gpt-6.2-sol': 'OK', 'gpt-6.2-astra': 'FAMILY_NOT_ALLOWED', 'gpt-6.1-terra': 'OLDER_VERSION',
+            'gpt-6.1-sol': 'OLDER_VERSION', 'gpt-6-luna': 'OLDER_VERSION', 'gpt-5.6-luna': 'OLDER_VERSION',
+            'codex-auto-review': 'UNRECOGNIZED_MODEL'})
+
+    def test_latest_version_counts_every_family_of_the_vendor(self):
+        # A newer premium-only release makes the older allowed family ineligible.
+        result = verdicts('codex', ['gpt-6.3-astra', 'gpt-6.2-sol'])
+        self.assertEqual(result, {'gpt-6.3-astra': 'FAMILY_NOT_ALLOWED', 'gpt-6.2-sol': 'OLDER_VERSION'})
+
+    def test_new_release_moves_eligibility_forward(self):
+        result = verdicts('agy', ['gemini-4-neon-high', 'gemini-4.5-hydrogen-high'])
+        self.assertEqual(result, {'gemini-4-neon-high': 'OLDER_VERSION', 'gemini-4.5-hydrogen-high': 'OK'})
+
+    def test_provider_without_policy_is_unconstrained(self):
+        annotated = wm.annotate('other', models(['model-a']), wm.load_policy(ROOT))
+        self.assertTrue(annotated[0]['eligible'])
+        self.assertIsNone(annotated[0]['ineligible_reason'])
+
+    def test_annotate_does_not_mutate_input(self):
+        source = models(['gpt-6.2-sol'])
+        wm.annotate('codex', source, wm.load_policy(ROOT))
+        self.assertEqual(source, models(['gpt-6.2-sol']))
+
+
+class LoadTests(unittest.TestCase):
+    def setUp(self):
+        self.root = ROOT / ('.wm-test-' + uuid.uuid4().hex)
+        (self.root / 'references').mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def write(self, data):
+        (self.root / 'references' / 'worker-model-policy.json').write_text(json.dumps(data), encoding='utf-8')
+
+    def test_invalid_policy_is_rejected(self):
+        for data in ({'schema_version': 2, 'providers': {}},
+                     {'schema_version': 1, 'providers': {'agy': {'vendors': []}}},
+                     {'schema_version': 1, 'providers': {'agy': {'vendors': ['gemini'], 'families': 'neon'}}},
+                     {'schema_version': 1, 'providers': {'agy': {'vendors': ['gemini'], 'extra': 1}}}):
+            with self.subTest(data=data):
+                self.write(data)
+                with self.assertRaises(ValueError):
+                    wm.load_policy(self.root)
+
+    def test_missing_policy_is_an_error(self):
+        with self.assertRaises(ValueError):
+            wm.load_policy(self.root)
+
+
+if __name__ == '__main__':
+    unittest.main()

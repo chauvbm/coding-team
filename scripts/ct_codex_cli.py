@@ -1,0 +1,241 @@
+"""Official Codex CLI adapter (``codex exec --json``). Provider wire data stays outside the shared store.
+
+Verified against codex-cli 0.171.0-alpha on Windows. The user's own config is kept (it carries the
+Windows sandbox setup), but every turn pins the sandbox, disables approvals and turns off the
+features that can start other agents.
+"""
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+import re
+
+import ct_cli_process as process
+from ct_agy_cli import AdapterError, _inside, _json
+
+_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,159}\Z')
+_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
+_PROBE_TIMEOUT = 60
+_DISABLED_FEATURES = ('multi_agent', 'multi_agent_v2', 'apps', 'hooks', 'memories')
+_CLI_ENVIRONMENT = {
+    'APPDATA', 'CODEX_HOME', 'COMMONPROGRAMFILES', 'COMPUTERNAME', 'COMSPEC', 'HOME', 'HOMEDRIVE',
+    'HOMEPATH', 'LOCALAPPDATA', 'NUMBER_OF_PROCESSORS', 'OS', 'PATH', 'PATHEXT', 'PROCESSOR_ARCHITECTURE',
+    'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'SYSTEMDRIVE', 'SYSTEMROOT', 'TEMP', 'TMP',
+    'USERDOMAIN', 'USERNAME', 'USERPROFILE', 'WINDIR',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+}
+_PROXY_URLS = {'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'}
+# A worker command that would start another agent or AI CLI session.
+_NESTED_COMMAND = re.compile(
+    r'coding_team\.py\b.*\bexternal\b|(?:^|[\s"\'\\/&|;(])agy(?:\.exe)?["\']?(?:\s|$)'
+    r'|(?:^|[\s"\'\\/&|;(])codex(?:\.exe)?["\']?\s+(?:exec|e|resume)\b'
+    r'|(?:^|[\s"\'\\/&|;(])claude(?:\.exe)?["\']?\s+(?:-p|--print)\b', re.IGNORECASE)
+_NESTED_ITEMS = {'collab_tool_call', 'spawn_agent', 'subagent', 'agent_spawn'}
+
+
+def _executable_ok(candidate, workspace):
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if (_inside(candidate.absolute(), workspace) or _inside(resolved, workspace) or not resolved.is_file()
+            or (os.name != 'nt' and not os.access(resolved, os.X_OK))):
+        return None
+    return resolved
+
+
+def find_executable(workspace, env, home):
+    """A real codex executable on PATH, else the newest complete Codex app bundle."""
+    workspace = Path(workspace).resolve(strict=True)
+    name = 'codex.exe' if os.name == 'nt' else 'codex'
+    for value in env.get('PATH', '').split(os.pathsep):
+        value = value.strip().strip('"')
+        if value and Path(value).is_absolute():
+            found = _executable_ok(Path(value) / name, workspace)
+            if found is not None:
+                return found
+    local = env.get('LOCALAPPDATA')
+    if os.name == 'nt' and local and Path(local).is_absolute():
+        bundles = []
+        try:
+            folders = list((Path(local) / 'OpenAI' / 'Codex' / 'bin').iterdir())
+        except OSError:
+            folders = []
+        for folder in folders:
+            if not (folder / 'codex-code-mode-host.exe').is_file():
+                continue
+            found = _executable_ok(folder / name, workspace)
+            if found is not None:
+                bundles.append((found.stat().st_mtime, found))
+        if bundles:
+            return max(bundles)[1]
+    raise AdapterError('CLI_NOT_FOUND')
+
+
+def _child_environment(workspace, env):
+    """Local paths and routing for the official CLI, never the Leader's session variables."""
+    child = {}
+    for key, value in env.items():
+        name = key.upper()
+        if name not in _CLI_ENVIRONMENT:
+            continue
+        if not isinstance(value, str) or '\0' in value or (name in child and child[name] != value):
+            raise AdapterError('CLI_ENVIRONMENT_UNAVAILABLE')
+        if name in _PROXY_URLS and '@' in value:
+            raise AdapterError('CLI_ENVIRONMENT_UNAVAILABLE')
+        child[name] = value
+    if 'PATH' in child:
+        directories = []
+        for raw in child['PATH'].split(os.pathsep):
+            path = Path(raw.strip().strip('"'))
+            if path.is_absolute() and not path.resolve().is_relative_to(workspace):
+                directories.append(str(path))
+        child['PATH'] = os.pathsep.join(directories)
+    return child
+
+
+def _invocation(executable, workspace, env, argv, stdin=b''):
+    executable, workspace = Path(executable), Path(workspace)
+    if (not executable.is_absolute() or not executable.is_file() or not workspace.is_absolute()
+            or not workspace.is_dir() or _inside(executable.resolve(), workspace.resolve())
+            or (os.name == 'nt' and executable.suffix.lower() != '.exe')):
+        raise AdapterError('INVALID_EXECUTABLE')
+    return process.Invocation(executable, tuple(argv), workspace,
+                              _child_environment(workspace.resolve(), env), stdin)
+
+
+def _probe(executable, workspace, env, argv):
+    capture = process.start(_invocation(executable, workspace, env, argv)).wait(_PROBE_TIMEOUT)
+    if (capture.reason != 'EXITED' or capture.returncode != 0 or not capture.stopped
+            or len(capture.stdout) > process.STDOUT_LIMIT):
+        raise AdapterError('PROBE_FAILED')
+    return capture.stdout.decode('utf-8', errors='strict')
+
+
+def inspect(executable, workspace, env):
+    try:
+        catalog = _json(_probe(executable, workspace, env, ('debug', 'models')))
+        entries = catalog['models']
+        if not isinstance(entries, list) or len(entries) > 1000:
+            raise ValueError('invalid catalog')
+        models, seen = [], set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError('invalid model')
+            slug = entry.get('slug')
+            if not isinstance(slug, str) or not _ID.fullmatch(slug) or slug in seen:
+                raise ValueError('invalid slug')
+            seen.add(slug)
+            if entry.get('visibility') == 'hide':
+                continue
+            label = entry.get('display_name') or slug
+            levels = entry.get('supported_reasoning_levels') or []
+            efforts = [level.get('effort') if isinstance(level, dict) else level for level in levels]
+            if (not isinstance(label, str) or len(label) > 500 or not isinstance(levels, list)
+                    or any(value not in _EFFORTS for value in efforts)):
+                raise ValueError('invalid model fields')
+            default = entry.get('default_reasoning_level')
+            models.append({'id': slug, 'label': label, 'efforts': efforts,
+                           'default_effort': default if default in efforts else None,
+                           'quota_group': None, 'remaining_fraction': None})
+        if not models:
+            raise ValueError('empty catalog')
+    except process.ProcessError as exc:
+        if exc.reason == 'UNSUPPORTED_PLATFORM':
+            raise AdapterError('UNSUPPORTED_PLATFORM') from None
+        raise AdapterError('MODELS_UNAVAILABLE') from None
+    except (AdapterError, UnicodeError, ValueError, KeyError, TypeError):
+        raise AdapterError('MODELS_UNAVAILABLE') from None
+    return {'models': models, 'quota_groups': [], 'quota_status': 'UNKNOWN',
+            'permission_guarantee': 'ADVISORY', 'read_only_enforced': True}
+
+
+def guarantees(*, can_write):
+    # Codex enforces its sandbox at runtime; a writable sandbox covers the whole workspace.
+    return {'write_scope': 'ADVISORY' if can_write else 'ENFORCED'}
+
+
+def prepare(executable, workspace, env, home, *, prompt, model, conversation_id, timeout, can_write, can_shell,
+            effort=None):
+    if (not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode('utf-8')) > 800000
+            or not isinstance(model, str) or not _ID.fullmatch(model)
+            or (conversation_id is not None and (not isinstance(conversation_id, str) or not _ID.fullmatch(conversation_id)))
+            or (effort is not None and effort not in _EFFORTS)
+            or isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or not 0 < timeout <= 86400
+            or type(can_write) is not bool or type(can_shell) is not bool):
+        raise AdapterError('INVALID_INVOCATION')
+    options = ['-c', 'sandbox_mode="%s"' % ('workspace-write' if can_write else 'read-only'),
+               '-c', 'approval_policy="never"', '--skip-git-repo-check', '-m', model]
+    if effort is not None:
+        options += ['-c', f'model_reasoning_effort="{effort}"']
+    for feature in _DISABLED_FEATURES:
+        options += ['--disable', feature]
+    if conversation_id is None:
+        argv = ['exec', '--json', *options, '-']
+    else:
+        argv = ['exec', 'resume', '--json', *options, conversation_id, '-']
+    prompt += ('\n\nYou are a Coding Team worker turn. Commands run inside the Codex sandbox; '
+               'report every check you ran and its outcome.')
+    return _invocation(executable, workspace, env, argv, prompt.encode('utf-8'))
+
+
+def _nested(item):
+    if item.get('type') in _NESTED_ITEMS:
+        return True
+    command = item.get('command')
+    return item.get('type') == 'command_execution' and isinstance(command, str) and bool(_NESTED_COMMAND.search(command))
+
+
+def decode(capture, *, workspace, model, conversation_id):
+    result = {'status': 'ERROR', 'reason': 'INVALID_OUTPUT', 'requested_model': model,
+              'effective_model': None, 'conversation_id': None, 'response': None,
+              'permission_guarantee': 'ADVISORY'}
+
+    def failed(reason):
+        result['reason'] = reason
+        return result
+    if not capture.stopped:
+        return failed('TREE_UNCONFIRMED')
+    if capture.reason != 'EXITED':
+        return failed(capture.reason)
+    try:
+        if len(capture.stdout) > process.STDOUT_LIMIT:
+            return failed('OUTPUT_LIMIT')
+        events = [_json(line) for line in capture.stdout.decode('utf-8').splitlines() if line.strip()]
+        if not events or any(not isinstance(event, dict) or not isinstance(event.get('type'), str)
+                             for event in events):
+            return failed('INVALID_OUTPUT')
+        kinds = [event['type'] for event in events]
+        terminals = [kind for kind in kinds if kind in ('turn.completed', 'turn.failed', 'error')]
+        if kinds[0] != 'thread.started' or kinds.count('thread.started') != 1 or len(terminals) != 1:
+            return failed('INVALID_OUTPUT')
+        thread = events[0].get('thread_id')
+        if not isinstance(thread, str) or not _ID.fullmatch(thread):
+            return failed('INVALID_OUTPUT')
+        if conversation_id is not None and thread != conversation_id:
+            return failed('SESSION_MISMATCH')
+        if kinds[-1] != terminals[0]:
+            return failed('INVALID_OUTPUT')
+        response = None
+        for event in events[1:-1]:
+            item = event.get('item')
+            if event['type'].startswith('item.'):
+                if not isinstance(item, dict):
+                    return failed('INVALID_OUTPUT')
+                if _nested(item):
+                    return failed('NESTED_EXECUTION')
+                if event['type'] == 'item.completed' and item.get('type') == 'agent_message':
+                    text = item.get('text')
+                    if not isinstance(text, str):
+                        return failed('INVALID_OUTPUT')
+                    response = text
+        if terminals[0] != 'turn.completed' or capture.returncode != 0:
+            return failed('CLI_FAILED')
+        if not response or not response.strip():
+            return failed('MISSING_RESPONSE')
+        result.update(status='SUCCESS', reason='SUCCESS', conversation_id=thread, response=response)
+        return result
+    except (UnicodeError, ValueError, OSError, TypeError, RecursionError):
+        return failed('INVALID_OUTPUT')

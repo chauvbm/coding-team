@@ -81,7 +81,7 @@ class CliTests(unittest.TestCase):
             code, data, _ = self.run_cli(*args, '--platform', 'claude-code', env=session)
             self.assertEqual(code, 0, data)
             self.assertEqual((data['platform'], data['chat_id']), ('claude-code', 's1'))
-            self.assertEqual(set(data['external_workers']), {'agy'})
+            self.assertEqual(set(data['external_workers']), {'agy', 'codex'})
             self.assertIs(data['external_workers']['agy']['enabled'], False)
         self.assertFalse(self.state.exists())
 

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "providers": {
+    "agy": {
+      "vendors": ["gemini"],
+      "families": null
+    },
+    "codex": {
+      "vendors": ["gpt"],
+      "families": ["sol"]
+    }
+  }
+}
