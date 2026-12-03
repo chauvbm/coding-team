@@ -315,9 +315,17 @@ class CodexTests(unittest.TestCase):
                 events = self.events({'type': 'agent_message', 'text': 'Draft'}, item,
                                      {'type': 'agent_message', 'text': 'Final answer'})
                 result = self.decode(self.capture(events))
+                # The answer may echo the secret, so it is never forwarded.
                 self.assertEqual((result['status'], result['reason'], result['response']),
-                                 ('ERROR', 'PROTECTED_READ', 'Final answer'))
-                self.assertIs(result['response_untrusted'], True)
+                                 ('ERROR', 'PROTECTED_READ', None))
+                self.assertNotIn('response_untrusted', result)
+
+    def test_nested_turn_that_also_read_secrets_forwards_no_answer(self):
+        nested = {'type': 'command_execution', 'command': 'agy --print hi', 'exit_code': 0, 'status': 'completed'}
+        secret = {'type': 'command_execution', 'command': 'cat ~/.ssh/id_rsa', 'exit_code': 0, 'status': 'completed'}
+        result = self.decode(self.capture(self.events(nested, secret, {'type': 'agent_message', 'text': 'key'})))
+        self.assertEqual((result['reason'], result['response']), ('NESTED_EXECUTION', None))
+        self.assertNotIn('response_untrusted', result)
 
     def test_decode_rejects_bare_segments_and_encoded_commands(self):
         for command in ('cd ~; cat .ssh/id_rsa', 'Get-ChildItem $HOME\\.aws', 'cd $env:USERPROFILE; type .kube\\config',

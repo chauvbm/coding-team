@@ -453,28 +453,31 @@ def decode(capture, *, workspace, model, conversation_id):
             return failed('INVALID_OUTPUT')
         response = None
         violation = None
+        protected_read = False
         for event in events[1:-1]:
             item = event.get('item')
             if event['type'].startswith('item.'):
                 if not isinstance(item, dict):
                     return failed('INVALID_OUTPUT')
+                command = item.get('command')
+                read_secret = (item.get('type') == 'command_execution' and isinstance(command, str)
+                               and bool(_PROTECTED_READ.search(command)))
+                protected_read |= read_secret
                 if violation is None:
                     if _nested(item):
                         violation = 'NESTED_EXECUTION'
-                    else:
-                        command = item.get('command')
-                        if (item.get('type') == 'command_execution' and isinstance(command, str)
-                                and _PROTECTED_READ.search(command)):
-                            violation = 'PROTECTED_READ'
+                    elif read_secret:
+                        violation = 'PROTECTED_READ'
                 if event['type'] == 'item.completed' and item.get('type') == 'agent_message':
                     text = item.get('text')
                     if not isinstance(text, str):
                         return failed('INVALID_OUTPUT')
                     response = text
         if violation is not None:
-            if isinstance(response, str) and response.strip():
+            # A turn that read credential files may echo them: never forward its answer.
+            if not protected_read and isinstance(response, str) and response.strip():
                 result['response'] = response[:_UNTRUSTED_RESPONSE_LIMIT]
-            result['response_untrusted'] = True
+                result['response_untrusted'] = True
             return failed(violation)
         if terminals[0] != 'turn.completed' or capture.returncode != 0:
             return failed('CLI_FAILED')
