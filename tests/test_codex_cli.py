@@ -265,7 +265,12 @@ class CodexTests(unittest.TestCase):
                         '"C:\\Windows\\powershell.exe" -Command "agy --print hi"',
                         'cmd /c codex exec -', 'Get-Date; claude -p hi', 'git status && agy',
                         '"C:\\Python\\python.exe" "D:/x/scripts/coding_team.py" external run agy',
-                        'Start-Process agy.exe'):
+                        'Start-Process agy.exe', 'bash -c "agy --print hi"', 'wsl agy', 'iex "agy --print x"',
+                        'Invoke-Expression "codex exec -"', '{ agy }', 'echo `agy`', 'echo hi | agy',
+                        'cmd /d /s /c "agy --print hi"', 'Write-Output $(agy)', 'env agy',
+                        'python scripts/coding_team.py --platform codex external run agy',
+                        'python scripts/coding_team.py command "$coding-team agy on" --platform claude-code',
+                        'git -c alias.x="!agy" x', 'rg agy; agy --print hi'):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
@@ -278,11 +283,30 @@ class CodexTests(unittest.TestCase):
                         'python -m unittest tests.test_agy_cli -v', 'Get-Content scripts/ct_agy_cli.py',
                         'git log --oneline -- scripts/ct_codex_cli.py', 'rg -c codex references',
                         'Get-Content scripts/coding_team.py | Select-String external',
-                        'python scripts/coding_team.py command "$coding-team agy on" --platform claude-code'):
+                        '"C:\\Windows\\powershell.exe" -Command \'rg -n "agy" scripts | Select-Object -First 5\'',
+                        'git grep -n agy -- scripts', 'grep -rn "claude -p" docs',
+                        'Get-ChildItem $env:LOCALAPPDATA\\agy\\bin'):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
                 self.assertEqual(result['status'], 'SUCCESS')
+
+    def test_code_mode_commands_are_checked_one_by_one(self):
+        # Shape from codex 0.171 code mode: shell commands are string arguments inside JavaScript.
+        safe = ("text(await Promise.allSettled([tools.exec_command({cmd:'rg -n \"agy\" scripts/ct_cli_workers.py'}),"
+                "tools.exec_command({cmd:\"$env:X='1'; python -m unittest tests.test_msys_command -q\"}),"
+                "tools.exec_command({cmd:`Select-String -Path a.py -Pattern 'agy|x'`})]))")
+        unsafe = "text(await tools.exec_command({cmd:'Get-Date; agy --print hi'}))"
+        hidden = "text(await tools.exec_command({cmd:'& $rg.FullName -n \"agy\" x.py'}))"
+        for command, nested in ((safe, False), (unsafe, True), (hidden, True)):
+            with self.subTest(command=command[:40]):
+                item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
+                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+                self.assertEqual(result['reason'] == 'NESTED_EXECUTION', nested, result['reason'])
+
+    def test_prompt_tells_worker_to_call_tools_directly(self):
+        stdin = self.prepare().stdin.decode('utf-8')
+        self.assertIn('call search and read tools directly', stdin)
 
     def test_ordinary_commands_are_allowed(self):
         item = {'type': 'command_execution', 'command': 'powershell -Command "Get-Content calc.py; pytest -q"',

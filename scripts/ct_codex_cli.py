@@ -41,16 +41,57 @@ _CLI_ENVIRONMENT = {
 }
 _PROXY_URLS = {'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'}
 # A worker command that would start another agent or AI CLI session.
-# Only a launch counts: the name must sit where a program starts (line start, after a shell separator,
-# after `powershell -Command`, `cmd /c` or `Start-Process`), optionally with a path. A mere mention such
-# as `rg "agy"` or `tests.test_agy_cli` in a repository about these CLIs is not a launch.
-_LAUNCH_POSITION = (
-    r'(?:^|[;&|(\n]|\b(?:powershell|pwsh)(?:\.exe)?["\']?(?:\s+-(?!c(?:ommand)?\s)[a-z]+)*\s+-c(?:ommand)?\s'
-    r'|\bcmd(?:\.exe)?["\']?\s+/[ck]\s|\bstart-process\s|\bstart\s)\s*["\']?(?:[^\s"\';&|]*[\\/])?')
-_NESTED_COMMAND = re.compile(
-    r'coding_team\.py["\']?\s+external\b|' + _LAUNCH_POSITION
-    + r'(?:agy(?:\.exe)?|codex(?:\.exe)?["\']?\s+(?:exec|e|resume)|claude(?:\.exe)?["\']?\s+(?:-p|--print))'
-    r'(?=["\'\s;&|)]|$)', re.IGNORECASE)
+# Fail closed: a worker CLI token anywhere in a shell segment counts as a launch, unless the segment's
+# program is a known read-only search/read tool (so `rg "agy"` in a repository about these CLIs is fine).
+# Shell wrappers (powershell -Command, cmd /c, bash -c ...) are unwrapped and checked again.
+_WORKER_TOKEN = re.compile(
+    r'(?<![\w.-])(?:agy(?:\.exe)?(?![\w.-])|codex(?:\.exe)?["\']?\s+(?:exec|e|resume)\b'
+    r'|claude(?:\.exe)?["\']?\s+(?:-p|--print)\b)|coding_team\.py\b.*\bexternal\b', re.IGNORECASE)
+_SEGMENT_SPLIT = re.compile(r'[;&|\n(){}`]')
+_SHELLS = {'powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh'}
+_SHELL_FLAGS = {'-c', '-command', '/c', '/k'}
+_READ_ONLY_PROGRAMS = {'rg', 'grep', 'findstr', 'select-string', 'sls', 'get-content', 'gc', 'cat', 'type',
+                       'more', 'head', 'tail', 'get-childitem', 'ls', 'dir', 'select-object', 'measure-object',
+                       'sort-object', 'wc'}
+_READ_ONLY_GIT = {'log', 'grep', 'diff', 'show', 'status', 'blame', 'ls-files'}
+
+
+def _program(word):
+    name = re.split(r'[\\/]', word.strip('"\''))[-1].lower()
+    return name[:-4] if name.endswith('.exe') else name
+
+
+# Code mode sends JavaScript such as tools.exec_command({cmd:'rg -n "agy" x'}); check each cmd string.
+_CODE_MODE_CMD = re.compile(r'\bcmd\s*:\s*([\'"`])((?:\\.|(?!\1).)*)\1', re.DOTALL)
+
+
+def _launches_worker(command, depth=0):
+    if depth > 4:
+        return True
+    if 'tools.exec_command' in command:
+        commands = [re.sub(r'\\(.)', r'\1', match.group(2)) for match in _CODE_MODE_CMD.finditer(command)]
+        rest = _CODE_MODE_CMD.sub('cmd:""', command)
+        return any(_launches_worker(inner, depth + 1) for inner in commands) or bool(_WORKER_TOKEN.search(rest))
+    for segment in _SEGMENT_SPLIT.split(command):
+        words = segment.split()
+        if not words:
+            continue
+        program = _program(words[0])
+        if program in _SHELLS:
+            flag = next((i for i, word in enumerate(words[1:], 1) if word.lower() in _SHELL_FLAGS), None)
+            if flag is not None:
+                inner = segment.split(words[flag], 1)[1].strip().strip('"\'')
+                if _launches_worker(inner, depth + 1):
+                    return True
+                continue
+        if program in _READ_ONLY_PROGRAMS:
+            continue
+        if (program == 'git' and len(words) > 1 and words[1].lower() in _READ_ONLY_GIT
+                and not _WORKER_TOKEN.search(' '.join(words[:2]))):
+            continue
+        if _WORKER_TOKEN.search(segment):
+            return True
+    return False
 _NESTED_ITEMS = {'collab_tool_call', 'spawn_agent', 'subagent', 'agent_spawn'}
 
 
@@ -220,7 +261,9 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
     else:
         argv = ['exec', 'resume', '--json', *options, conversation_id, '-']
     prompt += ('\n\nYou are a Coding Team worker turn. Commands run inside the Codex sandbox; '
-               'report every check you ran and its outcome.')
+               'report every check you ran and its outcome. Never start another agent or AI CLI. '
+               'call search and read tools directly (rg, Select-String, Get-Content), not through variables, '
+               'Invoke-Expression or nested shells, or the turn is rejected.')
     return _invocation(executable, workspace, env, argv, prompt.encode('utf-8'))
 
 
@@ -228,7 +271,7 @@ def _nested(item):
     if item.get('type') in _NESTED_ITEMS:
         return True
     command = item.get('command')
-    return item.get('type') == 'command_execution' and isinstance(command, str) and bool(_NESTED_COMMAND.search(command))
+    return item.get('type') == 'command_execution' and isinstance(command, str) and _launches_worker(command)
 
 
 def decode(capture, *, workspace, model, conversation_id):
