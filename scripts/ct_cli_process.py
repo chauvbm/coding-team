@@ -6,7 +6,9 @@ that descendants have not escaped.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+import json
 import math
 import os
 from pathlib import Path
@@ -14,8 +16,11 @@ import re
 import threading
 import time
 
-STDOUT_LIMIT = 1_048_576
+STDIN_LIMIT = 1_048_576
+STDOUT_LIMIT = 16 * 1024 * 1024
 STDERR_LIMIT = 262_144
+_COMPACT_STRING_LIMIT = 4096
+_PRESERVED_KEYS = frozenset({'command', 'cmd', 'error'})
 _JOB_NAME = re.compile(r'Local\\coding-team-[0-9a-f]{32}', re.ASCII)
 
 
@@ -34,6 +39,7 @@ class Invocation:
     cwd: Path
     env: dict[str, str]
     stdin: bytes = b''
+    stdout_filter: Callable[[bytes], bytes] | None = None
 
     @property
     def args(self):
@@ -51,6 +57,72 @@ class Capture:
     stderr: bytes
     reason: str
     stopped: bool
+
+
+def _strict_json(payload: str):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError('duplicate key')
+            result[key] = value
+        return result
+    return json.loads(
+        payload,
+        object_pairs_hook=pairs,
+        parse_constant=lambda value: (_ for _ in ()).throw(ValueError('nonfinite')),
+    )
+
+
+def _compact_value(value):
+    if isinstance(value, str):
+        if len(value) > _COMPACT_STRING_LIMIT:
+            removed = len(value) - _COMPACT_STRING_LIMIT
+            return f'{value[:_COMPACT_STRING_LIMIT]}...[truncated {removed} chars]', True
+        return value, False
+    if isinstance(value, list):
+        compacted = None
+        for index, item in enumerate(value):
+            new_item, item_changed = _compact_value(item)
+            if item_changed:
+                if compacted is None:
+                    compacted = list(value)
+                compacted[index] = new_item
+        return (compacted, True) if compacted is not None else (value, False)
+    if isinstance(value, dict):
+        compacted = None
+        for key, item in value.items():
+            if key in _PRESERVED_KEYS:
+                continue
+            new_item, item_changed = _compact_value(item)
+            if item_changed:
+                if compacted is None:
+                    compacted = dict(value)
+                compacted[key] = new_item
+        return (compacted, True) if compacted is not None else (value, False)
+    return value, False
+
+
+def compact_json_line(line: bytes, keep: Callable[[dict], bool]) -> bytes:
+    if line.endswith(b'\r\n'):
+        raw = line[:-2]
+    elif line.endswith(b'\n'):
+        raw = line[:-1]
+    else:
+        raw = line
+    try:
+        event = _strict_json(raw.decode('utf-8', errors='strict'))
+    except (UnicodeError, ValueError, TypeError, RecursionError):
+        return line
+    if not isinstance(event, dict) or keep(event):
+        return line
+    try:
+        compacted, changed = _compact_value(event)
+        if not changed:
+            return line
+        return (json.dumps(compacted, ensure_ascii=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
+    except (UnicodeError, ValueError, RecursionError):
+        return line
 
 
 def new_job_identity():
@@ -118,9 +190,6 @@ class _WindowsHandle:
         try:
             while True:
                 state = self.job.poll()
-                if state.overflow:
-                    reason = 'OUTPUT_LIMIT'
-                    break
                 if self._cancel.is_set():
                     reason = 'CANCELLED'
                     break
@@ -143,7 +212,7 @@ class _WindowsHandle:
             if stopped:
                 output = self.job.get_output()
                 rc, out, err = output.exit_code, output.stdout, output.stderr
-                if output.overflow:
+                if reason == 'EXITED' and output.overflow:
                     reason = 'OUTPUT_LIMIT'
         except KeyboardInterrupt:
             # This catch never infers tree death from root-process death.
@@ -174,7 +243,8 @@ def start(invocation, *, job_identity=None):
     if (not isinstance(invocation, Invocation) or not invocation.executable.is_absolute()
             or not invocation.cwd.is_absolute() or not invocation.cwd.is_dir()
             or not invocation.executable.is_file() or not isinstance(invocation.stdin, bytes)
-            or len(invocation.stdin) > STDOUT_LIMIT):
+            or len(invocation.stdin) > STDIN_LIMIT
+            or (invocation.stdout_filter is not None and not callable(invocation.stdout_filter))):
         raise ProcessError('INVALID_INVOCATION', stopped=True)
     values = (str(invocation.executable), str(invocation.cwd), *invocation.argv)
     if any(not isinstance(value, str) or '\0' in value for value in values):
@@ -185,7 +255,13 @@ def start(invocation, *, job_identity=None):
             name = _job_name_in_session(job_identity, windows) if job_identity is not None else None
             if job_identity is not None and name is None:
                 raise windows.JobError('JOB_SESSION_UNAVAILABLE')
-            job = windows.spawn_suspended(invocation, job_name=name)
+            job = windows.spawn_suspended(
+                invocation,
+                job_name=name,
+                stdout_limit=STDOUT_LIMIT,
+                stderr_limit=STDERR_LIMIT,
+                stdout_filter=invocation.stdout_filter,
+            )
         except (windows.JobError, OSError, ValueError):
             # Setup can only create a suspended root. There was no call to resume it.
             raise ProcessError('PROCESS_START_FAILED', started=False) from None

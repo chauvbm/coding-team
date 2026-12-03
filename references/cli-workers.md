@@ -10,11 +10,18 @@ The Leader usually runs a premium model. Spend it on coordination, Specs, Plans 
 | --- | --- | --- |
 | Implementation with its own test runs, default from L1 up | Agy | An economical eligible family (for example Gemini Hydrogen) at high or xhigh; a stronger family (for example Neon) for hard parts or after a failed repair |
 | Independent tests and checks, diagnosis that needs an isolated sandbox, review that runs checks | Codex | The eligible Sol model, effort `high`; `xhigh` for hard diagnosis |
-| Independent review of a CLI worker's change | The other CLI, or the same CLI with a different family | Never the author's executor and model |
+| Independent review of a CLI worker's change | Codex first when enabled and it has quota: it runs checks in a read-only sandbox and finds more defects | Never the author's executor and model |
 | No CLI worker suitable or available | Native subagent | Tier from the platform config |
 | L0 edits and explanations | Leader | - |
 
 Model names are examples; models change, so select from the current catalog each turn.
+
+**Review fallback.** When Codex is not enabled, not supported by this Leader, or out of quota, review an Agy-authored change in this order:
+1. A fresh Agy turn, with no resumed conversation, using a different eligible family from the author's, for example Hydrogen after a Neon author. On Agy the review role has file tools only, so the reviewer reports the checks to run and the Leader or a sandboxed worker runs them.
+2. A native subagent from a different model family.
+3. If neither is available, the Leader's own review, disclosed as not independent.
+
+A fresh turn of the author's same executor and family is never independent review. An Agy reviewer can also serve as a second reviewer next to Codex when two independent reviewers are required, for example for a Spec or Plan.
 
 ## Model policy
 
@@ -58,6 +65,8 @@ Give writing roles explicit relative file paths. For `ct-test-engineer`, provide
 On Claude Code, allow the Leader's own CLI calls so it never stops for a permission prompt, for example in `~/.claude/settings.json`: `"permissions": {"allow": ["Bash(python <skill-dir>/scripts/coding_team.py *)", "PowerShell(python <skill-dir>/scripts/coding_team.py *)"]}` with the skill directory written as `C:/...`. The shell tool stops a foreground command after at most 10 minutes. Run `external run` as a background command when the turn may take longer, and read the single JSON result when it finishes. If the shell or runner stops first, recover with the original `run_id` as described below.
 
 Worker turns never wait for a person: Codex runs with approvals off, and agy runs in print mode where a confirmation is refused. A refused or failed agy tool call is counted in `tool_issues` (`denied`, `failed`) instead of failing the turn.
+
+Tool output inside worker events is truncated to 4096 characters per string before capture (command strings are kept whole). After compaction, stdout is capped at 16 MiB; stderr keeps only its last 256 KiB and never fails a turn. An oversized turn runs to completion instead of being killed mid-turn and is reported as `OUTPUT_LIMIT` (requires ack).
 
 Agy turns use file tools (writers run with `--mode accept-edits`) and agy's own search tool. Writer roles with a shell (`ct-developer`, `ct-test-engineer`) also run terminal commands with the user's full rights (user decision, 2026-12-03): agy's `--sandbox` does not stop a command from writing outside the workspace (verified on agy 1.5.21), so for these roles every scope limit is ADVISORY and a prompt injection in project content could act with the user's rights. Review roles keep the terminal denied, `ct-reviewer-verify` included, so independent reviews stay read-only; run verify reviews on Codex. Agy implementers run their own tests and report the exact commands and outputs; the Leader still verifies the result.
 

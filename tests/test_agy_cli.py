@@ -137,6 +137,74 @@ class AgyTests(unittest.TestCase):
                             model='gemini-4-hydrogen-low', conversation_id='wrong-session')
         self.assertEqual(result['reason'], 'SESSION_MISMATCH')
 
+    def test_turn_filter_compacts_tool_output_and_preserves_init_and_result(self):
+        model = 'gemini-4-hydrogen-low'
+        invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='Read the fixture.',
+                                 model=model, conversation_id=None, timeout=20, can_write=False, can_shell=False)
+        self.assertTrue(callable(invocation.stdout_filter))
+
+        response = 'answer ' * 1000
+        init, terminal = self.events(extra='init ' * 1000)
+        terminal['result']['response'] = response
+        tool = {'event': 'step_update', 'step_update': {
+            'step_type': 'tool', 'tool_name': 'read_file', 'tool_info': {'output': 'x' * 12000}}}
+        lines = self.capture([init, tool, terminal]).stdout.splitlines(keepends=True)
+        filtered = [invocation.stdout_filter(line) for line in lines]
+
+        self.assertEqual(filtered[0], lines[0])
+        self.assertEqual(filtered[-1], lines[-1])
+        self.assertEqual(json.loads(filtered[1])['step_update']['tool_info']['output'],
+                         'x' * 4096 + '...[truncated 7904 chars]')
+        capture = process.Capture(0, b''.join(filtered), b'', 'EXITED', True)
+        result = agy.decode(capture, workspace=self.workspace, model=model, conversation_id=None)
+        self.assertEqual((result['status'], result['response']), ('SUCCESS', response))
+
+    def test_decode_unicode_line_separators_before_and_after_compaction(self):
+        model = 'gemini-4-hydrogen-low'
+        stdout_filter = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='Read the fixture.',
+                                    model=model, conversation_id=None, timeout=20, can_write=False,
+                                    can_shell=False).stdout_filter
+        response = 'first\u2028second\u2029third\u0085last'
+        output_prefix = response.ljust(4096, 'x')
+        init, terminal = self.events()
+        terminal['result']['response'] = response
+        tool = {'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'read_file',
+                'tool_info': {'output': output_prefix + 'x' * 1000}}}
+
+        for ensure_ascii in (True, False):
+            for ending in (b'\n', b'\r\n'):
+                with self.subTest(ensure_ascii=ensure_ascii, ending=ending):
+                    lines = [json.dumps(event, ensure_ascii=ensure_ascii).encode('utf-8') + ending
+                             for event in (init, tool, terminal)]
+                    filtered = [stdout_filter(line) for line in lines]
+                    self.assertEqual(json.loads(filtered[1])['step_update']['tool_info']['output'],
+                                     output_prefix + '...[truncated 1000 chars]')
+                    for stage, stream in (('raw', lines), ('compacted', filtered)):
+                        with self.subTest(stage=stage):
+                            capture = process.Capture(0, b''.join(stream), b'', 'EXITED', True)
+                            result = agy.decode(capture, workspace=self.workspace, model=model, conversation_id=None)
+                            self.assertEqual((result['status'], result['reason'], result['response']),
+                                             ('SUCCESS', 'SUCCESS', response))
+
+    def test_compaction_preserves_denial_at_end_of_long_tool_error(self):
+        model = 'gemini-4-hydrogen-low'
+        stdout_filter = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='Read the fixture.',
+                                    model=model, conversation_id=None, timeout=20, can_write=False,
+                                    can_shell=False).stdout_filter
+        init, terminal = self.events()
+        error = {'type': 'TOOL_ERROR', 'message': 'x' * 5001 + ': Permission denied'}
+        tool = {'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_name': 'read_file',
+                'tool_info': {'error': error, 'output': 'x' * 5000}}}
+        lines = self.capture([init, tool, terminal]).stdout.splitlines(keepends=True)
+        filtered = [stdout_filter(line) for line in lines]
+
+        tool_info = json.loads(filtered[1])['step_update']['tool_info']
+        self.assertEqual(tool_info['output'], 'x' * 4096 + '...[truncated 904 chars]')
+        self.assertEqual(tool_info['error'], error)
+        capture = process.Capture(0, b''.join(filtered), b'', 'EXITED', True)
+        result = agy.decode(capture, workspace=self.workspace, model=model, conversation_id=None)
+        self.assertEqual((result['status'], result['tool_issues']), ('SUCCESS', {'denied': 1, 'failed': 0}))
+
     def test_decode_malformed_errors_and_nonzero_are_not_success(self):
         fixtures = [process.Capture(0, b'not json\n', b'secret stderr', 'EXITED', True),
                     self.capture(self.events(), code=2),
@@ -199,8 +267,9 @@ class AgyTests(unittest.TestCase):
         class Handle:
             def wait(self, timeout):
                 return captures.pop(0)
-        with patch.object(process, 'start', side_effect=lambda invocation: Handle()):
+        with patch.object(process, 'start', side_effect=lambda invocation: Handle()) as start:
             result = agy.inspect(self.binary, self.workspace, {})
+        self.assertEqual([call.args[0].stdout_filter for call in start.call_args_list], [None, None])
         self.assertEqual(result['models'][0]['quota_group'], 'group-1')
         self.assertEqual(result['models'][0]['remaining_fraction'], 0.0)
         self.assertIsNone(result['models'][2]['remaining_fraction'])
@@ -311,10 +380,22 @@ class ProcessTests(unittest.TestCase):
         self.assertFalse(marker.exists(), 'descendant wrote after runner reported containment stop')
 
     def test_output_overflow_is_bounded_and_tree_stopped(self):
-        capture = process.start(self.invoke('import sys; sys.stdout.write("x"*4000000); sys.stdout.flush()')).wait(10)
+        limit = 16 * 1024 * 1024
+        self.assertEqual(process.STDOUT_LIMIT, limit)
+        code = (
+            'import sys, time\n'
+            'from pathlib import Path\n'
+            f'sys.stdout.buffer.write(b"x" * {limit + 1024 * 1024})\n'
+            'sys.stdout.flush()\n'
+            'time.sleep(.1)\n'
+            'Path("finished.txt").write_text("finished", encoding="utf-8")\n'
+        )
+        capture = process.start(self.invoke(code)).wait(10)
         self.assertEqual(capture.reason, 'OUTPUT_LIMIT')
-        self.assertLessEqual(len(capture.stdout), 1_048_576)
-        if os.name == 'nt': self.assertTrue(capture.stopped)
+        self.assertLessEqual(len(capture.stdout), limit)
+        self.assertTrue(capture.stopped)
+        self.assertEqual(capture.returncode, 0)
+        self.assertTrue((self.root / 'finished.txt').is_file())
 
     def test_cancel_stops_owned_tree(self):
         handle = process.start(self.invoke('import time; time.sleep(30)'))

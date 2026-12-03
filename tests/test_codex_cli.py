@@ -35,9 +35,11 @@ class CodexTests(unittest.TestCase):
         if os.name != 'nt':
             self.binary.chmod(0o700)
 
-    def capture(self, events, code=0, reason='EXITED', stopped=True):
-        return process.Capture(code, b''.join(json.dumps(e).encode() + b'\n' for e in events),
-                               b'', reason, stopped)
+    def capture(self, events, code=0, reason='EXITED', stopped=True, *, stdout_filter=None):
+        lines = [json.dumps(event).encode() + b'\n' for event in events]
+        if stdout_filter is not None:
+            lines = [stdout_filter(line) for line in lines]
+        return process.Capture(code, b''.join(lines), b'', reason, stopped)
 
     def events(self, *items, thread=THREAD, terminal='turn.completed'):
         body = [{'type': 'item.completed', 'item': {'id': f'item_{i}', **item}} for i, item in enumerate(items)]
@@ -100,6 +102,15 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(argv[-2:], [THREAD, '-'])
         self.assertIn('sandbox_mode="read-only"', arg(argv, '-c'))
 
+    def test_exec_and_resume_install_a_stdout_filter(self):
+        line = json.dumps({'type': 'item.updated', 'item': {'type': 'reasoning', 'text': 'x' * 4097}}).encode()
+        for conversation_id in (None, THREAD):
+            with self.subTest(conversation_id=conversation_id):
+                invocation = self.prepare(conversation_id=conversation_id)
+                self.assertTrue(callable(invocation.stdout_filter))
+                event = json.loads(invocation.stdout_filter(line))
+                self.assertEqual(event['item']['text'], 'x' * 4096 + '...[truncated 1 chars]')
+
     def test_prepare_rejects_bad_input(self):
         for changes in ({'model': 'bad model'}, {'effort': 'turbo'}, {'timeout': float('nan')},
                         {'conversation_id': '../x'}, {'prompt': ' '}, {'can_write': 1}):
@@ -148,9 +159,13 @@ class CodexTests(unittest.TestCase):
              'supported_reasoning_levels': [{'effort': 'low'}, {'effort': 'high'}], 'default_reasoning_level': 'low'},
             {'slug': 'gpt-reserve', 'display_name': 'GPT-Reserve', 'visibility': 'hide',
              'supported_reasoning_levels': [], 'default_reasoning_level': 'medium'}]}
-        with patch.object(codex, '_probe', return_value=json.dumps(catalog)) as probe:
+        with patch.object(process, 'start') as start:
+            start.return_value.wait.return_value = process.Capture(0, json.dumps(catalog).encode(), b'', 'EXITED', True)
             result = codex.inspect(self.binary, self.workspace, {})
-        self.assertEqual(probe.call_args.args[3], ('debug', 'models'))
+        start.assert_called_once()
+        invocation = start.call_args.args[0]
+        self.assertEqual(invocation.argv, ('debug', 'models'))
+        self.assertIsNone(invocation.stdout_filter)
         self.assertEqual(result['models'], [{'id': 'gpt-6.2-sol', 'label': 'GPT-6.2-Sol', 'efforts': ['low', 'high'],
                                              'default_effort': 'low', 'quota_group': None,
                                              'remaining_fraction': None}])
@@ -170,6 +185,66 @@ class CodexTests(unittest.TestCase):
         self.assertEqual((result['status'], result['response'], result['conversation_id']),
                          ('SUCCESS', 'No; add() subtracts.', THREAD))
         self.assertIsNone(result['effective_model'])
+
+    def test_filter_preserves_thread_terminal_and_agent_message_events(self):
+        stdout_filter = self.prepare().stdout_filter
+        text = 'x' * 5000
+        events = [{'type': kind, 'text': text}
+                  for kind in ('thread.started', 'turn.completed', 'turn.failed', 'error')]
+        events.extend({'type': kind, 'item': {'type': 'agent_message', 'text': text}}
+                      for kind in ('item.started', 'item.updated', 'item.completed'))
+
+        for event in events:
+            with self.subTest(kind=event['type']):
+                line = json.dumps(event).encode() + b'\r\n'
+                self.assertEqual(stdout_filter(line), line)
+
+    def test_decode_after_compacting_large_command_output_preserves_full_response(self):
+        output = 'x' * (256 * 1024)
+        response = 'agent response ' * 400
+        item = {'type': 'command_execution', 'command': 'git status', 'aggregated_output': output,
+                'exit_code': 0, 'status': 'completed'}
+        events = self.events(item, {'type': 'agent_message', 'text': response})
+        capture = self.capture(events, stdout_filter=self.prepare().stdout_filter)
+
+        compacted = json.loads(capture.stdout.splitlines()[2])['item']
+        self.assertEqual(compacted['aggregated_output'], 'x' * 4096 + '...[truncated 258048 chars]')
+        result = self.decode(capture)
+        self.assertEqual((result['status'], result['response'], result['conversation_id']),
+                         ('SUCCESS', response, THREAD))
+
+    def test_decode_unicode_line_separators_before_and_after_compaction(self):
+        stdout_filter = self.prepare().stdout_filter
+        response = 'first\u2028second\u2029third\u0085last'
+        output_prefix = response.ljust(4096, 'x')
+        events = self.events({'type': 'reasoning', 'text': output_prefix + 'x' * 1000},
+                             {'type': 'agent_message', 'text': response})
+
+        for ensure_ascii in (True, False):
+            for ending in (b'\n', b'\r\n'):
+                with self.subTest(ensure_ascii=ensure_ascii, ending=ending):
+                    lines = [json.dumps(event, ensure_ascii=ensure_ascii).encode('utf-8') + ending for event in events]
+                    filtered = [stdout_filter(line) for line in lines]
+                    self.assertEqual(json.loads(filtered[2])['item']['text'],
+                                     output_prefix + '...[truncated 1000 chars]')
+                    for stage, stream in (('raw', lines), ('compacted', filtered)):
+                        with self.subTest(stage=stage):
+                            result = self.decode(process.Capture(0, b''.join(stream), b'', 'EXITED', True))
+                            self.assertEqual((result['status'], result['reason'], result['response']),
+                                             ('SUCCESS', 'SUCCESS', response))
+
+    def test_decode_after_compaction_still_detects_nested_worker_command(self):
+        command = 'Get-Date; ' * 450 + 'agy --print hi'
+        item = {'type': 'command_execution', 'command': command, 'aggregated_output': 'x' * (256 * 1024),
+                'exit_code': 0, 'status': 'completed'}
+        capture = self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'}),
+                               stdout_filter=self.prepare().stdout_filter)
+
+        compacted = json.loads(capture.stdout.splitlines()[2])['item']
+        self.assertEqual(compacted['command'], command)
+        self.assertEqual(compacted['aggregated_output'], 'x' * 4096 + '...[truncated 258048 chars]')
+        result = self.decode(capture)
+        self.assertEqual((result['status'], result['reason']), ('ERROR', 'NESTED_EXECUTION'))
 
     def test_decode_failures(self):
         good = self.events()
@@ -303,11 +378,33 @@ class CodexTests(unittest.TestCase):
                         'Get-Content scripts/coding_team.py | Select-String external',
                         '"C:\\Windows\\powershell.exe" -Command \'rg -n "agy" scripts | Select-Object -First 5\'',
                         'git grep -n agy -- scripts', 'grep -rn "claude -p" docs', 'rg -c agy scripts', 'git grep --color=always agy',
-                        'Get-ChildItem $env:LOCALAPPDATA\\agy\\bin'):
+                        'Get-ChildItem $env:LOCALAPPDATA\\agy\\bin',
+                        "C:\\Windows\\powershell.exe -Command graphify query 'Codex Agy output limit' --budget 1500",
+                        "graphify explain 'agy adapter'"):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
                 self.assertEqual(result['status'], 'SUCCESS')
+
+    def test_powershell_graphify_query_accepts_closing_quote_and_safe_options(self):
+        query = "powershell -Command graphify query 'Codex and Agy adapters'"
+        for options in ('', ' --dfs', ' --bfs', ' --depth 3', ' --graph graphify-out/graph.json', ' --budget=200'):
+            command = query + options
+            with self.subTest(command=command):
+                item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
+                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+                self.assertEqual((result['status'], result['reason']), ('SUCCESS', 'SUCCESS'))
+
+    def test_graphify_exemption_covers_only_read_only_lookups(self):
+        for command in ("graphify query 'x' ; agy -p hi", 'graphify update . && agy --print hi',
+                        "graphify query 'agy' --pre agy", 'graphify run agy',
+                        r"C:\tools\graphify.exe query 'agy'", '"graphify" query agy --exec agy',
+                        'graphify update . ; agy -p x', "graphify query 'x' && codex exec hi",
+                        'powershell -Command "agy --print hi"'):
+            with self.subTest(command=command):
+                item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
+                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+                self.assertEqual(result['reason'], 'NESTED_EXECUTION')
 
     def test_code_mode_commands_are_checked_one_by_one(self):
         # Shape from codex 0.171 code mode: shell commands are string arguments inside JavaScript.
@@ -316,7 +413,13 @@ class CodexTests(unittest.TestCase):
                 "tools.exec_command({cmd:`Select-String -Path a.py -Pattern 'agy|x'`})]))")
         unsafe = "text(await tools.exec_command({cmd:'Get-Date; agy --print hi'}))"
         hidden = "text(await tools.exec_command({cmd:'& $rg.FullName -n \"agy\" x.py'}))"
-        for command, nested in ((safe, False), (unsafe, True), (hidden, True)):
+        # JS \n separates statements; a literal patch is file text, not a command (false positives 2026-12-03).
+        multiline = "text(await tools.exec_command({cmd:\"graphify query 'Agy decode' --budget 850\\nGet-Item a.json\"}))"
+        second_line = "text(await tools.exec_command({cmd:'Get-Date\\nagy --print hi'}))"
+        patch = 'text(await tools.apply_patch("*** Update File: t.py\\n+import ct_agy_cli as agy\\n+agy -p x"))'
+        patch_then_launch = patch + "; text(await tools.exec_command({cmd:'agy -p x'}))"
+        for command, nested in ((safe, False), (unsafe, True), (hidden, True), (multiline, False),
+                                (second_line, True), (patch, False), (patch_then_launch, True)):
             with self.subTest(command=command[:40]):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))

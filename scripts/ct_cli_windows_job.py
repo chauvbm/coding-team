@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import threading
 import time
-from typing import Protocol
+from typing import Callable, Protocol
 import uuid
 
 
@@ -54,8 +54,6 @@ _ERROR_FILE_NOT_FOUND = 2
 _WAIT_TIMEOUT = 258
 _CHUNK = 65536
 _OUTPUT_TIMEOUT = 3.0
-_STDOUT_LIMIT = 1_048_576
-_STDERR_LIMIT = 262_144
 _PIPE_EOF = {38, 109, 232, 233}  # HANDLE_EOF, BROKEN_PIPE, NO_DATA, PIPE_NOT_CONNECTED
 
 
@@ -255,14 +253,95 @@ def _environment_block(env):
 
 
 class _Pipe:
-    def __init__(self, handle, *, payload=None, limit=0):
+    def __init__(self, handle, *, payload=None, limit=0, line_filter=None, tail=False):
         self.handle = handle
         self.payload = payload
         self.offset = 0
         self.limit = limit
+        self.line_filter = line_filter
+        self.tail = tail
         self.output = bytearray()
         self.overflow = False
         self.pending = None
+        self._partial = bytearray()
+
+    def _apply_filter(self, line):
+        try:
+            filtered = self.line_filter(line)
+        except Exception:
+            return line
+        return filtered if isinstance(filtered, (bytes, bytearray, memoryview)) else line
+
+    def _append_limited(self, chunk):
+        if self.overflow:
+            return
+        remaining = self.limit - len(self.output)
+        if len(chunk) > remaining:
+            self.overflow = True
+            if remaining > 0:
+                self.output.extend(chunk[:remaining])
+        else:
+            self.output.extend(chunk)
+
+    def _append_tail(self, data):
+        if self.limit <= 0:
+            return
+        if len(data) >= self.limit:
+            self.output[:] = data[-self.limit:]
+            return
+        excess = len(self.output) + len(data) - self.limit
+        if excess > 0:
+            del self.output[:excess]
+        self.output.extend(data)
+
+    def _feed_filtered(self, data):
+        if self.overflow:
+            return
+        raw = bytes(data)
+        # One event may exceed the cap before compaction shrinks it; bound every raw line at 4x.
+        raw_limit = 4 * self.limit
+        start = 0
+        while not self.overflow:
+            nl = raw.find(b'\n', start)
+            if nl == -1:
+                tail = raw[start:]
+                if tail:
+                    if len(self._partial) + len(tail) > raw_limit:
+                        self._partial.clear()
+                        self.overflow = True
+                    else:
+                        self._partial.extend(tail)
+                break
+            segment = raw[start:nl + 1]
+            start = nl + 1
+            if len(self._partial) + len(segment) > raw_limit:
+                self._partial.clear()
+                self.overflow = True
+                break
+            if self._partial:
+                self._partial.extend(segment)
+                line = bytes(self._partial)
+                self._partial.clear()
+            else:
+                line = segment
+            self._append_limited(self._apply_filter(line))
+
+    def _feed(self, data):
+        if self.tail:
+            self._append_tail(data)
+        elif self.line_filter is not None:
+            self._feed_filtered(data)
+        else:
+            self._append_limited(data)
+
+    def _finish(self):
+        if self.line_filter is not None and self._partial and not self.overflow:
+            line = bytes(self._partial)
+            self._partial.clear()
+            self._append_limited(self._apply_filter(line))
+        else:
+            self._partial.clear()
+        self.close()
 
     def close(self):
         if self.handle is None:
@@ -282,7 +361,7 @@ class _Pipe:
     def advance(self):
         # One outstanding request per stream. Never wait for the child in this loop.
         if self.handle is None:
-            return
+            return False
         try:
             if self.pending is None:
                 if self.payload is None:
@@ -292,33 +371,34 @@ class _Pipe:
                     self.pending, _ = _winapi.WriteFile(self.handle, chunk, overlapped=True)
                 else:
                     self.close()  # EOF for the CLI after exactly the requested payload
-                    return
+                    return True
             transferred, error = self.pending.GetOverlappedResult(False)
             if error == 996:  # ERROR_IO_INCOMPLETE
-                return
+                return False
             if error:
                 raise C.WinError(error)
             if self.payload is None:
                 if not transferred:
-                    self.close()
-                    return
-                remaining = self.limit - len(self.output)
-                self.overflow |= transferred > remaining
-                self.output.extend(self.pending.getbuffer()[:remaining])
-            else:
-                self.offset += transferred
+                    self._finish()
+                    return True
+                self._feed(self.pending.getbuffer()[:transferred])
+                self.pending = None
+                return True
+            self.offset += transferred
             self.pending = None
+            return bool(transferred)
         except OSError as exc:
             if exc.winerror not in _PIPE_EOF:
                 raise
-            self.close()
+            self._finish()
+            return True
 
 
 class _Capture:
-    def __init__(self, stdin, stdout, stderr, payload):
+    def __init__(self, stdin, stdout, stderr, payload, *, stdout_limit, stderr_limit, stdout_filter=None):
         self.stdin = _Pipe(stdin, payload=payload)
-        self.stdout = _Pipe(stdout, limit=_STDOUT_LIMIT)
-        self.stderr = _Pipe(stderr, limit=_STDERR_LIMIT)
+        self.stdout = _Pipe(stdout, limit=stdout_limit, line_filter=stdout_filter)
+        self.stderr = _Pipe(stderr, limit=stderr_limit, tail=True)
         self.pipes = self.stdin, self.stdout, self.stderr
         self.stop = threading.Event()
         self.done = threading.Event()
@@ -327,7 +407,7 @@ class _Capture:
 
     @property
     def overflow(self):
-        return self.stdout.overflow or self.stderr.overflow
+        return self.stdout.overflow
 
     def start(self):
         thread = threading.Thread(target=self._run, name='coding-team-pipes', daemon=True)
@@ -337,9 +417,12 @@ class _Capture:
     def _run(self):
         try:
             while not self.stop.is_set() and any(pipe.handle is not None for pipe in self.pipes):
+                progressed = False
                 for pipe in self.pipes:
-                    pipe.advance()
-                self.stop.wait(.002)
+                    if pipe.advance():
+                        progressed = True
+                if not progressed:
+                    self.stop.wait(.002)
         except OSError as exc:
             self.error = JobError('PIPE_IO_FAILED', exc.winerror)
         finally:
@@ -452,8 +535,21 @@ class JobHandle:
                 self._capture.close()
 
 
-def spawn_suspended(launch: LaunchSpec, *, job_name: str | None = None) -> JobHandle:
+def spawn_suspended(
+    launch: LaunchSpec,
+    *,
+    job_name: str | None = None,
+    stdout_limit: int,
+    stderr_limit: int,
+    stdout_filter: Callable[[bytes], bytes] | None = None,
+) -> JobHandle:
     _windows()
+    if stdout_filter is None:
+        stdout_filter = getattr(launch, 'stdout_filter', None)
+    if (isinstance(stdout_limit, bool) or not isinstance(stdout_limit, int) or stdout_limit < 0
+            or isinstance(stderr_limit, bool) or not isinstance(stderr_limit, int) or stderr_limit < 0
+            or (stdout_filter is not None and not callable(stdout_filter))):
+        raise JobError('PROCESS_CREATE_FAILED')
     if job_name is None:
         job_name = new_job_name()
     if not launch.executable.is_absolute() or not launch.cwd.is_absolute():
@@ -507,7 +603,15 @@ def spawn_suspended(launch: LaunchSpec, *, job_name: str | None = None) -> JobHa
             job_cleanup.callback(_api.TerminateProcess, info.process, 1)
         if not _is_member(info.process, job):
             raise JobError('JOB_ASSIGNMENT_FAILED')
-        capture = _Capture(stdin, stdout, stderr, launch.stdin_bytes)
+        capture = _Capture(
+            stdin,
+            stdout,
+            stderr,
+            launch.stdin_bytes,
+            stdout_limit=stdout_limit,
+            stderr_limit=stderr_limit,
+            stdout_filter=stdout_filter,
+        )
         handle = JobHandle(job, info.process, info.thread, capture)
         job_cleanup.pop_all()
         return handle

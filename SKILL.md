@@ -57,7 +57,7 @@ Choose the role and work item first. The Leader spends its own model on coordina
 
 - Implementation, from L1 up, goes to an enabled Agy worker by default.
 - Writing and running tests, diagnosis that needs reproduction and review that runs checks go to an enabled CLI worker that can run commands in its sandbox.
-- Independent review uses a different executor or model family from the author.
+- Independent review uses a different executor or model family from the author. Prefer a CLI worker that runs checks in a read-only sandbox. Otherwise follow the [review fallback](references/cli-workers.md#executor-priorities): a fresh turn on a different family, then a native subagent.
 - The Leader implements only L0 work itself.
 
 Before each CLI turn, inspect current models and select an eligible one. The runtime refuses a model that is not the latest version of an allowed vendor and family ([worker model policy](references/worker-model-policy.json)). Choose effort by difficulty and raise the model or effort after a failed repair.

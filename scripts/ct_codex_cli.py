@@ -54,6 +54,10 @@ _READ_ONLY_PROGRAMS = {'rg', 'grep', 'findstr', 'select-string', 'sls', 'get-con
                        'more', 'head', 'tail', 'get-childitem', 'ls', 'dir', 'select-object', 'measure-object',
                        'sort-object', 'wc'}
 _READ_ONLY_GIT = {'log', 'grep', 'diff', 'show', 'status', 'blame', 'ls-files'}
+# graphify graph lookups only read graphify-out; their free-text question may name a worker.
+_GRAPHIFY_PROGRAMS = {'graphify', 'graphify.exe'}
+_READ_ONLY_GRAPHIFY = {'query', 'path', 'explain'}
+_SAFE_GRAPHIFY_OPTION = re.compile(r'--(?:budget|dfs|bfs|graph|depth)(?:=[^\r\n]*)?')
 # Positive allowlist: a read-only tool keeps its exemption only when every option is known safe.
 # Short clusters may not contain O (git grep -O pager), o or z; long options must be listed exactly
 # (no abbreviations), so exec-capable ones such as rg --pre/--hostname-bin or git --ext-diff never pass.
@@ -110,6 +114,10 @@ def _options_safe(tokens, git):
     return True
 
 
+def _graphify_options_safe(tokens):
+    return all(_SAFE_GRAPHIFY_OPTION.fullmatch(token) for token in tokens[2:] if token.startswith('-'))
+
+
 def _program(word):
     name = re.split(r'[\\/]', word.strip('"\''))[-1].lower()
     return name[:-4] if name.endswith('.exe') else name
@@ -117,13 +125,22 @@ def _program(word):
 
 # Code mode sends JavaScript such as tools.exec_command({cmd:'rg -n "agy" x'}); check each cmd string.
 _CODE_MODE_CMD = re.compile(r'\bcmd\s*:\s*([\'"`])((?:\\.|(?!\1).)*)\1', re.DOTALL)
+# A literal patch only edits files; its text (code that may name a worker) is not a command.
+_CODE_MODE_PATCH = re.compile(r'\btools\.apply_patch\(\s*([\'"`])(?:\\.|(?!\1).)*\1\s*\)', re.DOTALL)
+_JS_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t'}
+
+
+def _js_unescape(text):
+    return re.sub(r'\\(.)', lambda match: _JS_ESCAPES.get(match.group(1), match.group(1)), text, flags=re.DOTALL)
 
 
 def _launches_worker(command, depth=0):
     if depth > 4:
         return True
+    if 'tools.apply_patch' in command:
+        command = _CODE_MODE_PATCH.sub('tools.apply_patch("")', command)
     if 'tools.exec_command' in command:
-        commands = [re.sub(r'\\(.)', r'\1', match.group(2)) for match in _CODE_MODE_CMD.finditer(command)]
+        commands = [_js_unescape(match.group(2)) for match in _CODE_MODE_CMD.finditer(command)]
         rest = _CODE_MODE_CMD.sub('cmd:""', command)
         return any(_launches_worker(inner, depth + 1) for inner in commands) or bool(_WORKER_TOKEN.search(rest))
     for segment in _segments(command):
@@ -134,7 +151,9 @@ def _launches_worker(command, depth=0):
         if program in _SHELLS:
             flag = next((i for i, word in enumerate(words[1:], 1) if word.lower() in _SHELL_FLAGS), None)
             if flag is not None:
-                inner = segment.split(words[flag], 1)[1].strip().strip('"\'')
+                inner = segment.split(words[flag], 1)[1].strip()
+                if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in '"\'':
+                    inner = inner[1:-1]
                 if _launches_worker(inner, depth + 1):
                     return True
                 continue
@@ -145,12 +164,33 @@ def _launches_worker(command, depth=0):
         if (tokens and program == 'git' and len(tokens) > 1 and tokens[1].lower() in _READ_ONLY_GIT
                 and _options_safe(tokens, git=True)):
             continue
+        if (tokens and words[0].lower() in _GRAPHIFY_PROGRAMS and len(tokens) > 1
+                and tokens[1].lower() in _READ_ONLY_GRAPHIFY and _graphify_options_safe(tokens)):
+            continue
         if _WORKER_TOKEN.search(segment):
             return True
     return False
 
 
 _NESTED_ITEMS = {'collab_tool_call', 'spawn_agent', 'subagent', 'agent_spawn'}
+_KEEP_EVENT_TYPES = frozenset({'thread.started', 'turn.completed', 'turn.failed', 'error'})
+_ITEM_EVENT_TYPES = frozenset({'item.completed', 'item.started', 'item.updated'})
+
+
+def _keep_event(event):
+    kind = event.get('type')
+    if not isinstance(kind, str):
+        return False
+    if kind in _KEEP_EVENT_TYPES:
+        return True
+    if kind in _ITEM_EVENT_TYPES:
+        item = event.get('item')
+        return isinstance(item, dict) and item.get('type') == 'agent_message'
+    return False
+
+
+def _compact_stdout_line(line):
+    return process.compact_json_line(line, _keep_event)
 
 
 def _executable_ok(candidate, workspace):
@@ -214,14 +254,14 @@ def _child_environment(workspace, env):
     return child
 
 
-def _invocation(executable, workspace, env, argv, stdin=b''):
+def _invocation(executable, workspace, env, argv, stdin=b'', *, stdout_filter=None):
     executable, workspace = Path(executable), Path(workspace)
     if (not executable.is_absolute() or not executable.is_file() or not workspace.is_absolute()
             or not workspace.is_dir() or _inside(executable.resolve(), workspace.resolve())
             or (os.name == 'nt' and executable.suffix.lower() != '.exe')):
         raise AdapterError('INVALID_EXECUTABLE')
     return process.Invocation(executable, tuple(argv), workspace,
-                              _child_environment(workspace.resolve(), env), stdin)
+                              _child_environment(workspace.resolve(), env), stdin, stdout_filter)
 
 
 def _probe(executable, workspace, env, argv):
@@ -326,7 +366,8 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
                'report every check you ran and its outcome. Never start another agent or AI CLI. '
                'call search and read tools directly (rg, Select-String, Get-Content), not through variables, '
                'Invoke-Expression or nested shells, or the turn is rejected.')
-    return _invocation(executable, workspace, env, argv, prompt.encode('utf-8'))
+    return _invocation(executable, workspace, env, argv, prompt.encode('utf-8'),
+                       stdout_filter=_compact_stdout_line)
 
 
 def _nested(item):
@@ -351,7 +392,8 @@ def decode(capture, *, workspace, model, conversation_id):
     try:
         if len(capture.stdout) > process.STDOUT_LIMIT:
             return failed('OUTPUT_LIMIT')
-        events = [_json(line) for line in capture.stdout.decode('utf-8').splitlines() if line.strip()]
+        lines = (line.removesuffix('\r') for line in capture.stdout.decode('utf-8').split('\n'))
+        events = [_json(line) for line in lines if line.strip()]
         if not events or any(not isinstance(event, dict) or not isinstance(event.get('type'), str)
                              for event in events):
             return failed('INVALID_OUTPUT')

@@ -25,6 +25,16 @@ _PROTECTED_READS = ('.agents', '.aws', '.claude', '.codex', '.config/gcloud', '.
 
 
 _SEARCH_TOOL = 'mcp(agy-fast_fast/*)'
+_KEEP_EVENT_KINDS = frozenset({'init', 'result'})
+
+
+def _keep_event(event):
+    kind = event.get('type', event.get('event'))
+    return isinstance(kind, str) and kind in _KEEP_EVENT_KINDS
+
+
+def _compact_stdout_line(line):
+    return process.compact_json_line(line, _keep_event)
 
 
 class AdapterError(RuntimeError):
@@ -92,14 +102,14 @@ def _child_environment(workspace, env):
     return child
 
 
-def _invocation(executable, workspace, env, argv, stdin=b''):
+def _invocation(executable, workspace, env, argv, stdin=b'', *, stdout_filter=None):
     executable, workspace = Path(executable), Path(workspace)
     if (not executable.is_absolute() or not executable.is_file() or not workspace.is_absolute()
             or not workspace.is_dir() or _inside(executable.resolve(), workspace.resolve())
             or (os.name == 'nt' and executable.suffix.lower() != '.exe')):
         raise AdapterError('INVALID_EXECUTABLE')
     return process.Invocation(executable, tuple(argv), workspace,
-                              _child_environment(workspace.resolve(), env), stdin)
+                              _child_environment(workspace.resolve(), env), stdin, stdout_filter)
 
 
 def _json(payload):
@@ -295,7 +305,8 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
         prompt += '\n\nThis CLI turn has file tools only. Report terminal checks for the Leader to run.'
     event = {'event': 'user', 'message': {'content': prompt}}
     payload = (json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
-    return _invocation(executable, workspace, env, argv, payload)
+    return _invocation(executable, workspace, env, argv, payload,
+                       stdout_filter=_compact_stdout_line)
 
 
 def _tool_issue(events):
@@ -339,7 +350,8 @@ def decode(capture, *, workspace, model, conversation_id):
     try:
         if len(capture.stdout) > process.STDOUT_LIMIT:
             return failed('OUTPUT_LIMIT')
-        events = [_json(line) for line in capture.stdout.decode('utf-8').splitlines() if line.strip()]
+        lines = (line.removesuffix('\r') for line in capture.stdout.decode('utf-8').split('\n'))
+        events = [_json(line) for line in lines if line.strip()]
         if not events or any(not isinstance(event, dict) for event in events):
             return failed('INVALID_OUTPUT')
         def kind(event):
