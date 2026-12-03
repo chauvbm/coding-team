@@ -93,6 +93,17 @@ class AgyTests(unittest.TestCase):
         self.assertEqual(invocation.argv[invocation.argv.index('--mode') + 1], 'accept-edits')
         self.assertNotIn('--dangerously-skip-permissions', invocation.argv)
 
+    def test_review_role_with_checks_gets_no_terminal_on_agy(self):
+        # ct-reviewer-verify has shell:checks but no writes; agy cannot confine commands, so a
+        # review there must not be able to change the code it reviews (Codex runs it read-only).
+        invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='Verify',
+            model='model', conversation_id=None, timeout=20, can_write=False, can_shell=True)
+        settings = json.loads(invocation.argv[invocation.argv.index('--settings') + 1])
+        self.assertIn('command(*)', settings['permissions']['deny'])
+        self.assertNotIn('command(*)', settings['permissions']['allow'])
+        prompt = json.loads(invocation.stdin)['message']['content']
+        self.assertIn('Report terminal checks for the Leader to run', prompt)
+
     def test_role_without_shell_keeps_terminal_denied(self):
         invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='Review',
             model='model', conversation_id=None, timeout=20, can_write=False, can_shell=False)
