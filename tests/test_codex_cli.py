@@ -275,8 +275,10 @@ class CodexTests(unittest.TestCase):
                         'git diff --ext-diff agy', 'git log --exec agy', 'git grep -c core.pager=agy x',
                         'git log --config-env=core.pager=X agy', 'git grep -nO agy x', 'git grep --open agy x',
                         'git grep --open-files=agy x', 'git diff --ext agy', 'git log --tex agy',
-                        'git grep --color=always agy', 'rg --pre-g x --pre agy y', 'rg --pr agy x',
-                        'GIT_PAGER=agy git log', '$env:GIT_PAGER="agy"; git log'):
+                        'rg --pre-g x --pre agy y', 'rg --pr agy x',
+                        'GIT_PAGER=agy git log', '$env:GIT_PAGER="agy"; git log',
+                        'git grep -1O agy x', 'git grep -n1O agy x', 'rg --hostname-bin agy x',
+                        'rg --hostname-bin=agy x', 'rg --host agy x', 'rg --unknown-flag agy'):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
@@ -290,7 +292,7 @@ class CodexTests(unittest.TestCase):
                         'git log --oneline -- scripts/ct_codex_cli.py', 'rg -c codex references',
                         'Get-Content scripts/coding_team.py | Select-String external',
                         '"C:\\Windows\\powershell.exe" -Command \'rg -n "agy" scripts | Select-Object -First 5\'',
-                        'git grep -n agy -- scripts', 'grep -rn "claude -p" docs', 'rg -c agy scripts',
+                        'git grep -n agy -- scripts', 'grep -rn "claude -p" docs', 'rg -c agy scripts', 'git grep --color=always agy',
                         'Get-ChildItem $env:LOCALAPPDATA\\agy\\bin'):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}

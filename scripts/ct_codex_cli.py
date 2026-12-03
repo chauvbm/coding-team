@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import tomllib
 
 import ct_cli_process as process
@@ -47,19 +48,62 @@ _PROXY_URLS = {'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'}
 _WORKER_TOKEN = re.compile(
     r'(?<![\w.-])(?:agy(?:\.exe)?(?![\w.-])|codex(?:\.exe)?["\']?\s+(?:exec|e|resume)\b'
     r'|claude(?:\.exe)?["\']?\s+(?:-p|--print)\b)|coding_team\.py\b.*\bexternal\b', re.IGNORECASE)
-_SEGMENT_SPLIT = re.compile(r'[;&|\n(){}`]')
 _SHELLS = {'powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh'}
 _SHELL_FLAGS = {'-c', '-command', '/c', '/k'}
 _READ_ONLY_PROGRAMS = {'rg', 'grep', 'findstr', 'select-string', 'sls', 'get-content', 'gc', 'cat', 'type',
                        'more', 'head', 'tail', 'get-childitem', 'ls', 'dir', 'select-object', 'measure-object',
                        'sort-object', 'wc'}
 _READ_ONLY_GIT = {'log', 'grep', 'diff', 'show', 'status', 'blame', 'ls-files'}
-# Options that can make rg or git run another program. Matched broadly because both CLIs accept
-# abbreviated long options and bundled short flags: rg --pre*, any git short cluster with O or c,
-# any git long option starting with --o/--ext/--tex/--exe/--up/--rec/--conf, and any `=` value.
-_EXEC_OPTIONS = re.compile(r'(?<!\S)--pr', re.IGNORECASE)
-_GIT_EXEC_OPTIONS = re.compile(
-    r'(?<!\S)(?:-[A-Za-z]*[Oc][A-Za-z]*\b|--(?:o|ext|tex|exe|up|rec|conf)[\w-]*)|=')
+# Positive allowlist: a read-only tool keeps its exemption only when every option is known safe.
+# Short clusters may not contain O (git grep -O pager), o or z; long options must be listed exactly
+# (no abbreviations), so exec-capable ones such as rg --pre/--hostname-bin or git --ext-diff never pass.
+_SAFE_GIT_SHORT = re.compile(r'-[A-NP-Za-bd-np-y0-9]+')  # git: also no c (global -c config)
+_SAFE_OPTION = re.compile(
+    r'-[A-NP-Za-np-y0-9]+|--|--(?:line-number|ignore-case|smart-case|case-sensitive|fixed-strings|'
+    r'files-with-matches|files|count|word-regexp|line-regexp|hidden|no-ignore|max-count|max-depth|context|'
+    r'before-context|after-context|glob|iglob|type|type-not|heading|no-heading|json|vimgrep|null|'
+    r'invert-match|extended-regexp|perl-regexp|recursive|oneline|stat|shortstat|name-only|name-status|cached|'
+    r'staged|format|pretty|follow|all|graph|decorate|no-color|color|untracked-files|porcelain|short|'
+    r'branch|abbrev-commit|reverse|since|until|author|grep)(?:=\S*)?')
+
+
+def _tokens(segment):
+    """Quote-aware words (backslashes kept for Windows paths); None when quoting is unbalanced."""
+    lexer = shlex.shlex(segment, posix=True)
+    lexer.whitespace_split = True
+    lexer.escape = ''
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _segments(command):
+    """Split on shell separators outside single quotes (literal in PowerShell and POSIX shells).
+    Double-quoted text can interpolate, so separators inside it still split (conservative)."""
+    parts, current, quoted = [], [], False
+    for char in command:
+        if char == "'":
+            quoted = not quoted
+        if not quoted and char in ';&|\n(){}`':
+            parts.append(''.join(current))
+            current = []
+        else:
+            current.append(char)
+    parts.append(''.join(current))
+    return parts
+
+
+def _options_safe(tokens, git):
+    for token in tokens[1:]:
+        if not token.startswith('-'):
+            continue
+        if git and token.startswith('-') and not token.startswith('--'):
+            if not _SAFE_GIT_SHORT.fullmatch(token):
+                return False
+        elif not _SAFE_OPTION.fullmatch(token):
+            return False
+    return True
 
 
 def _program(word):
@@ -78,7 +122,7 @@ def _launches_worker(command, depth=0):
         commands = [re.sub(r'\\(.)', r'\1', match.group(2)) for match in _CODE_MODE_CMD.finditer(command)]
         rest = _CODE_MODE_CMD.sub('cmd:""', command)
         return any(_launches_worker(inner, depth + 1) for inner in commands) or bool(_WORKER_TOKEN.search(rest))
-    for segment in _SEGMENT_SPLIT.split(command):
+    for segment in _segments(command):
         words = segment.split()
         if not words:
             continue
@@ -90,17 +134,18 @@ def _launches_worker(command, depth=0):
                 if _launches_worker(inner, depth + 1):
                     return True
                 continue
-        # An allowlisted tool stays read-only only without options that run another program.
-        executes = _EXEC_OPTIONS.search(segment)
-        if program in _READ_ONLY_PROGRAMS and not executes:
+        # An allowlisted tool stays read-only only when every option it gets is known safe.
+        tokens = _tokens(segment)
+        if tokens and program in _READ_ONLY_PROGRAMS and _options_safe(tokens, git=False):
             continue
-        if (program == 'git' and len(words) > 1 and words[1].lower() in _READ_ONLY_GIT and not executes
-                and not _GIT_EXEC_OPTIONS.search(segment)
-                and not _WORKER_TOKEN.search(' '.join(words[:2]))):
+        if (tokens and program == 'git' and len(tokens) > 1 and tokens[1].lower() in _READ_ONLY_GIT
+                and _options_safe(tokens, git=True)):
             continue
         if _WORKER_TOKEN.search(segment):
             return True
     return False
+
+
 _NESTED_ITEMS = {'collab_tool_call', 'spawn_agent', 'subagent', 'agent_spawn'}
 
 
