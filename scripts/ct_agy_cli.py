@@ -24,6 +24,9 @@ _PROTECTED_READS = ('.agents', '.aws', '.claude', '.codex', '.config/gcloud', '.
                     '.git-credentials', '.gnupg', '.kube', '.netrc', '.ssh')
 
 
+_SEARCH_TOOL = 'mcp(agy-fast_fast/*)'
+
+
 class AdapterError(RuntimeError):
     def __init__(self, reason):
         self.reason = reason
@@ -246,7 +249,13 @@ def _settings(home, can_write):
         except (OSError, UnicodeError, ValueError):
             raise AdapterError('PERMISSIONS_UNVERIFIED') from None
     denies = list(permissions.get('deny', []))
-    restrictions = ['command(*)', 'mcp(*)', 'unsandboxed(*)', 'execute_url(*)']
+    allows = list(permissions.get('allow', []))
+    # agy's built-in read-only search. Other MCP tools need a confirmation print mode refuses.
+    if _SEARCH_TOOL not in allows:
+        allows.append(_SEARCH_TOOL)
+    permissions['allow'] = allows
+    # Terminal stays denied: agy's --sandbox does not confine command writes (verified 2026-12-03).
+    restrictions = ['command(*)', 'unsandboxed(*)', 'execute_url(*)']
     restrictions.extend('read_file(' + (Path(home) / path).as_posix() + ')' for path in _PROTECTED_READS)
     if not can_write:
         restrictions.append('write_file(*)')

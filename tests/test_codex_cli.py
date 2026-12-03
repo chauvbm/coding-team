@@ -82,9 +82,10 @@ class CodexTests(unittest.TestCase):
         self.assertNotIn('review', ' '.join(argv))
         self.assertEqual(invocation.cwd, self.workspace)
 
-    def test_writer_gets_workspace_write_and_effort(self):
+    def test_writer_gets_workspace_write_network_and_effort(self):
         argv = list(self.prepare(can_write=True, effort='high').argv)
         self.assertIn('sandbox_mode="workspace-write"', arg(argv, '-c'))
+        self.assertIn('sandbox_workspace_write.network_access=true', arg(argv, '-c'))
         self.assertIn('model_reasoning_effort="high"', arg(argv, '-c'))
 
     def test_resume_uses_thread_id(self):

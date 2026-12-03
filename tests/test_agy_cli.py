@@ -208,11 +208,14 @@ class AgyTests(unittest.TestCase):
         invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='read',
             model='model', conversation_id=None, timeout=20, can_write=False, can_shell=False)
         per_turn = json.loads(invocation.argv[invocation.argv.index('--settings') + 1])
-        self.assertEqual(per_turn['permissions']['allow'], ['read_file(*)'])
+        # agy's own read-only search tool is allowed; any other MCP tool needs a confirmation that
+        # print mode refuses, so it stays blocked without a blanket mcp(*) deny.
+        self.assertEqual(per_turn['permissions']['allow'], ['read_file(*)', 'mcp(agy-fast_fast/*)'])
         self.assertEqual(per_turn['permissions']['ask'], ['command(git status)'])
         self.assertIn('write_file(secret)', per_turn['permissions']['deny'])
-        for rule in ('write_file(*)', 'command(*)', 'mcp(*)', 'unsandboxed(*)'):
+        for rule in ('write_file(*)', 'command(*)', 'unsandboxed(*)'):
             self.assertIn(rule, per_turn['permissions']['deny'])
+        self.assertNotIn('mcp(*)', per_turn['permissions']['deny'])
         self.assertFalse(per_turn['allowNonWorkspaceAccess'])
         self.assertEqual(settings.read_bytes(), original)
         settings.write_text('{"permissions":{"allow":"unknown-shape"}}')

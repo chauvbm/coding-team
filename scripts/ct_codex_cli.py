@@ -308,7 +308,9 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
     # outside the sandbox. Auth still comes from CODEX_HOME; only the Windows sandbox mode is copied.
     options = ['--ignore-user-config', '-c', 'windows.sandbox="%s"' % _windows_sandbox(env, home),
                '-c', 'sandbox_mode="%s"' % ('workspace-write' if can_write else 'read-only'),
-               '-c', 'sandbox_workspace_write.network_access=false', '-c', 'web_search="disabled"',
+               # Writers may install packages; writes stay confined to the workspace (and TEMP).
+               '-c', 'sandbox_workspace_write.network_access=%s' % ('true' if can_write else 'false'),
+               '-c', 'web_search="disabled"',
                '-c', 'approval_policy="never"', '--skip-git-repo-check', '-m', model]
     if effort is not None:
         options += ['-c', f'model_reasoning_effort="{effort}"']
