@@ -1,5 +1,5 @@
 """Controller behavior tests; adapter/process doubles avoid real model calls."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import importlib.util
 import json
 import os
@@ -125,6 +125,25 @@ class BulkControlTests(unittest.TestCase):
 
 
 @unittest.skipIf(workers is None, 'controller not implemented yet')
+class LeaseRegistryTests(unittest.TestCase):
+    def test_delete_removes_only_the_owning_stores_row(self):
+        # Review finding 2026-12-03: an ack in profile A deleted profile B's live lease for a reused run ID.
+        home = Path(self.enterContext(__import__('tempfile').TemporaryDirectory()))
+        store_a, store_b = home / 'a' / 'cli-workers.sqlite3', home / 'b' / 'cli-workers.sqlite3'
+        registry = workers._LeaseRegistry(home)
+        with registry.transaction() as connection:
+            connection.execute('INSERT INTO leases VALUES (?,?,?,?)',
+                               ('run-1', 'claude-code', 'd:/ws', os.path.abspath(store_b)))
+        registry.delete('claude-code', 'run-1', store_a)
+        with registry.transaction() as connection:
+            rows = connection.execute('SELECT store_path FROM leases').fetchall()
+        self.assertEqual([row[0] for row in rows], [os.path.abspath(store_b)])
+        registry.delete('claude-code', 'run-1', store_b)
+        with registry.transaction() as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM leases').fetchone()[0], 0)
+
+
+@unittest.skipIf(workers is None, 'controller not implemented yet')
 class CliWorkerTests(unittest.TestCase):
     def setUp(self):
         self.base = ROOT / (".cli-test-" + uuid.uuid4().hex)
@@ -150,15 +169,20 @@ class CliWorkerTests(unittest.TestCase):
     def enable(self):
         return workers.control(self.cfg, self.env, self.home, 'agy', 'on')
 
-    def inspect(self):
-        return workers.execute(self.cfg, self.env, self.home, 'agy', 'inspect', None, ROOT)
+    def inspect(self, *, source_root=ROOT):
+        return workers.execute(self.cfg, self.env, self.home, 'agy', 'inspect', None, source_root)
 
-    def do_run(self, **updates):
+    def do_run(self, *, source_root=ROOT, **updates):
         payload = {'run_id': 'run-1', 'work_item_id': 'item-1', 'variant': 'ct-developer',
                    'prompt': 'Update assigned file', 'model': 'model-a',
                    'read_paths': ['input.txt'], 'write_paths': ['output.txt']}
         payload.update(updates)
-        return workers.execute(self.cfg, self.env, self.home, 'agy', 'run', payload, ROOT)
+        return workers.execute(self.cfg, self.env, self.home, 'agy', 'run', payload, source_root)
+
+    def copy_role_catalog(self):
+        source = self.base / 'installed-skill'
+        shutil.copytree(ROOT / 'agents' / 'roles', source / 'agents' / 'roles')
+        return source
 
     def ack(self, run_id='run-1', **updates):
         payload = {'run_id': run_id, 'evidence': 'Compared workspace diff and verified output.'}
@@ -170,6 +194,22 @@ class CliWorkerTests(unittest.TestCase):
             action()
         self.assertEqual(caught.exception.reason, reason)
         return caught.exception
+
+    @contextmanager
+    def claude_profile(self, name):
+        cfg = ct_platform.load_platform('claude-code', ROOT)
+        env = dict(self.env, CLAUDE_CODE_SESSION_ID=name, CLAUDE_CONFIG_DIR=str(self.home / name))
+        native_state = ct_platform.target_paths(cfg, 'user', env, self.home, None)['state_file']
+        with mock.patch.object(self, 'cfg', cfg), mock.patch.object(self, 'env', env):
+            yield native_state.with_name('cli-workers.sqlite3')
+
+    def registry_path(self):
+        return self.home / '.coding-team' / 'workspace-leases.sqlite3'
+
+    def leases(self):
+        with closing(sqlite3.connect(self.registry_path().as_uri() + '?mode=ro', uri=True)) as db:
+            return {run_id: Path(store_path) for run_id, store_path in db.execute(
+                'SELECT run_id, store_path FROM leases')}
 
     def test_default_off_and_status_does_not_create_database(self):
         before = set(self.home.iterdir())
@@ -183,7 +223,9 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_fresh_opt_in_runs_without_creating_legacy_policy(self):
         self.enable()
-        self.assertTrue(workers.status(self.cfg, self.env, self.home)['agy']['enabled'])
+        status = workers.status(self.cfg, self.env, self.home)['agy']
+        self.assertTrue(status['enabled'])
+        self.assertFalse(status['workspace_busy'])
         self.assertEqual(self.inspect()['models'][0]['id'], 'model-a')
         self.assertEqual(self.do_run()['status'], 'SUCCESS')
         self.assertFalse(self.state.exists())
@@ -291,6 +333,156 @@ class CliWorkerTests(unittest.TestCase):
         self.env['CODEX_THREAD_ID'] = 'chat-one'
         self.ack()
         self.assertFalse(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'])
+
+    def test_workspace_reservation_is_shared_by_both_leader_platforms(self):
+        self.env.update(CLAUDE_CODE_SESSION_ID='claude-chat', CLAUDE_CONFIG_DIR=str(self.home / 'claude-profile'),
+                        CODEX_HOME=str(self.home / 'codex-profile'))
+        configs = {name: ct_platform.load_platform(name, ROOT) for name in ('codex', 'claude-code')}
+        source = self.copy_role_catalog()
+        (source / 'platforms').mkdir()
+        for index, (leader, other) in enumerate((('codex', 'claude-code'), ('claude-code', 'codex'))):
+            with self.subTest(leader=leader, other=other):
+                installed_config = source / 'platforms' / f'{leader}.json'
+                shutil.copyfile(ROOT / 'platforms' / installed_config.name, installed_config)
+                self.cfg = configs[other]
+                self.enable()
+                other_run = f'other-run-{index}'
+                self.assertTrue(self.do_run(run_id=other_run)['requires_ack'])
+                self.start.reset_mock()
+
+                self.cfg = configs[leader]
+                self.enable()
+                status = workers.status(self.cfg, self.env, self.home)['agy']
+                self.assertIs(status['workspace_busy'], True)
+                self.assertEqual(status['active_runs'], 0)
+                self.rejected('WORKSPACE_BUSY', self.do_run)
+                self.rejected('WORKSPACE_BUSY', lambda: self.do_run(source_root=source))
+                self.start.assert_not_called()
+
+                self.cfg = configs[other]
+                self.assertEqual(self.ack(other_run)['status'], 'ACKNOWLEDGED')
+                self.cfg = configs[leader]
+                self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], False)
+                run_id = f'local-run-{index}'
+                self.assertEqual(self.do_run(source_root=source, run_id=run_id)['status'], 'SUCCESS')
+                self.assertEqual(self.ack(run_id)['status'], 'ACKNOWLEDGED')
+                installed_config.unlink()
+
+    def test_corrupt_other_platform_store_blocks_launch(self):
+        self.env['CLAUDE_CODE_SESSION_ID'] = 'claude-chat'
+        other = ct_platform.load_platform('claude-code', ROOT)
+        codex_cfg = self.cfg
+        self.cfg = other
+        self.enable()
+        self.assertTrue(self.do_run(run_id='other-run')['requires_ack'])
+        self.start.reset_mock()
+
+        state = ct_platform.target_paths(other, 'user', self.env, self.home, None)['state_file']
+        database = state.with_name('cli-workers.sqlite3')
+        database.write_bytes(b'not a SQLite database')
+
+        self.cfg = codex_cfg
+        self.enable()
+        self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], True)
+        self.rejected('WORKSPACE_BUSY', self.do_run)
+        self.start.assert_not_called()
+
+    def test_shared_home_blocks_between_distinct_claude_config_roots_until_ack(self):
+        with self.claude_profile('profile-a') as store_a:
+            self.enable()
+            self.assertEqual(self.do_run(run_id='a')['status'], 'SUCCESS')
+        self.assertEqual(self.leases(), {'a': store_a})
+
+        with self.claude_profile('profile-b') as store_b:
+            self.assertNotEqual(store_a, store_b)
+            self.enable()
+            status = workers.status(self.cfg, self.env, self.home)['agy']
+            self.assertIs(status['workspace_busy'], True)
+            self.assertEqual(status['active_runs'], 0)
+            self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='b'))
+        self.assertEqual(self.start.call_count, 1)
+
+        with self.claude_profile('profile-a'):
+            self.assertEqual(self.ack('a')['status'], 'ACKNOWLEDGED')
+        self.assertEqual(self.leases(), {})
+
+        with self.claude_profile('profile-b'):
+            self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], False)
+            self.assertEqual(self.do_run(run_id='b')['status'], 'SUCCESS')
+        self.assertEqual(self.leases(), {'b': store_b})
+
+    def test_next_admission_prunes_stale_lease_rows(self):
+        for stale in ('missing-store', 'missing-run', 'ACKNOWLEDGED', 'NOT_STARTED'):
+            with self.subTest(stale=stale):
+                with self.claude_profile(stale) as store_path:
+                    self.enable()
+                    self.assertEqual(self.do_run(run_id=stale)['status'], 'SUCCESS')
+
+                # Leave the registry row behind, as after an interrupted cleanup.
+                if stale == 'missing-store':
+                    store_path.unlink()
+                else:
+                    with closing(sqlite3.connect(store_path)) as db, db:
+                        if stale == 'missing-run':
+                            db.execute('DELETE FROM runs WHERE run_id=?', (stale,))
+                        else:
+                            db.execute('UPDATE runs SET state=? WHERE run_id=?', (stale, stale))
+                self.assertIn(stale, self.leases())
+
+                with self.claude_profile('replacement'):
+                    self.enable()
+                    self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], False)
+                    self.assertIn(stale, self.leases())
+                    replacement = 'replace-' + stale
+                    self.assertEqual(self.do_run(run_id=replacement)['status'], 'SUCCESS')
+                    self.assertNotIn(stale, self.leases())
+                    self.assertEqual(self.ack(replacement)['status'], 'ACKNOWLEDGED')
+
+    def test_unsupported_peer_store_version_blocks_only_its_workspace(self):
+        with self.claude_profile('profile-a') as store_a:
+            self.enable()
+            self.assertEqual(self.do_run(run_id='a')['status'], 'SUCCESS')
+        with closing(sqlite3.connect(store_a)) as db, db:
+            db.execute('PRAGMA user_version=999')
+
+        with self.claude_profile('profile-b') as store_b:
+            self.enable()
+            self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], True)
+            self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='b'))
+            self.assertEqual(self.start.call_count, 1)
+
+            other = self.base / 'project-extra'
+            other.mkdir()
+            (other / 'input.txt').write_text('other', encoding='utf-8')
+            with mock.patch.object(workers, 'current_workspace', return_value=other):
+                self.enable()
+                self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], False)
+                self.assertEqual(self.do_run(run_id='b')['status'], 'SUCCESS')
+        self.assertEqual(self.leases(), {'a': store_a, 'b': store_b})
+
+    def test_unreadable_peer_profile_with_no_lease_does_not_block(self):
+        peer = self.home / '.claude'
+        peer.mkdir()
+        lstat = Path.lstat
+
+        def deny_peer(path, *args, **kwargs):
+            if path == peer or peer in path.parents:
+                raise PermissionError('peer profile is unreadable')
+            return lstat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'lstat', deny_peer):
+            self.enable()
+            self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], False)
+            self.assertEqual(self.do_run()['status'], 'SUCCESS')
+
+    def test_ack_commits_when_shared_registry_is_corrupt(self):
+        self.enable()
+        self.assertEqual(self.do_run()['status'], 'SUCCESS')
+        self.registry_path().write_bytes(b'not a SQLite database')
+
+        result = self.ack()
+        self.assertEqual((result['status'], result['requires_ack']), ('ACKNOWLEDGED', False))
+        self.rejected('RUN_ALREADY_ACKNOWLEDGED', self.ack)
 
     def test_lost_commit_confirmation_preserves_run_id_and_workspace_hold(self):
         self.enable()
@@ -451,6 +643,77 @@ class CliWorkerTests(unittest.TestCase):
                 self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(**payload))
         self.start.assert_not_called()
 
+    def test_reviewers_cannot_request_check_outputs_or_network(self):
+        self.enable()
+        for variant in ('ct-reviewer', 'ct-reviewer-verify'):
+            for options in ({'check_outputs': ['report.txt']}, {'network': True}):
+                with self.subTest(variant=variant, options=options):
+                    self.rejected('INVALID_ASSIGNMENT',
+                                  lambda: self.do_run(variant=variant, write_paths=[], **options))
+        self.assertIsNone(self.adapter.prepared)
+        self.start.assert_not_called()
+
+    def test_prepare_grants_write_access_only_to_writers_with_assigned_writes(self):
+        self.enable()
+        for variant in ('ct-reviewer', 'ct-reviewer-verify', 'ct-security'):
+            with self.subTest(variant=variant):
+                self.assertEqual(self.do_run(run_id=variant, variant=variant, write_paths=[])['status'], 'SUCCESS')
+                self.assertIs(self.adapter.prepared['can_write'], False)
+                self.ack(variant)
+        for variant, write_paths, test_paths in (
+                ('ct-developer', ['output.txt', 'report.txt'], []),
+                ('ct-test-engineer', ['output.txt'], ['output.txt', 'report.txt'])):
+            with self.subTest(variant=variant):
+                self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(
+                    variant=variant, write_paths=[], test_paths=test_paths, check_outputs=['report.txt']))
+                result = self.do_run(run_id=variant, variant=variant, write_paths=write_paths,
+                                     test_paths=test_paths, check_outputs=['report.txt'])
+                self.assertEqual(result['status'], 'SUCCESS')
+                self.assertIs(self.adapter.prepared['can_write'], True)
+                self.assertEqual(result['baseline']['inputs']['report.txt'], 'ABSENT')
+                self.ack(variant)
+
+    def test_check_outputs_outside_writer_scope_are_rejected_before_launch(self):
+        self.enable()
+        for variant, test_paths in (('ct-developer', []), ('ct-test-engineer', ['output.txt'])):
+            with self.subTest(variant=variant):
+                self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(
+                    variant=variant, test_paths=test_paths, check_outputs=['output.txt', 'input.txt']))
+        self.assertIsNone(self.adapter.prepared)
+        self.start.assert_not_called()
+
+    def test_ack_observes_read_input_deleted_or_replaced_by_directory(self):
+        self.enable()
+        path = self.workspace / 'input.txt'
+        self.do_run()
+        path.unlink()
+        result = self.ack()
+        self.assertEqual((result['status'], result['observed']['inputs']['input.txt']), ('ACKNOWLEDGED', 'ABSENT'))
+        self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(run_id='missing-input'))
+
+        path.write_text('new baseline', encoding='utf-8')
+        self.do_run(run_id='directory-input')
+        path.unlink()
+        path.mkdir()
+        result = self.ack('directory-input')
+        self.assertEqual((result['status'], result['observed']['inputs']['input.txt']), ('ACKNOWLEDGED', 'NOT_FILE'))
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows junctions')
+    def test_ack_observes_read_input_replaced_by_junction(self):
+        self.enable()
+        self.do_run()
+        path = self.workspace / 'input.txt'
+        path.unlink()
+        target = self.base / 'junction-target'
+        target.mkdir()
+        link = subprocess.run(['cmd', '/c', 'mklink', '/J', str(path), str(target)],
+                              capture_output=True, check=False)
+        if link.returncode != 0:
+            self.skipTest('junction creation unavailable')
+        self.addCleanup(path.rmdir)
+        result = self.ack()
+        self.assertEqual((result['status'], result['observed']['inputs']['input.txt']), ('ACKNOWLEDGED', 'LINK'))
+
     def test_linked_file_scope_is_rejected(self):
         target = self.base / 'outside'
         target.write_text('outside')
@@ -467,6 +730,35 @@ class CliWorkerTests(unittest.TestCase):
                       ['Input.txt', 'input.txt'], ['a*/out']):
             with self.subTest(paths=paths):
                 self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(write_paths=paths))
+        self.start.assert_not_called()
+
+    def test_alias_resolving_inside_git_is_rejected_before_launch(self):
+        self.enable()
+        git_dir = self.workspace / '.git'
+        git_dir.mkdir()
+        config = git_dir / 'config'
+        config.write_text('git data', encoding='utf-8')
+        if os.name == 'nt':
+            import ctypes
+
+            short_path = ctypes.create_unicode_buffer(32768)
+            size = ctypes.windll.kernel32.GetShortPathNameW(str(git_dir), short_path, len(short_path))
+            if 0 < size < len(short_path) and Path(short_path.value).name.casefold() != '.git':
+                alias = Path(short_path.value).name + '/config'
+                self.assertEqual((self.workspace / alias).resolve(), config.resolve())
+                self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(read_paths=[alias]))
+                self.start.assert_not_called()
+                return
+
+        alias = self.workspace / 'git-alias'
+        alias.write_text('alias data', encoding='utf-8')
+        resolve = Path.resolve
+
+        def resolve_alias(path, *args, **kwargs):
+            return resolve(config if path == alias else path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'resolve', autospec=True, side_effect=resolve_alias):
+            self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(read_paths=[alias.name]))
         self.start.assert_not_called()
 
     def test_hardlinked_write_target_rejected(self):
@@ -488,6 +780,8 @@ class CliWorkerTests(unittest.TestCase):
         result = self.do_run()
         self.assertFalse(result['requires_ack'])
         self.assertEqual(result['reason'], 'UNSUPPORTED_PLATFORM')
+        self.rejected('RUN_NOT_STARTED', self.ack)
+        self.assertEqual(self.leases(), {})
         self.start.side_effect = lambda invocation, **kwargs: FakeHandle()
         self.assertEqual(self.do_run(run_id='run-2')['status'], 'SUCCESS')
         self.rejected('RUN_ID_USED', self.do_run)
@@ -620,6 +914,19 @@ class CliWorkerTests(unittest.TestCase):
         self.start.assert_not_called()
         self.policy.start()
 
+    def test_inspect_and_run_fail_closed_with_incomplete_installed_model_policy(self):
+        self.enable()
+        self.policy.stop()
+        source = self.copy_role_catalog()
+        (source / 'references').mkdir()
+        path = source / 'references' / 'worker-model-policy.json'
+        policy = {'schema_version': 1, 'providers': {'agy': {'vendors': ['gemini']}}}
+        path.write_text(json.dumps(policy), encoding='utf-8')
+        self.adapter.inspect = mock.Mock(return_value={'models': [{'id': 'gemini-4-hydrogen'}]})
+        self.rejected('MODEL_POLICY_UNAVAILABLE', lambda: self.inspect(source_root=source))
+        self.rejected('MODEL_POLICY_UNAVAILABLE', lambda: self.do_run(source_root=source, model='gemini-4-hydrogen'))
+        self.start.assert_not_called()
+
     def test_effort_must_be_listed_for_the_model(self):
         self.enable()
         self.rejected('EFFORT_UNAVAILABLE', lambda: self.do_run(effort='high'))
@@ -649,6 +956,24 @@ class CliWorkerTests(unittest.TestCase):
         self.ack()
         self.adapter.decode = lambda result, **kw: dict(decode(result, **kw), tool_issues={'denied': -1})
         self.assertEqual(self.do_run(run_id='run-2')['reason'], 'ADAPTER_DECODE_FAILED')
+
+    def test_untrusted_answer_is_forwarded_only_on_error_with_a_boolean_marker(self):
+        self.enable()
+        failed = {'status': 'ERROR', 'reason': 'NESTED_EXECUTION', 'response': 'Final answer',
+                  'response_untrusted': True}
+        succeeded = {'status': 'SUCCESS', 'conversation_id': 'observed-session', 'response': 'Final answer'}
+        rejected = ('ERROR', 'ADAPTER_DECODE_FAILED', None, None)
+        cases = [(failed, ('ERROR', 'NESTED_EXECUTION', 'Final answer', True)),
+                 (dict(succeeded, response_untrusted=False), ('SUCCESS', None, 'Final answer', False)),
+                 (dict(succeeded, response_untrusted=True), rejected)]
+        cases.extend((dict(failed, response_untrusted=value), rejected) for value in (1, 'true', None))
+        for index, (raw, expected) in enumerate(cases):
+            with self.subTest(raw=raw), mock.patch.object(self.adapter, 'decode', return_value=raw):
+                run_id = f'answer-{index}'
+                result = self.do_run(run_id=run_id)
+                self.assertEqual((result['status'], result['reason'], result.get('response'),
+                                  result.get('response_untrusted')), expected)
+                self.ack(run_id)
 
     def test_adapter_guarantees_are_reported(self):
         self.enable()

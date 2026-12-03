@@ -55,6 +55,7 @@ _WAIT_TIMEOUT = 258
 _CHUNK = 65536
 _OUTPUT_TIMEOUT = 3.0
 _PIPE_EOF = {38, 109, 232, 233}  # HANDLE_EOF, BROKEN_PIPE, NO_DATA, PIPE_NOT_CONNECTED
+_BOOT_ID_KEY = r'SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters'
 
 
 class _SecurityAttributes(C.Structure):
@@ -106,11 +107,21 @@ class _Accounting(C.Structure):
     ]
 
 
+class _WtsSessionInfo(C.Structure):
+    _fields_ = [
+        ('session_id', W.DWORD), ('win_station_name', W.LPWSTR), ('state', C.c_int),
+    ]
+
+
 _api = None
+_wts = None
+winreg = None
 if os.name == 'nt':
     import _winapi
+    import winreg
 
     _api = C.WinDLL('kernel32', use_last_error=True)
+    _wts = C.WinDLL('wtsapi32', use_last_error=True)
     _ptr = C.POINTER
 
     def _bind(name, result, *args):
@@ -141,6 +152,13 @@ if os.name == 'nt':
     _bind('ResumeThread', W.DWORD, W.HANDLE)
     _bind('TerminateProcess', W.BOOL, W.HANDLE, W.UINT)
 
+    _wts.WTSEnumerateSessionsW.restype = W.BOOL
+    _wts.WTSEnumerateSessionsW.argtypes = (
+        W.HANDLE, W.DWORD, W.DWORD, _ptr(_ptr(_WtsSessionInfo)), _ptr(W.DWORD),
+    )
+    _wts.WTSFreeMemory.restype = None
+    _wts.WTSFreeMemory.argtypes = (W.LPVOID,)
+
 
 def _windows():
     if _api is None:
@@ -162,6 +180,35 @@ def current_session_id() -> int:
     session = W.DWORD()
     _check(_api.ProcessIdToSessionId(os.getpid(), C.byref(session)), 'JOB_SESSION_UNAVAILABLE')
     return session.value
+
+
+def boot_id() -> int | None:
+    if winreg is None:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _BOOT_ID_KEY, 0, winreg.KEY_READ) as key:
+            value, kind = winreg.QueryValueEx(key, 'BootId')
+    except OSError:
+        return None
+    return value if kind == winreg.REG_DWORD and type(value) is int and value >= 0 else None
+
+
+def session_exists(session_id: int) -> bool:
+    _windows()
+    if _wts is None:
+        raise JobError('WINDOWS_UNAVAILABLE')
+    if type(session_id) is not int or session_id < 0:
+        return False
+    info = C.POINTER(_WtsSessionInfo)()
+    count = W.DWORD()
+    C.set_last_error(0)
+    try:
+        _check(_wts.WTSEnumerateSessionsW(None, 0, 1, C.byref(info), C.byref(count)),
+               'JOB_SESSION_UNAVAILABLE')
+        return any(info[index].session_id == session_id for index in range(count.value))
+    finally:
+        if info:
+            _wts.WTSFreeMemory(info)
 
 
 def query_job_stopped(job_name: str) -> bool:

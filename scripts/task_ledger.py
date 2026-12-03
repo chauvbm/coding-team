@@ -56,7 +56,7 @@ def read_json(path):
             require(key not in result, 'duplicate JSON key: ' + key)
             result[key] = value
         return result
-    return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=unique)
+    return json.loads(Path(path).read_text(encoding='utf-8-sig'), object_pairs_hook=unique)
 
 
 def defaults():
@@ -300,7 +300,8 @@ def readiness(state, ledger_path=None):
             blockers.append(message)
     continuation = state.get('continuation') or {}
     extension = continuation.get('repair_extension') is True and continuation.get('scope') == state['task_id']
-    block(c['revisions']['reserved'] > d['revision_cycles'][b['level']] and not extension, 'revision allowance exceeded without continuation claim')
+    revision_limit = d['revision_cycles'][b['level']] * (2 if b['level'] in ('L2', 'L3') else 1)
+    block(c['revisions']['reserved'] > revision_limit and not extension, 'revision allowance exceeded without continuation claim')
     block((c['repairs']['reserved'] > d['repair_batches'] or any(v['reserved'] > d['repair_attempts_per_defect'] for v in c['defects'].values())) and not extension, 'repair allowance exceeded without continuation claim')
     block(c['diagnostics']['reserved'] > d['diagnostic_dispatches'], 'diagnostic allowance exceeded')
     recovery_ok = c['recovery_total']['reserved'] <= d['recovery_total'] and all(v['reserved'] <= d['recovery_per_role_or_operation'] for v in c['recoveries'].values())

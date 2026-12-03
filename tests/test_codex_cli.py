@@ -136,6 +136,27 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(codex.find_executable(self.workspace, {'PATH': str(self.binary.parent)}, self.home),
                          self.binary)
 
+    def test_discovery_skips_case_insensitive_sandbox_stub_on_path(self):
+        stub = self.home / '.CoDeX' / '.SaNdBoX-BiN' / EXE
+        stub.parent.mkdir(parents=True)
+        stub.write_bytes(b'executable stub fixture')
+        if os.name != 'nt':
+            stub.chmod(0o700)
+        env = {'PATH': os.pathsep.join(map(str, (stub.parent, self.binary.parent)))}
+        self.assertEqual(codex.find_executable(self.workspace, env, self.home), self.binary.resolve())
+
+    def test_discovery_skips_sandbox_stub_in_custom_codex_home(self):
+        custom_home = self.home / 'custom-profile'
+        stub = custom_home / '.sandbox-bin' / EXE
+        stub.parent.mkdir(parents=True)
+        stub.write_bytes(b'executable stub fixture')
+        if os.name != 'nt':
+            stub.chmod(0o700)
+        env = {'PATH': os.pathsep.join(map(str, (stub.parent, self.binary.parent)))}
+        self.assertEqual(codex.find_executable(self.workspace, env, self.home), stub.resolve())
+        env['CODEX_HOME'] = str(custom_home)
+        self.assertEqual(codex.find_executable(self.workspace, env, self.home), self.binary.resolve())
+
     @unittest.skipUnless(os.name == 'nt', 'app bundle layout is Windows-only')
     def test_discovery_uses_newest_complete_app_bundle(self):
         local = self.root / 'local'
@@ -272,14 +293,17 @@ class CodexTests(unittest.TestCase):
     def test_decode_rejects_nested_agents_and_cli_sessions(self):
         commands = ['python C:/x/coding_team.py external run agy --platform codex',
                     '"agy.exe" --print hi', 'codex exec --json -', 'claude -p "do it"']
-        for command in commands:
-            with self.subTest(command=command):
-                item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
-                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
-                self.assertEqual(result['reason'], 'NESTED_EXECUTION')
-        spawn = {'type': 'collab_tool_call', 'tool': 'spawn_agent'}
-        result = self.decode(self.capture(self.events(spawn, {'type': 'agent_message', 'text': 'ok'})))
-        self.assertEqual(result['reason'], 'NESTED_EXECUTION')
+        items = [{'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
+                 for command in commands]
+        items.append({'type': 'collab_tool_call', 'tool': 'spawn_agent'})
+        for item in items:
+            with self.subTest(item=item):
+                events = self.events({'type': 'agent_message', 'text': 'Draft'}, item,
+                                     {'type': 'agent_message', 'text': 'Final answer'})
+                result = self.decode(self.capture(events))
+                self.assertEqual((result['status'], result['reason'], result['response']),
+                                 ('ERROR', 'NESTED_EXECUTION', 'Final answer'))
+                self.assertIs(result['response_untrusted'], True)
 
     def test_decode_rejects_credential_reads(self):
         for command in ('powershell -Command "Get-Content C:/Users/me/.ssh/id_ed25519"',
@@ -288,8 +312,12 @@ class CodexTests(unittest.TestCase):
                         'cat ~/.config/gcloud/application_default_credentials.json', 'more .netrc'):
             with self.subTest(command=command):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
-                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
-                self.assertEqual((result['reason'], result['response']), ('PROTECTED_READ', None))
+                events = self.events({'type': 'agent_message', 'text': 'Draft'}, item,
+                                     {'type': 'agent_message', 'text': 'Final answer'})
+                result = self.decode(self.capture(events))
+                self.assertEqual((result['status'], result['reason'], result['response']),
+                                 ('ERROR', 'PROTECTED_READ', 'Final answer'))
+                self.assertIs(result['response_untrusted'], True)
 
     def test_decode_rejects_bare_segments_and_encoded_commands(self):
         for command in ('cd ~; cat .ssh/id_rsa', 'Get-ChildItem $HOME\\.aws', 'cd $env:USERPROFILE; type .kube\\config',

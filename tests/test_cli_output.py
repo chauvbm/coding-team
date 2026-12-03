@@ -1,11 +1,13 @@
 """JSONL compaction and bounded capture through the Windows process runner."""
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -25,6 +27,98 @@ def compact(line):
 def invocation(code, cwd, *, stdin=b'', stdout_filter=None):
     return process.Invocation(Path(sys.executable).resolve(), ('-c', code), cwd, dict(os.environ),
                               stdin=stdin, stdout_filter=stdout_filter)
+
+
+class WindowsJobRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.identity = {'name': 'Local\\coding-team-' + 'a' * 32, 'session_id': 7, 'boot_id': 42}
+        self.enterContext(patch.object(process, 'os', SimpleNamespace(name='nt')))
+        self.enterContext(patch.multiple(
+            windows, current_session_id=Mock(return_value=7), query_job_stopped=Mock(return_value=True),
+            session_exists=Mock(return_value=True), boot_id=Mock(return_value=42)))
+
+    def test_same_session_uses_job_state_including_legacy_identity(self):
+        legacy = {'name': self.identity['name'], 'session_id': self.identity['session_id']}
+        for identity, stopped in ((self.identity, False), (legacy, True), (dict(legacy, boot=1234.5), True)):
+            with self.subTest(identity=identity, stopped=stopped):
+                windows.query_job_stopped.reset_mock()
+                windows.query_job_stopped.return_value = stopped
+                self.assertIs(process.job_is_stopped(identity), stopped)
+                windows.query_job_stopped.assert_called_once_with(identity['name'])
+        windows.session_exists.assert_not_called()
+
+    def test_other_session_requires_logoff_or_reboot_to_confirm_stop(self):
+        windows.current_session_id.return_value = 8
+        for exists, current_boot, stopped in ((False, 42, True), (True, 42, False),
+                                              (True, None, False), (True, 43, True)):
+            with self.subTest(exists=exists, current_boot=current_boot):
+                windows.boot_id.return_value = current_boot
+                windows.session_exists.return_value = exists
+                self.assertIs(process.job_is_stopped(self.identity), stopped)
+        windows.query_job_stopped.assert_not_called()
+
+    def test_legacy_identities_from_another_session_use_session_liveness(self):
+        windows.current_session_id.return_value = 8
+        legacy = {'name': self.identity['name'], 'session_id': self.identity['session_id']}
+        for identity in (legacy, dict(legacy, boot=1234.5)):
+            for session_exists in (True, False):
+                with self.subTest(identity=identity, session_exists=session_exists):
+                    windows.session_exists.reset_mock()
+                    windows.session_exists.return_value = session_exists
+                    self.assertIs(process.job_is_stopped(identity), not session_exists)
+                    windows.session_exists.assert_called_once_with(7)
+        windows.boot_id.assert_not_called()
+        windows.query_job_stopped.assert_not_called()
+
+    def test_job_recovery_ignores_wall_clock_jumps(self):
+        windows.current_session_id.return_value = 8
+        with patch('time.time') as clock, patch('time.time_ns') as clock_ns:
+            for timestamp in (2_000_000_000, 1_000_000_000, 3_000_000_000):
+                with self.subTest(timestamp=timestamp):
+                    clock.return_value = timestamp
+                    clock_ns.return_value = timestamp * 1_000_000_000
+                    windows.boot_id.return_value = 42
+                    self.assertIs(process.job_is_stopped(self.identity), False)
+                    windows.boot_id.return_value = 43
+                    self.assertIs(process.job_is_stopped(self.identity), True)
+        clock.assert_not_called()
+        clock_ns.assert_not_called()
+
+    def test_new_identity_records_boot_id_when_available(self):
+        with patch.object(windows, 'new_job_name', return_value=self.identity['name']):
+            self.assertEqual(process.new_job_identity(), self.identity)
+            windows.boot_id.return_value = None
+            self.assertEqual(process.new_job_identity(), {'name': self.identity['name'], 'session_id': 7})
+
+    def test_malformed_identity_and_os_errors_do_not_confirm_stop(self):
+        for identity in (None, dict(self.identity, name='invalid'),
+                         dict(self.identity, session_id=True), dict(self.identity, boot_id='42')):
+            with self.subTest(identity=identity):
+                self.assertIs(process.job_is_stopped(identity), False)
+        windows.query_job_stopped.assert_not_called()
+        windows.query_job_stopped.side_effect = OSError('job status unavailable')
+        self.assertIs(process.job_is_stopped(self.identity), False)
+        windows.current_session_id.return_value = 8
+        windows.session_exists.side_effect = OSError('session enumeration unavailable')
+        self.assertIs(process.job_is_stopped(self.identity), False)
+
+
+class WindowsBootIdTests(unittest.TestCase):
+    def test_reads_boot_id_dword_and_handles_unavailable_value(self):
+        key = object()
+        registry = SimpleNamespace(HKEY_LOCAL_MACHINE=object(), KEY_READ=1, REG_DWORD=4,
+                                   OpenKey=Mock(return_value=nullcontext(key)), QueryValueEx=Mock())
+        with patch.object(windows, 'winreg', registry):
+            for value, kind, expected in ((42, registry.REG_DWORD, 42), ('42', 1, None)):
+                with self.subTest(value=value, kind=kind):
+                    registry.QueryValueEx.reset_mock()
+                    registry.QueryValueEx.return_value = (value, kind)
+                    self.assertEqual(windows.boot_id(), expected)
+                    registry.QueryValueEx.assert_called_once_with(key, 'BootId')
+            registry.OpenKey.side_effect = PermissionError('registry key is unreadable')
+            self.assertIsNone(windows.boot_id())
+        registry.OpenKey.assert_called_with(registry.HKEY_LOCAL_MACHINE, windows._BOOT_ID_KEY,
+                                           0, registry.KEY_READ)
 
 
 class CompactJsonLineTests(unittest.TestCase):

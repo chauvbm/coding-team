@@ -33,6 +33,11 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((scripts / '__pycache__').exists())
 
+    def test_read_json_accepts_a_utf8_bom(self):
+        record = {'task_id': 'task', 'prompt': 'Ki\u1ec3m tra'}
+        self.path.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8-sig')
+        self.assertEqual(ledger.read_json(self.path), record)
+
     def initial(self, gated=False):
         return {'schema_version': 1, 'task_id': 'task', 'project_root': str(self.root),
                 'operating_state': 'ACTIVE',
@@ -860,6 +865,22 @@ class LedgerTests(unittest.TestCase):
         extra = self.narrow_cli('consume-budget', 2, None, '--counter', 'recoveries', '--key', 'QA/all')
         self.assertEqual(extra.returncode, 0)
         self.assertEqual(json.loads(extra.stdout)['gate'], 'HOLD')  # recorded excess never waived
+
+    def test_gate_blocks_once_the_level_specific_revision_allowance_is_exceeded(self):
+        cycles = ledger.defaults()['revision_cycles']
+        for level, limit in (('L1', cycles['L1']), ('L2', 2 * cycles['L2']), ('L3', 2 * cycles['L3'])):
+            with self.subTest(level=level):
+                state = self.initial()
+                state['baseline']['level'] = level
+                path = self.root / f'{level}.json'
+                ledger.initialize(path, state)
+                at_limit = ledger.mutate(path, 'consume-budget', 0, 'at limit', counter_name='revisions',
+                                         amount=limit)
+                above_limit = ledger.mutate(path, 'consume-budget', 1, 'above limit', counter_name='revisions',
+                                            amount=1)
+                self.assertEqual(at_limit['gate'], 'PASS', at_limit)
+                self.assertEqual(above_limit['gate'], 'HOLD', above_limit)
+                self.assertIn('revision allowance exceeded without continuation claim', above_limit['gate_blockers'])
 
     def test_invalid_budget_operations_never_reset_or_write(self):
         self.start()

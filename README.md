@@ -2,7 +2,7 @@
 
 Repository: [chauvbm/coding-team](https://github.com/chauvbm/coding-team).
 
-A skill for proportionate delegation, coordinated implementation and independent verification on three coding-agent platforms: **Claude Code**, **Codex** and **Antigravity**. The Leader (the main chat agent) picks the smallest useful workflow, dispatches role-scoped native subagents (`ct-architect`, `ct-researcher`, `ct-developer`, `ct-test-engineer`, `ct-reviewer` / `ct-reviewer-verify`, `ct-security`) and owns integration and the final result. Small tasks stay with the Leader; substantial work gets bounded workers within the host's actual capacity and the [governance defaults](references/governance-defaults.json). When Superpowers is installed, coding-team routes each task phase to exactly one orchestrator.
+A skill for proportionate delegation, coordinated implementation and independent verification on three coding-agent platforms: **Claude Code**, **Codex** and **Antigravity**. The Leader (the main chat agent) picks the smallest useful workflow, dispatches role-scoped native subagents (`ct-architect`, `ct-researcher`, `ct-developer`, `ct-test-engineer`, `ct-reviewer` / `ct-reviewer-verify`, `ct-security`) and owns integration and the final result. L0 tasks stay with the Leader; L1+ implementation delegates to an enabled Agy worker or native `ct-developer` subagent (Leader implements L1 only in SOLO mode), and substantial work gets bounded workers within the host's actual capacity and the [governance defaults](references/governance-defaults.json). When Superpowers is installed, coding-team routes each task phase to exactly one orchestrator.
 
 This README is a guide for users, maintainers and reviewers. [SKILL.md](SKILL.md) is the operational entrypoint and its linked references define the workflow; the README adds no authority, approvals or competing rules. Licensed under [MIT](LICENSE).
 
@@ -99,7 +99,7 @@ python ~/src/coding-team/scripts/coding_team.py doctor --platform <p>
 
 ### Upgrade an existing installation
 
-Run the same user-scope install command to upgrade. The installer removes the old `coding-team-policy` block from the app's global rules file and preserves the text around it. The app's skill settings control availability after the upgrade. Existing Agy opt-ins and pending runs continue in the same local database.
+Run the same user-scope install command to upgrade. The installer removes the old `coding-team-policy` block from the app's global rules file and preserves the text around it. The app's skill settings control availability after the upgrade. Existing CLI worker opt-ins and pending runs continue in the same local database.
 
 For a very old clone inside the skill directory, preview the replacement and review any unmanaged conflicts before using `--replace-unmanaged`.
 
@@ -116,7 +116,7 @@ Send these commands in a chat where the app makes Coding Team available. The Lea
 | `/coding-team codex on` / `off` | Claude Code only: allow or stop Codex CLI turns for this chat and worktree |
 | `/coding-team all on` / `off` | Allow or stop every CLI worker this Leader supports: Agy and Codex on Claude Code, Agy on Codex. Antigravity has none |
 
-Agy starts OFF for each chat and worktree. The Leader checks that the current runtime provides a chat ID before handling an Agy change.
+Every CLI worker starts OFF for each chat and worktree. The Leader checks that the current runtime provides a chat ID before handling any CLI worker change or dispatch.
 
 Then ask, for example:
 
@@ -148,7 +148,7 @@ Each task phase has exactly one primary orchestrator. First match wins; an expli
 3. Several interface contracts, schemas or APIs change: prefer coding-team.
 4. Several independent problems to investigate: Superpowers dispatching-parallel-agents (investigation only), then route again.
 5. Plan exists, scope clear, sequential review suffices: Superpowers subagent-driven-development.
-6. Small, low-impact (L0 or bounded L1): the Leader works directly.
+6. Small, low-impact (L0 or bounded L1): no coding-team orchestration claim (the Leader implements L0 directly; L1 delegates implementation to an enabled Agy worker or native `ct-developer` subagent, unless SOLO).
 
 An L2 task that matches no earlier condition goes to coding-team. File count alone is never the criterion. Without Superpowers in the session, rows 4 and 5 go to coding-team AUTO. `orchestrator route --input FACTS.json` applies the table deterministically to facts the Leader classified; `orchestrator status|claim|handoff|takeover|release` keep per-repository ownership in `<main worktree>/.coding-team/orchestration.json`. Routing remains ADVISORY: nothing prevents another orchestrator from starting by itself. Details, handoff records and owner tokens: [orchestration](references/orchestration.md).
 
@@ -184,7 +184,7 @@ The [published smoke record](evaluations/2026-11-14-platform-smoke/release.json)
 | [governance-defaults.json](references/governance-defaults.json) | Single source of numeric defaults |
 | [roles.json](agents/roles/roles.json) | Role capabilities; contracts in `agents/roles/ct-*.md` |
 | `platforms/<platform>.json` | Paths, tiers, role tiers and tool mapping per platform ([claude-code](platforms/claude-code.json), [codex](platforms/codex.json), [antigravity](platforms/antigravity.json)) |
-| [coding_team.py](scripts/coding_team.py) | Unified CLI: install, uninstall, status, command, doctor, check-config, orchestrator |
+| [coding_team.py](scripts/coding_team.py) | Unified CLI: install, uninstall, status, command, external, doctor, check-config, orchestrator |
 | [task_ledger.py](scripts/task_ledger.py) | Atomic ledger updates and readiness checks |
 
 Generated `graphify-out/` files are local development aids and not needed to review or run the skill.

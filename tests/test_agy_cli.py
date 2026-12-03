@@ -222,7 +222,9 @@ class AgyTests(unittest.TestCase):
                  'step_update': {'step_type': 'tool', 'subagent_info': {'subagents': [{'type_name': 'worker'}]}}}
         result = agy.decode(self.capture([init, event, terminal]), workspace=self.workspace,
                             model='gemini-4-hydrogen-low', conversation_id=None)
-        self.assertEqual((result['status'], result['reason']), ('ERROR', 'NESTED_EXECUTION'))
+        self.assertEqual((result['status'], result['reason'], result['response']),
+                         ('ERROR', 'NESTED_EXECUTION', 'fixture result'))
+        self.assertIs(result['response_untrusted'], True)
 
     def test_denied_and_failed_tools_are_counted_not_fatal(self):
         # Shapes from agy 1.5.21: the guard blocked these calls and the turn still finished.
@@ -314,6 +316,24 @@ class AgyTests(unittest.TestCase):
         with self.assertRaises(agy.AdapterError):
             agy.prepare(self.binary, self.workspace, {}, self.home, prompt='read',
                 model='model', conversation_id=None, timeout=20, can_write=False, can_shell=False)
+
+    def test_reviewer_ignores_user_mcp_and_write_allows_while_writer_keeps_them(self):
+        folder = self.home / '.gemini' / 'antigravity-cli'
+        folder.mkdir(parents=True)
+        read_allows = ['mcp(agy-fast_fast/*)', 'read_file(src/*)']
+        writer_allows = ['mcp(some-server/*)', 'write_file(*)']
+        deny = ['read_file(private/*)']
+        settings = folder / 'settings.json'
+        settings.write_text(json.dumps({'permissions': {'allow': read_allows + writer_allows, 'deny': deny}}),
+                            encoding='utf-8')
+        for can_write, expected in ((False, read_allows), (True, read_allows + writer_allows)):
+            with self.subTest(can_write=can_write):
+                invocation = agy.prepare(self.binary, self.workspace, {}, self.home, prompt='fixture task',
+                                         model='model', conversation_id=None, timeout=20,
+                                         can_write=can_write, can_shell=False)
+                per_turn = json.loads(invocation.argv[invocation.argv.index('--settings') + 1])['permissions']
+                self.assertCountEqual(per_turn['allow'], expected)
+                self.assertIn(deny[0], per_turn['deny'])
 
     def test_unknown_init_event_and_duplicate_json_keys_are_rejected(self):
         for payload in [b'{"event":"init","event":"result"}\n',

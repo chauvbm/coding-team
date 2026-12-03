@@ -96,6 +96,45 @@ class LoadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             wm.load_policy(self.root)
 
+    def test_shipped_policy_loads(self):
+        self.assertEqual(wm.load_policy(ROOT), {
+            'agy': {'vendors': frozenset({'gemini'}), 'families': None},
+            'codex': {'vendors': frozenset({'gpt'}), 'families': frozenset({'sol'})},
+        })
+
+    def test_rejects_missing_families_null_codex_families_and_empty_vendors(self):
+        cases = (
+            ('missing families', 'agy', {'vendors': ['gemini']}),
+            ('null Codex families', 'codex', {'vendors': ['gpt'], 'families': None}),
+            ('empty vendors', 'agy', {'vendors': [], 'families': None}),
+        )
+        for case, provider, rule in cases:
+            with self.subTest(case=case):
+                providers = {'agy': {'vendors': ['gemini'], 'families': None},
+                             'codex': {'vendors': ['gpt'], 'families': ['sol']}}
+                providers[provider] = rule
+                self.write({'schema_version': 1, 'providers': providers})
+                with self.assertRaises(ValueError):
+                    wm.load_policy(self.root)
+
+    def test_both_worker_providers_are_required_and_each_must_be_valid(self):
+        valid = {'agy': {'vendors': ['gemini'], 'families': None},
+                 'codex': {'vendors': ['gpt'], 'families': ['sol']}}
+        self.write({'schema_version': 1, 'providers': valid})
+        self.assertEqual(set(wm.load_policy(self.root)), {'agy', 'codex'})
+
+        for provider in valid:
+            for malformed in (False, True):
+                with self.subTest(provider=provider, malformed=malformed):
+                    providers = dict(valid)
+                    if malformed:
+                        providers[provider] = {'vendors': ['']}
+                    else:
+                        del providers[provider]
+                    self.write({'schema_version': 1, 'providers': providers})
+                    with self.assertRaises(ValueError):
+                        wm.load_policy(self.root)
+
 
 if __name__ == '__main__':
     unittest.main()

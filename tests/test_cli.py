@@ -280,7 +280,7 @@ class CliTests(unittest.TestCase):
                 code, data, _ = self.run_cli(*args, env=both)
                 self.assertEqual(code, 2, data)
                 self.assertIn('--platform', data['error'])
-        code, data, _ = self.run_cli('check-config', env={'CLAUDECODE': '1'})
+        code, data, _ = self.run_cli('check-config', env={'CLAUDECODE': '1', 'CODEX_HOME': str(self.home / '.codex')})
         self.assertEqual((code, data['platform']), (0, 'claude-code'))
 
     def test_installed_copy_infers_platform_and_doctor_runs(self):
@@ -426,8 +426,16 @@ class CliTests(unittest.TestCase):
         info = json.loads(manifest.read_text(encoding='utf-8'))
         info['files']['agents_dir'].pop('ct-reviewer.md')
         manifest.write_text(json.dumps(info), encoding='utf-8')
-        _, report, _ = self.run_cli('doctor', '--platform', 'claude-code')
+        agent.write_bytes(original + b'\nlocal edit omitted from manifest\n')
+        code, report, _ = self.run_cli('doctor', '--platform', 'claude-code',
+                                       env={'CLAUDE_CODE_SESSION_ID': 'doctor-session'})
+        self.assertEqual(code, 1, report)
+        self.assertEqual(report['manifest'], 'ok')
+        self.assertIs(report['healthy'], False)
+        self.assertTrue(any('agent' in problem for problem in report['problems']), report)
+        self.assertTrue(report['agents']['ct-reviewer']['present'])
         self.assertEqual(set(report['agents']['ct-reviewer']['guarantees'].values()), {'unverified'})
+        self.assertEqual(set(report['external_workers']), {'agy', 'codex'})
 
     def test_retired_controls_explain_host_skill_and_preserve_legacy_data(self):
         self.state.parent.mkdir(parents=True)

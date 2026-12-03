@@ -148,6 +148,17 @@ class InstallTests(unittest.TestCase):
             self.skipTest('neither junction nor symlink available')
         self.addCleanup(lambda: os.path.lexists(link) and os.unlink(link))
 
+    def preview_without_opening_manifest(self, manifest, target):
+        plan = self.plan()
+        open_path = Path.open
+
+        def guard(path, *args, **kwargs):
+            self.assertNotIn(path, (manifest, target), 'preview opened a linked manifest')
+            return open_path(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'open', autospec=True, side_effect=guard):
+            return ct_install.apply_plan(plan, dry_run=True)
+
     # tests ---------------------------------------------------------------
     def test_dry_run_changes_nothing(self):
         for name in ct_platform.PLATFORMS:
@@ -336,6 +347,40 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(snapshot(outside), before)
         self.assertFalse(self.paths()['skill_dir'].exists())
         self.assertFalse(self.paths()['state_file'].parent.exists())
+
+    def test_dry_run_reports_linked_skill_dir_and_uninstall_refuses_it(self):
+        skill = self.paths()['skill_dir']
+        skill.parent.mkdir(parents=True)
+        target = self.tmp / 'outside-skill'
+        target.mkdir()
+        manifest = target / 'install-manifest.json'
+        contents = b'invalid manifest behind linked skill directory'
+        manifest.write_bytes(contents)
+        self.make_link(skill, target)
+
+        report = self.preview_without_opening_manifest(skill / manifest.name, manifest)
+        self.assertIn(skill.as_posix(), report['conflicts']['linked'])
+        self.assertNotIn((skill / manifest.name).as_posix(), report['would_write'])
+        with self.assertRaises(LinkedPathError):
+            self.uninstall(dry_run=True)
+        self.assertEqual(manifest.read_bytes(), contents)
+
+    def test_install_dry_run_reports_linked_manifest_without_opening_it(self):
+        skill = self.paths()['skill_dir']
+        skill.mkdir(parents=True)
+        target = self.tmp / 'outside-manifest.json'
+        contents = b'invalid manifest behind symlink'
+        target.write_bytes(contents)
+        manifest = skill / 'install-manifest.json'
+        try:
+            manifest.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest('file symlinks unavailable')
+
+        report = self.preview_without_opening_manifest(manifest, target)
+        self.assertIn(manifest.as_posix(), report['conflicts']['linked'])
+        self.assertNotIn(manifest.as_posix(), report['would_write'])
+        self.assertEqual(target.read_bytes(), contents)
 
     def test_links_at_or_above_config_root_allowed(self):
         real = self.tmp / 'real claude'

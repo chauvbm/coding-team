@@ -184,6 +184,7 @@ def _launches_worker(command, depth=0):
 
 
 _NESTED_ITEMS = {'collab_tool_call', 'spawn_agent', 'subagent', 'agent_spawn'}
+_UNTRUSTED_RESPONSE_LIMIT = 1024 * 1024
 _KEEP_EVENT_TYPES = frozenset({'thread.started', 'turn.completed', 'turn.failed', 'error'})
 _ITEM_EVENT_TYPES = frozenset({'item.completed', 'item.started', 'item.updated'})
 
@@ -215,15 +216,46 @@ def _executable_ok(candidate, workspace):
     return resolved
 
 
+def _codex_sandbox_bin(env):
+    configured = env.get('CODEX_HOME')
+    if not isinstance(configured, str):
+        return None
+    configured = configured.strip().strip('"')
+    if not configured or not Path(configured).is_absolute():
+        return None
+    try:
+        return str((Path(configured) / '.sandbox-bin').resolve()).casefold()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _is_sandbox_stub(directory, sandbox_bin=None):
+    path = Path(directory)
+    parts = [part.casefold() for part in path.parts]
+    if any(part == '.sandbox-bin' and '.codex' in parts[:index] for index, part in enumerate(parts)):
+        return True
+    if sandbox_bin is not None:
+        try:
+            if str(path.resolve()).casefold() == sandbox_bin:
+                return True
+        except (OSError, RuntimeError):
+            pass
+    return False
+
+
 def find_executable(workspace, env, home):
     """A real codex executable on PATH, else the newest complete Codex app bundle."""
     workspace = Path(workspace).resolve(strict=True)
+    sandbox_bin = _codex_sandbox_bin(env)
     name = 'codex.exe' if os.name == 'nt' else 'codex'
     for value in env.get('PATH', '').split(os.pathsep):
         value = value.strip().strip('"')
         if value and Path(value).is_absolute():
-            found = _executable_ok(Path(value) / name, workspace)
-            if found is not None:
+            directory = Path(value)
+            if _is_sandbox_stub(directory, sandbox_bin):
+                continue
+            found = _executable_ok(directory / name, workspace)
+            if found is not None and not _is_sandbox_stub(found.parent, sandbox_bin):
                 return found
     local = env.get('LOCALAPPDATA')
     if os.name == 'nt' and local and Path(local).is_absolute():
@@ -420,22 +452,30 @@ def decode(capture, *, workspace, model, conversation_id):
         if kinds[-1] != terminals[0]:
             return failed('INVALID_OUTPUT')
         response = None
+        violation = None
         for event in events[1:-1]:
             item = event.get('item')
             if event['type'].startswith('item.'):
                 if not isinstance(item, dict):
                     return failed('INVALID_OUTPUT')
-                if _nested(item):
-                    return failed('NESTED_EXECUTION')
-                command = item.get('command')
-                if (item.get('type') == 'command_execution' and isinstance(command, str)
-                        and _PROTECTED_READ.search(command)):
-                    return failed('PROTECTED_READ')
+                if violation is None:
+                    if _nested(item):
+                        violation = 'NESTED_EXECUTION'
+                    else:
+                        command = item.get('command')
+                        if (item.get('type') == 'command_execution' and isinstance(command, str)
+                                and _PROTECTED_READ.search(command)):
+                            violation = 'PROTECTED_READ'
                 if event['type'] == 'item.completed' and item.get('type') == 'agent_message':
                     text = item.get('text')
                     if not isinstance(text, str):
                         return failed('INVALID_OUTPUT')
                     response = text
+        if violation is not None:
+            if isinstance(response, str) and response.strip():
+                result['response'] = response[:_UNTRUSTED_RESPONSE_LIMIT]
+            result['response_untrusted'] = True
+            return failed(violation)
         if terminals[0] != 'turn.completed' or capture.returncode != 0:
             return failed('CLI_FAILED')
         if not response or not response.strip():

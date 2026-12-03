@@ -341,11 +341,7 @@ def _journal_guard(paths):
 def _assess(plan):
     paths = plan.paths
     skill_dir = Path(paths['skill_dir'])
-    manifest = _load_manifest(skill_dir)
-    if manifest:
-        _check_identity(manifest, plan.platform, plan.scope, skill_dir)
-        _check_native_binding(manifest, paths)
-    known = manifest['files'] if manifest else {}
+    manifest_path = skill_dir / MANIFEST_NAME
     r = {'targets': [], 'written': [], 'unchanged': [], 'removed_stale': [], 'kept_modified_stale': [],
          'modified_overwritten': [], 'replaced_unmanaged': [], 'rules_change': {'rules_removed': False},
          'conflicts': {'unmanaged': [], 'modified': [], 'linked': []}}
@@ -354,6 +350,13 @@ def _assess(plan):
         found = _linked([path], paths)
         r['conflicts']['linked'] += found
         return bool(found)
+
+    manifest_linked = any((linked(skill_dir), linked(manifest_path)))
+    manifest = None if manifest_linked else _load_manifest(skill_dir)
+    if manifest:
+        _check_identity(manifest, plan.platform, plan.scope, skill_dir)
+        _check_native_binding(manifest, paths)
+    known = manifest['files'] if manifest else {}
 
     new_files = {label: {} for label in ROOT_LABELS}
     for label, rel, data in plan.files:
@@ -414,7 +417,7 @@ def _assess(plan):
                'rules_file_created': False, 'created_dirs': sorted(created_dirs)}
     if paths['platform'] == 'codex':
         content.update(_native_binding(paths))
-    if r['targets'] or content != manifest:
+    if not manifest_linked and (r['targets'] or content != manifest):
         content['installed_at'] = _now()
         old = _read(manifest_path)
         r['targets'].append(_Target(manifest_path, _json_bytes(content), old,
@@ -610,7 +613,7 @@ def _transaction(paths, operation, platform, scope, targets, created_dirs, clean
 def _infra_paths(paths, *, rules=False):
     """Native installer paths requiring link validation before access."""
     items = [paths['lock_file'], lock_path(paths['lock_file']), paths['journal_file'],
-             paths['backup_root'], Path(paths['skill_dir']) / MANIFEST_NAME]
+             paths['backup_root'], paths['skill_dir'], Path(paths['skill_dir']) / MANIFEST_NAME]
     if paths['platform'] in EXTERNAL_WORKER_LEADERS:
         items.append(lock_path(paths['state_file']))
     if rules and paths['global_rules_file'] is not None:
@@ -749,8 +752,7 @@ def recover(cfg, *, scope, env, home, project_dir=None) -> dict:
 def uninstall(cfg, *, scope, env, home, project_dir=None, dry_run=False, remove_modified=False) -> dict:
     paths = _resolve_paths(cfg, scope, env, home, project_dir)
     skill_dir = Path(paths['skill_dir'])
-    if not dry_run:
-        _check_links(_infra_paths(paths), paths)
+    _check_links(_infra_paths(paths), paths)
     with nullcontext() if dry_run else _component_lock(paths):
         if not dry_run:
             _check_links(_infra_paths(paths), paths)

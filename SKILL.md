@@ -20,7 +20,7 @@ Each phase of a task has one primary orchestrator. Apply top to bottom, first ma
 | 3 | Several interface contracts, schemas or APIs change | prefer coding-team |
 | 4 | Several independent problems to investigate | DPA (investigation only), then re-route |
 | 5 | Plan exists, scope clear, sequential review suffices | SDD |
-| 6 | Small, low-impact (L0 or bounded L1) | Leader directly |
+| 6 | Small, low-impact (L0 or bounded L1) | No coding-team claim (Leader implements L0; L1 delegates implementation) |
 
 File count alone is never the criterion. Without Superpowers in the session, rows 4-5 go to coding-team AUTO. To apply the table to classified facts, run `python <skill dir>/scripts/coding_team.py orchestrator route --input FACTS.json`. Routing is ADVISORY: say the choice in one line and report it in the final answer or ledger. When coding-team takes a task, run `orchestrator status`, then `orchestrator claim`; keep the returned token in context only.
 
@@ -29,7 +29,7 @@ File count alone is never the criterion. Without Superpowers in the session, row
 | Level | Meaning | Action |
 | --- | --- | --- |
 | **L0** | Routine explanation, obvious reversible local edit | Leader works directly; no team, plan or ledger. |
-| **L1** | Bounded bug or feature | With an enabled CLI worker, delegate the implementation and keep coordination and acceptance; otherwise Leader works directly with a checklist. coding-team only on user request. |
+| **L1** | Bounded bug or feature | Delegate implementation to an enabled Agy worker, otherwise to a native `ct-developer` subagent, with a checklist; keep coordination and acceptance. Leader implements only in SOLO mode. Claim coding-team on user request or when the routing table selects coding-team (for example, a plan exists -> SDD/coding-team per rows 4-5); row 6 covers unmatched L1 without a claim. |
 | **L2** | Cross-module work, unclear root cause, interface risk | Concise plan; delegate useful investigation, implementation or review. Read [workflow](references/workflow.md). |
 | **L3** | Meaningful security, integrity, production or irreversible consequences | Independent review before the affected operation, a `ct-security` report, validation and recovery. Read workflow and [quality guidance](references/quality-safety.md). |
 
@@ -58,7 +58,7 @@ Choose the role and work item first. The Leader spends its own model on coordina
 - Implementation, from L1 up, goes to an enabled Agy worker by default.
 - Writing and running tests, diagnosis that needs reproduction and review that runs checks go to an enabled CLI worker that can run commands in its sandbox.
 - Independent review uses a different executor or model family from the author. Prefer a CLI worker that runs checks in a read-only sandbox. Otherwise follow the [review fallback](references/cli-workers.md#executor-priorities): a fresh turn on a different family, then a native subagent.
-- The Leader implements only L0 work itself.
+- The Leader implements only L0 work itself (or in SOLO mode); L1+ implementation without an enabled Agy worker goes to a native `ct-developer` subagent.
 
 Before each CLI turn, inspect current models and select an eligible one. The runtime refuses a model that is not the latest version of an allowed vendor and family ([worker model policy](references/worker-model-policy.json)). Choose effort by difficulty and raise the model or effort after a failed repair.
 

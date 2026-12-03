@@ -308,13 +308,17 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
         problems.append('an install/uninstall did not finish; run `install --recover`')
     if not all(agent['present'] for agent in agents.values()):
         problems.append('agent files are missing')
+    if (report['manifest'] == 'ok'
+            and any(agent['present'] and 'unverified' in agent['guarantees'].values()
+                    for agent in agents.values())):
+        problems.append('agent files do not match the expected render')
     if report['rules_block'] == 'present':
         problems.append('legacy global rules block is present; run a user-scope install to remove it')
     if report['rules_block'] == 'invalid':
         problems.append('legacy global rules file could not be inspected safely')
     report['problems'] = problems
     report['healthy'] = not problems
-    if cfg['platform'] == 'codex':
+    if ct_cli_workers.providers_for(cfg['platform']):
         report['external_workers'] = _external_status(cfg, env, home)
     return report
 

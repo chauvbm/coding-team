@@ -1,6 +1,6 @@
 # Optional persistent task ledger
 
-Use `scripts/task_ledger.py` for long, resumed, parallel or gated tasks when a prose ledger is too easy to lose. Simple tasks may keep concise prose. This helper stores and checks records; it does not dispatch agents, schedule work, inspect source or run tests. Numeric allowances come from [governance-defaults.json](governance-defaults.json), never a second set of constants.
+Use `<skill dir>/scripts/task_ledger.py` for long, resumed, parallel or gated tasks when a prose ledger is too easy to lose. Simple tasks may keep concise prose. This helper stores and checks records; it does not dispatch agents, schedule work, inspect source or run tests. Numeric allowances come from [governance-defaults.json](governance-defaults.json), never a second set of constants; the revision cap is level-based: L2/L3 allow `2 * revision_cycles[level]` across the task's Spec and Plan (covering both artifacts in one counter) and L0/L1 allow `1 * revision_cycles[level]`, since the ledger does not track artifacts separately.
 
 Ledger roles are logical gate responsibilities and keep their names: `Architect` = `ct-architect`, `Developer` = `ct-developer`, `QA` = `ct-reviewer` (or `ct-reviewer-verify`; both plan `QA` and `FinalQA` review entries come from this role). `ct-researcher`, `ct-test-engineer` and `ct-security` have no ledger role; at L3 the `ct-security` report is a Gate 2 condition checked by QA (see [quality guidance](quality-safety.md)). The ledger format is unchanged. Orchestrator ownership lives in `.coding-team/orchestration.json`, separate from the ledger ([orchestration](orchestration.md)).
 
@@ -9,10 +9,10 @@ Keep real task ledgers outside the public working tree, or under a deliberately 
 ## Commands and results
 
 ```powershell
-python scripts/task_ledger.py init --ledger .task/ledger.json --input baseline.json --reason "record task baseline"
-python scripts/task_ledger.py update --ledger .task/ledger.json --input candidate.json --expected-revision 0 --reason "record independent review"
-python scripts/task_ledger.py check --ledger .task/ledger.json
-python scripts/task_ledger.py check --ledger .task/ledger.json --stage gate
+python <skill dir>/scripts/task_ledger.py init --ledger .task/ledger.json --input baseline.json --reason "record task baseline"
+python <skill dir>/scripts/task_ledger.py update --ledger .task/ledger.json --input candidate.json --expected-revision 0 --reason "record independent review"
+python <skill dir>/scripts/task_ledger.py check --ledger .task/ledger.json
+python <skill dir>/scripts/task_ledger.py check --ledger .task/ledger.json --stage gate
 ```
 
 `init` accepts a document without `revision` or `audit`. It refuses any existing ledger, including a corrupt one. For `update`, read the current document, preserve its helper-managed revision and audit unchanged, edit the intended fields and supply that document as the candidate. The expected revision prevents a stale writer from overwriting another update. The helper increments it and appends the audit event while holding the OS lock.
@@ -52,7 +52,7 @@ Callers cannot supply or reuse a `freshness` field on a new review, and existing
 Generic `update` cannot change STOP_HOLD or PAUSED to another operating state, including changing STOP_HOLD to PAUSED. Record changed conditions and the existing human authority with a dedicated transaction:
 
 ```text
-python scripts/task_ledger.py resume --ledger .task/ledger.json --input resume.json --expected-revision N --reason "record verified conditions for resuming"
+python <skill dir>/scripts/task_ledger.py resume --ledger .task/ledger.json --input resume.json --expected-revision N --reason "record verified conditions for resuming"
 ```
 
 ```json
@@ -76,7 +76,7 @@ The transaction changes only the operating state to ACTIVE, increments the revis
 The earlier distinct-identity release rejected pre-existing gated ledgers whose core representatives shared an identity, preventing ordinary resume. Such structurally valid records can now be read and checked as HOLD; new `init` still refuses duplicate assignments. Normal updates cannot erase their responsibilities. Use the explicit narrow migration:
 
 ```text
-python scripts/task_ledger.py repair-responsibilities --ledger .task/ledger.json --input corrected-reviewers.json --expected-revision N --reason "correct legacy duplicate assignments" --backup .task/ledger-before-repair.json
+python <skill dir>/scripts/task_ledger.py repair-responsibilities --ledger .task/ledger.json --input corrected-reviewers.json --expected-revision N --reason "correct legacy duplicate assignments" --backup .task/ledger-before-repair.json
 ```
 
 The input contains only `spec`, `plan`, `snapshot`, and `required_reviews`. Supply a fresh version/snapshot and the same role/scope responsibilities, correcting reviewer identities while retaining other assignment metadata. This command applies only when the old gated baseline has duplicate core identities and the new assignments are distinct. Other baseline fields, authority, counters, findings, reviews, transfers and old audit entries are retained. New current approvals are required; historical approvals are not copied. Effective transfer collisions can still keep the repaired record HOLD.
@@ -96,10 +96,10 @@ An independent policy, including the legacy missing-field default, cannot be dow
 Prefer these commands for routine records. Each reads the current ledger under its OS lock, applies only the requested change, and uses the same schema, transition, readiness and atomic-write checks as `update`. The caller supplies no audit or full candidate document. Every command requires `--expected-revision` and `--reason`; use the returned `revision` for the next operation. A stale revision is rejected without changing the file. The following commands are alternatives; replace `N` with the actual integer revision, not a shell variable.
 
 ```text
-python scripts/task_ledger.py record-review --ledger .task/ledger.json --input review.json --expected-revision N --reason "record current QA evidence"
-python scripts/task_ledger.py add-issue --ledger .task/ledger.json --input issue.json --expected-revision N --reason "record reproduced defect"
-python scripts/task_ledger.py update-issue --ledger .task/ledger.json --input issue-change.json --expected-revision N --reason "record reassessment"
-python scripts/task_ledger.py consume-budget --ledger .task/ledger.json --counter repairs --phase reserve --expected-revision N --reason "reserve next repair batch"
+python <skill dir>/scripts/task_ledger.py record-review --ledger .task/ledger.json --input review.json --expected-revision N --reason "record current QA evidence"
+python <skill dir>/scripts/task_ledger.py add-issue --ledger .task/ledger.json --input issue.json --expected-revision N --reason "record reproduced defect"
+python <skill dir>/scripts/task_ledger.py update-issue --ledger .task/ledger.json --input issue-change.json --expected-revision N --reason "record reassessment"
+python <skill dir>/scripts/task_ledger.py consume-budget --ledger .task/ledger.json --counter repairs --phase reserve --expected-revision N --reason "reserve next repair batch"
 ```
 
 - `record-review` appends one complete review object using the schema below; IDs remain unique and past verdicts cannot be edited. Optional `verified_at` is accepted. Versions are explicit, never silently filled from the current baseline: a stale approval saves as historical evidence but cannot satisfy readiness.

@@ -131,17 +131,40 @@ def new_job_identity():
         return None
     import ct_cli_windows_job as windows
     try:
-        return {'name': windows.new_job_name(), 'session_id': windows.current_session_id()}
+        identity = {
+            'name': windows.new_job_name(),
+            'session_id': windows.current_session_id(),
+        }
+        boot = windows.boot_id()
+        if type(boot) is int and boot >= 0:
+            identity['boot_id'] = boot
+        return identity
     except (windows.JobError, OSError):
         raise ProcessError('JOB_SESSION_UNAVAILABLE', stopped=True) from None
 
 
-def _job_name_in_session(identity, windows):
-    if not isinstance(identity, dict) or set(identity) != {'name', 'session_id'}:
+def _parse_job_identity(identity):
+    if not isinstance(identity, dict):
+        return None
+    keys = set(identity)
+    if keys not in ({'name', 'session_id'}, {'name', 'session_id', 'boot_id'}, {'name', 'session_id', 'boot'}):
         return None
     name, session_id = identity['name'], identity['session_id']
     if (not isinstance(name, str) or not _JOB_NAME.fullmatch(name)
-            or type(session_id) is not int or session_id != windows.current_session_id()):
+            or type(session_id) is not int or session_id < 0):
+        return None
+    boot_id = identity.get('boot_id')
+    if 'boot_id' in identity and (type(boot_id) is not int or boot_id < 0):
+        return None
+    return name, session_id, boot_id
+
+
+def _job_name_in_session(identity, windows):
+    parsed = _parse_job_identity(identity)
+    if parsed is None:
+        return None
+    name, session_id, _ = parsed
+    if session_id != windows.current_session_id():
         return None
     return name
 
@@ -152,8 +175,18 @@ def job_is_stopped(identity):
         return False
     import ct_cli_windows_job as windows
     try:
-        name = _job_name_in_session(identity, windows)
-        return name is not None and windows.query_job_stopped(name)
+        parsed = _parse_job_identity(identity)
+        if parsed is None:
+            return False
+        name, session_id, boot_id = parsed
+        if session_id == windows.current_session_id():
+            return windows.query_job_stopped(name)  # a missing Job counts as stopped
+        # The Job lives in another session's namespace: it ended with a reboot or that session's logoff.
+        if type(boot_id) is int:
+            current_boot = windows.boot_id()
+            if type(current_boot) is int and current_boot != boot_id:
+                return True
+        return not windows.session_exists(session_id)
     except (windows.JobError, OSError):
         return False
 

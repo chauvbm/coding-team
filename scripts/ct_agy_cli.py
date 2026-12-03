@@ -25,7 +25,13 @@ _PROTECTED_READS = ('.agents', '.aws', '.claude', '.codex', '.config/gcloud', '.
 
 
 _SEARCH_TOOL = 'mcp(agy-fast_fast/*)'
+_UNTRUSTED_RESPONSE_LIMIT = 1024 * 1024
 _KEEP_EVENT_KINDS = frozenset({'init', 'result'})
+
+
+def _read_only_allow(rule):
+    return (rule == _SEARCH_TOOL
+            or (rule.startswith('read_file(') and rule.endswith(')') and len(rule) > len('read_file()')))
 
 
 def _keep_event(event):
@@ -260,6 +266,8 @@ def _settings(home, can_write, can_shell=False):
             raise AdapterError('PERMISSIONS_UNVERIFIED') from None
     denies = list(permissions.get('deny', []))
     allows = list(permissions.get('allow', []))
+    if not can_write:
+        allows = [rule for rule in allows if _read_only_allow(rule)]
     # agy's built-in read-only search. Other MCP tools need a confirmation print mode refuses.
     if _SEARCH_TOOL not in allows:
         allows.append(_SEARCH_TOOL)
@@ -381,6 +389,11 @@ def decode(capture, *, workspace, model, conversation_id):
             return failed('MODEL_MISMATCH')
         issue, tool_issues = _tool_issue(events[1:-1])
         if issue:
+            if issue == 'NESTED_EXECUTION':
+                response = terminal.get('response')
+                if isinstance(response, str) and response.strip():
+                    result['response'] = response[:_UNTRUSTED_RESPONSE_LIMIT]
+                result['response_untrusted'] = True
             return failed(issue)
         if capture.returncode != 0:
             return failed('CLI_FAILED')

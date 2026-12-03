@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 
 POLICY_FILE = Path('references') / 'worker-model-policy.json'
+REQUIRED_PROVIDERS = ('agy', 'codex')
 _EFFORT = r'(?:-(?:minimal|low|medium|high|xhigh|max|ultra))?'
 _VERSION = r'(\d+(?:\.\d+)?)'
 _PATTERNS = (
@@ -51,14 +52,17 @@ def load_policy(source_root):
     except (OSError, UnicodeError, json.JSONDecodeError):
         raise ValueError('worker model policy unavailable') from None
     if (not isinstance(data, dict) or set(data) != {'schema_version', 'providers'}
-            or data['schema_version'] != 1 or not isinstance(data['providers'], dict)):
+            or type(data['schema_version']) is not int or data['schema_version'] != 1
+            or not isinstance(data['providers'], dict)):
         raise ValueError('invalid worker model policy')
     policy = {}
     for provider, rule in data['providers'].items():
-        if not isinstance(rule, dict) or not set(rule) <= {'vendors', 'families'} or 'vendors' not in rule:
+        if not isinstance(rule, dict) or set(rule) != {'vendors', 'families'}:
             raise ValueError('invalid worker model policy')
         policy[provider] = {'vendors': _names(rule['vendors'], nullable=False),
-                            'families': _names(rule.get('families'), nullable=True)}
+                            'families': _names(rule['families'], nullable=provider != 'codex')}
+    if not set(REQUIRED_PROVIDERS) <= set(policy):
+        raise ValueError('invalid worker model policy')
     return policy
 
 

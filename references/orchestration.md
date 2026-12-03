@@ -17,11 +17,11 @@ Apply top to bottom and stop at the first match. An explicit user choice of orch
 | 3 | The change spans several interface contracts, data schemas or APIs between modules | prefer coding-team |
 | 4 | Several independent problems need investigation | dispatching-parallel-agents (DPA), investigation only; then a handoff point and a fresh pass over this table to pick the implementer |
 | 5 | A plan exists, scope is clear and sequential review after each task is enough | subagent-driven-development (SDD) |
-| 6 | A small, low-impact task (L0 or bounded L1) | Leader works directly and may use technique skills |
+| 6 | A small, low-impact task (L0 or bounded L1) | No coding-team orchestration claim (`leader-direct` in `route`; Leader implements L0, L1 delegates implementation) |
 
-An L2 task that matches no earlier condition goes to coding-team (an unmatched L0/L1 task stays with the Leader, row 6). File count alone is never the criterion. Renaming one symbol across 10 files can still be row 6; fixing authentication in 2 files is still row 1.
+An L2 task that matches no earlier condition goes to coding-team (an unmatched L0/L1 task takes row 6 without a coding-team orchestration claim). File count alone is never the criterion. Renaming one symbol across 10 files can still be row 6; fixing authentication in 2 files is still row 1.
 
-Without Superpowers available in the session, rows 4 and 5 go to coding-team AUTO. The existing modes (AUTO, SOLO, PLAN_ONLY, REVIEW_ONLY, FULL_TEAM, STRICT_MODEL, USER_APPROVAL_REQUIRED) keep their meaning when coding-team orchestrates. AUTO no longer takes L1 by itself: L1 belongs to the Leader working directly unless the user asks for coding-team.
+Without Superpowers available in the session, rows 4 and 5 go to coding-team AUTO. The existing modes (AUTO, SOLO, PLAN_ONLY, REVIEW_ONLY, FULL_TEAM, STRICT_MODEL, USER_APPROVAL_REQUIRED) keep their meaning when coding-team orchestrates. AUTO no longer claims unmatched L1 by itself: an L1 task claims coding-team on user request or when an earlier routing-table row selects coding-team (for example, a plan exists -> SDD with Superpowers or coding-team without it, per rows 4-5); row 6 covers unmatched L1 without a coding-team claim (`leader-direct`). That row-6 choice only omits coding-team orchestration: L1 implementation still goes to an enabled Agy worker or otherwise a native `ct-developer` subagent (the Leader implements only L0 or in SOLO mode) and may use technique skills.
 
 ### Deterministic `route`
 

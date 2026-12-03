@@ -137,6 +137,7 @@ class PlatformConfigTests(unittest.TestCase):
     def test_detect_platform(self):
         self.assertEqual(ct_platform.detect_platform({'CLAUDECODE': '1'}), 'claude-code')
         self.assertEqual(ct_platform.detect_platform({'CODEX_THREAD_ID': 't'}), 'codex')
+        self.assertIsNone(ct_platform.detect_platform({'CODEX_HOME': str(self.home / '.codex')}))
         self.assertIsNone(ct_platform.detect_platform({}))
         self.assertIsNone(ct_platform.detect_platform({'CLAUDECODE': '1', 'CODEX_THREAD_ID': 't'}))
         self.assertIsNone(ct_platform.detect_platform({'CLAUDECODE': ''}))
@@ -153,6 +154,16 @@ class PlatformConfigTests(unittest.TestCase):
             ct_platform.resolve_tier(data, 'ct-architect', 'huge')
         with self.assertRaises(ValueError):
             ct_platform.resolve_tier(data, 'ct-unknown')
+
+    def test_shipped_codex_worker_tiers_use_sol_with_tier_specific_effort(self):
+        data = cfg('codex')
+        for role, tier, effort in (('ct-architect', 'strong', 'high'),
+                                   ('ct-developer', 'standard', 'medium'),
+                                   ('ct-researcher', 'light', 'low')):
+            with self.subTest(tier=tier):
+                self.assertEqual(ct_platform.resolve_tier(data, role),
+                                 {'tier': tier, 'model': 'gpt-6.2-sol', 'effort': effort})
+        self.assertNotIn('CODEX_HOME', data['detect_env'])
 
     def test_chat_id_from_env(self):
         data = cfg()

@@ -6,6 +6,7 @@ enter the coordination database. A stopped tree and a Leader ack are separate.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import wraps
 import hashlib
 import json
@@ -41,6 +42,8 @@ _RUN_KEYS = {'run_id', 'work_item_id', 'variant', 'prompt', 'model', 'effort', '
              'write_paths', 'test_paths', 'check_outputs', 'resume_run_id', 'timeout_seconds'}
 _REQUIRED = {'run_id', 'work_item_id', 'variant', 'prompt', 'model', 'read_paths', 'write_paths'}
 _SCOPE_FIELDS = ('read_paths', 'write_paths', 'test_paths', 'check_outputs')
+_WRITE_CAPS = ('write:assigned', 'write:tests')
+_UNTRUSTED_RESPONSE_LIMIT = 1024 * 1024
 _STATE_FAILURES = (StateError, sqlite3.Error, OSError, ct_storage.LinkedPathError, json.JSONDecodeError)
 
 
@@ -186,6 +189,174 @@ def _workspace_key(path):
     return os.path.normcase(str(path.resolve())).replace('\\', '/')
 
 
+def _admission_lock_base(home):
+    base = (Path(home) / '.coding-team' / 'workspace-admission').absolute()
+    ct_storage.reject_links(ct_storage.lock_path(base), Path(base.anchor))
+    return base
+
+
+def _workspaces_overlap(left, right):
+    return (left == right
+            or right.startswith(left.rstrip('/\\') + '/')
+            or left.startswith(right.rstrip('/\\') + '/'))
+
+
+class _LeaseRegistry:
+    def __init__(self, home):
+        self.path = (Path(home) / '.coding-team' / 'workspace-leases.sqlite3').absolute()
+
+    @contextmanager
+    def transaction(self, *, create=True):
+        ct_storage.reject_links(self.path, Path(self.path.anchor))
+        if not create and not self.path.exists():
+            yield None
+            return
+        if create:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            ct_storage.reject_links(self.path, Path(self.path.anchor))
+        connection = sqlite3.connect(self.path if create else self.path.as_uri() + '?mode=ro',
+                                     uri=not create, timeout=5, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        try:
+            if create:
+                connection.execute('PRAGMA synchronous=FULL')
+                connection.execute('BEGIN IMMEDIATE')
+                version = connection.execute('PRAGMA user_version').fetchone()[0]
+                if version not in (0, 1):
+                    raise StateError('STATE_SCHEMA_UNSUPPORTED')
+                connection.execute('''CREATE TABLE IF NOT EXISTS leases (
+                    run_id TEXT NOT NULL, platform TEXT NOT NULL,
+                    workspace TEXT NOT NULL, store_path TEXT NOT NULL,
+                    PRIMARY KEY(platform, run_id))''')
+                connection.execute('PRAGMA user_version=1')
+            else:
+                if connection.execute('PRAGMA user_version').fetchone()[0] != 1:
+                    raise StateError('STATE_SCHEMA_UNSUPPORTED')
+                connection.execute('BEGIN')
+            yield connection
+            connection.commit()
+        except BaseException:
+            if connection.in_transaction:
+                try:
+                    connection.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            connection.close()
+
+    def delete(self, platform, run_id, store_path):
+        """Remove only this store's row: another profile may reuse the run ID."""
+        try:
+            ct_storage.reject_links(self.path, Path(self.path.anchor))
+            if not self.path.exists():
+                return
+            connection = sqlite3.connect(self.path.as_uri() + '?mode=rw', uri=True, timeout=5,
+                                         isolation_level=None)
+            try:
+                connection.execute('PRAGMA synchronous=FULL')
+                connection.execute('BEGIN IMMEDIATE')
+                if connection.execute('PRAGMA user_version').fetchone()[0] != 1:
+                    connection.rollback()
+                    return
+                connection.execute('DELETE FROM leases WHERE platform=? AND run_id=? AND store_path=?',
+                                   (platform, run_id, os.path.abspath(store_path)))
+                connection.commit()
+            except BaseException:
+                if connection.in_transaction:
+                    try:
+                        connection.rollback()
+                    except sqlite3.Error:
+                        pass
+                raise
+            finally:
+                connection.close()
+        except _STATE_FAILURES:
+            pass
+
+
+def _inspect_lease(store_path, run_id):
+    """Return 'STALE', 'ACTIVE', or 'UNVERIFIABLE' for a recorded lease row."""
+    if not isinstance(store_path, str) or not store_path or not isinstance(run_id, str) or not run_id:
+        return 'UNVERIFIABLE'
+    path = Path(store_path)
+    if not path.is_absolute():
+        return 'UNVERIFIABLE'
+    path = Path(os.path.abspath(path))
+    try:
+        ct_storage.reject_links(path, Path(path.anchor))
+        if not path.exists():
+            return 'STALE'
+        connection = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5,
+                                     isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        try:
+            if connection.execute('PRAGMA user_version').fetchone()[0] != 1:
+                return 'UNVERIFIABLE'
+            connection.execute('BEGIN')
+            row = connection.execute('SELECT state FROM runs WHERE run_id=?', (run_id,)).fetchone()
+            connection.commit()
+        except BaseException:
+            if connection.in_transaction:
+                try:
+                    connection.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            connection.close()
+    except (*_STATE_FAILURES, ValueError):
+        return 'UNVERIFIABLE'
+    if row is None or row['state'] in ('ACKNOWLEDGED', 'NOT_STARTED'):
+        return 'STALE'
+    return 'ACTIVE'
+
+
+def _check_and_prune_leases(connection, workspace_key):
+    busy = False
+    rows = [dict(row) for row in connection.execute(
+        'SELECT run_id, platform, workspace, store_path FROM leases')]
+    for row in rows:
+        workspace = row['workspace']
+        if not isinstance(workspace, str) or not workspace:
+            busy = True
+            continue
+        if not _workspaces_overlap(workspace_key, workspace):
+            continue
+        if _inspect_lease(row['store_path'], row['run_id']) == 'STALE':
+            connection.execute('DELETE FROM leases WHERE platform=? AND run_id=?',
+                               (row['platform'], row['run_id']))
+        else:
+            busy = True
+    return busy
+
+
+def _registry_busy(home, workspace_key, *, own_store_path):
+    own_key = os.path.normcase(os.path.abspath(own_store_path))
+    registry = _LeaseRegistry(home)
+    try:
+        with registry.transaction(create=False) as connection:
+            if connection is None:
+                return False
+            rows = [dict(row) for row in connection.execute(
+                'SELECT run_id, platform, workspace, store_path FROM leases')]
+    except _STATE_FAILURES:
+        return True
+    for row in rows:
+        workspace = row['workspace']
+        if not isinstance(workspace, str) or not workspace:
+            return True
+        if not _workspaces_overlap(workspace_key, workspace):
+            continue
+        store_path = row['store_path']
+        if isinstance(store_path, str) and store_path and Path(store_path).is_absolute():
+            if os.path.normcase(os.path.abspath(store_path)) == own_key:
+                continue
+        if _inspect_lease(store_path, row['run_id']) != 'STALE':
+            return True
+    return False
+
+
 def _context(cfg, env, home, provider):
     adapter = adapter_for(cfg['platform'], provider)
     trusted = chat_id_from_env(cfg, env)
@@ -249,9 +420,12 @@ def status(cfg, env, home):
     for provider in providers_for(cfg['platform']):
         adapter, _, workspace, owner, store = _context(cfg, env, home, provider)
         with store.transaction(create=False) as connection:
+            own_busy = store.workspace_busy(connection, owner[2])
             result = dict(store.activation(connection, owner), active_runs=store.active_count(connection, owner),
-                          workspace_busy=store.workspace_busy(connection, owner[2]),
+                          workspace_busy=own_busy,
                           supported=True, workspace=str(workspace))
+        if not own_busy:
+            result['workspace_busy'] = _registry_busy(home, owner[2], own_store_path=store.path)
         try:
             adapter.find_executable(workspace, env, home)
             result['executable_found'] = True
@@ -321,38 +495,55 @@ def _assignment(raw, source_root):
         raise CliWorkerError('INVALID_ASSIGNMENT')
     writes, tests, outputs = payload['write_paths'], payload['test_paths'], payload['check_outputs']
     if 'write:assigned' in caps:
-        valid = bool(writes) and not outputs
+        valid = bool(writes) and set(outputs) <= set(writes)
     elif 'write:tests' in caps:
-        valid = bool(writes) and bool(tests) and set(writes) <= set(tests) and not outputs
+        valid = bool(writes) and bool(tests) and set(writes) <= set(tests) and set(outputs) <= set(tests)
     else:
-        valid = not writes and not tests and (not outputs or payload['variant'] == 'ct-reviewer-verify')
+        valid = not writes and not tests and not outputs and not payload.get('network')
     if not valid:
         raise CliWorkerError('INVALID_ASSIGNMENT')
     return payload, role, caps
 
 
-def _fingerprints(workspace, payload):
+def _fingerprints(workspace, payload, *, observe=False):
     inputs = {}
+    root = Path(workspace).resolve()
     may_create = set(payload['write_paths'] + payload['check_outputs'])
     for name in sorted(set(sum((payload[key] for key in ('read_paths', 'write_paths', 'test_paths', 'check_outputs')), []))):
         path = workspace / name
         try:
-            ct_storage.reject_links(path, workspace)
+            try:
+                ct_storage.reject_links(path, workspace)
+            except ct_storage.LinkedPathError:
+                if not observe:
+                    raise
+                inputs[name] = 'LINK'  # a worker replaced it with a link; report, never follow
+                continue
+            resolved = path.resolve()
+            try:
+                relative = resolved.relative_to(root)
+            except ValueError:
+                raise CliWorkerError('INVALID_ASSIGNMENT') from None
+            if any(part.casefold() == '.git' for part in relative.parts):
+                raise CliWorkerError('INVALID_ASSIGNMENT')
             if not path.exists():
-                if name not in may_create:
+                if not observe and name not in may_create:
                     raise CliWorkerError('INVALID_ASSIGNMENT')
                 inputs[name] = 'ABSENT'
                 continue
             if not path.is_file():
-                raise CliWorkerError('INVALID_ASSIGNMENT')
+                if not observe:
+                    raise CliWorkerError('INVALID_ASSIGNMENT')
+                inputs[name] = 'NOT_FILE'
+                continue
             digest = hashlib.sha256()
             with path.open('rb') as stream:
-                if name in may_create and os.fstat(stream.fileno()).st_nlink != 1:
+                if not observe and name in may_create and os.fstat(stream.fileno()).st_nlink != 1:
                     raise CliWorkerError('INVALID_ASSIGNMENT')
                 for chunk in iter(lambda: stream.read(1024 * 1024), b''):
                     digest.update(chunk)
             inputs[name] = digest.hexdigest()
-        except (OSError, ct_storage.LinkedPathError):
+        except (OSError, RuntimeError, ct_storage.LinkedPathError):
             raise CliWorkerError('INVALID_ASSIGNMENT') from None
     head = _git_output(workspace, '--verify', 'HEAD') if (workspace / '.git').exists() else None
     if head is not None and not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head):
@@ -402,12 +593,18 @@ def _checked_result(raw, payload, conversation):
     if effective is not None and (not isinstance(effective, str) or not _MODEL.fullmatch(effective)):
         raise ValueError('invalid effective model')
     response = raw.get('response')
-    if response is not None and (not isinstance(response, str) or len(response) > 4 * 1024 * 1024):
+    response_limit = 4 * 1024 * 1024 if result['status'] == 'SUCCESS' else _UNTRUSTED_RESPONSE_LIMIT
+    if response is not None and (not isinstance(response, str) or len(response) > response_limit):
         raise ValueError('invalid response')
     if result['status'] == 'SUCCESS' and (not response or not session):
         raise ValueError('missing success association')
     result.update(requested_model=payload['model'], effective_model=effective,
                   conversation_id=session, response=response)
+    if 'response_untrusted' in raw:
+        untrusted = raw['response_untrusted']
+        if type(untrusted) is not bool or (result['status'] == 'SUCCESS' and untrusted):
+            raise ValueError('invalid response_untrusted')
+        result['response_untrusted'] = untrusted
     issues = raw.get('tool_issues')
     if issues is not None:
         if (not isinstance(issues, dict) or set(issues) != {'denied', 'failed'}
@@ -442,7 +639,7 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
         if remaining == 0:
             raise CliWorkerError('MODEL_QUOTA_EXHAUSTED')
         baseline = _fingerprints(workspace, payload)
-        can_write = bool(payload['write_paths'] or payload['check_outputs'])
+        can_write = any(cap in caps for cap in _WRITE_CAPS) and bool(payload['write_paths'])
         extra = {key: payload[key] for key in ('effort', 'network') if key in payload}
         invocation = adapter.prepare(executable, workspace, env, home, prompt=_prompt(payload, role, caps),
                                      model=payload['model'], conversation_id=conversation,
@@ -463,19 +660,46 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
         with ct_storage.locked(store.run_lock(run_id)):
             try:
                 with ct_storage.locked(lock_base):
-                    with store.transaction() as connection:
-                        current = store.activation(connection, owner)
-                        if not current['enabled'] or current['epoch'] != initial['epoch']:
-                            raise CliWorkerError('ACTIVATION_CHANGED')
-                        if _resume(store, connection, owner, payload) != conversation:
-                            raise CliWorkerError('RESUME_SESSION_UNVERIFIED')
-                        if _fingerprints(workspace, payload) != baseline:
-                            raise CliWorkerError('BASELINE_CHANGED')
-                        store.reserve(connection, owner, payload, {'baseline': baseline,
-                                      'scope': {key: payload[key] for key in _SCOPE_FIELDS},
-                                      'exclusive': True, 'job_identity': job_identity})
-                        # Commit or connection close can fail after the row is durable.
-                        reservation_written = True
+                    shared_lock = _admission_lock_base(home)
+                    with ct_storage.locked(shared_lock, stop_at=Path(shared_lock.anchor)):
+                        with store.transaction() as connection:
+                            current = store.activation(connection, owner)
+                            if not current['enabled'] or current['epoch'] != initial['epoch']:
+                                raise CliWorkerError('ACTIVATION_CHANGED')
+                            if _resume(store, connection, owner, payload) != conversation:
+                                raise CliWorkerError('RESUME_SESSION_UNVERIFIED')
+                            if _fingerprints(workspace, payload) != baseline:
+                                raise CliWorkerError('BASELINE_CHANGED')
+                            if store.run(connection, run_id, parse_metadata=False) is not None:
+                                raise CliWorkerError('RUN_ID_USED')
+                            if store.workspace_busy(connection, owner[2]):
+                                raise CliWorkerError('WORKSPACE_BUSY')
+                            lease_error = None
+                            registry = _LeaseRegistry(home)
+                            with registry.transaction(create=True) as leases:
+                                if _check_and_prune_leases(leases, owner[2]):
+                                    lease_error = 'WORKSPACE_BUSY'
+                                else:
+                                    existing = leases.execute(
+                                        'SELECT store_path FROM leases WHERE platform=? AND run_id=?',
+                                        (owner[0], run_id)).fetchone()
+                                    if existing is not None:
+                                        if _inspect_lease(existing['store_path'], run_id) == 'STALE':
+                                            leases.execute('DELETE FROM leases WHERE platform=? AND run_id=?',
+                                                           (owner[0], run_id))
+                                        else:
+                                            lease_error = 'RUN_ID_USED'
+                                if lease_error is None:
+                                    store.reserve(connection, owner, payload, {'baseline': baseline,
+                                                  'scope': {key: payload[key] for key in _SCOPE_FIELDS},
+                                                  'exclusive': True, 'job_identity': job_identity})
+                                    leases.execute(
+                                        'INSERT INTO leases (run_id, platform, workspace, store_path) VALUES (?,?,?,?)',
+                                        (run_id, owner[0], owner[2], os.path.abspath(store.path)))
+                            if lease_error is not None:
+                                raise CliWorkerError(lease_error)
+                            # Commit or connection close can fail after the row is durable.
+                            reservation_written = True
                     # Reservation commits before child creation. Agy OFF uses the same lock.
                     try:
                         handle = process_start(invocation, job_identity=job_identity)
@@ -485,6 +709,8 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
                         reason = _adapter_failure(exc, 'PROCESS_START_FAILED')
                         with store.transaction() as connection:
                             store.finish(connection, run_id, stopped=stopped, reason=reason, not_started=not started)
+                        if not started:
+                            _LeaseRegistry(home).delete(owner[0], run_id, store.path)
                         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                             raise
                         return {'run_id': run_id, 'status': 'ERROR' if stopped or not started else 'UNKNOWN',
@@ -559,7 +785,7 @@ def _ack_metadata(raw):
     return scope, baseline, metadata.get('job_identity')
 
 
-def _ack(store, workspace, owner, payload):
+def _ack(home, store, workspace, owner, payload):
     if not isinstance(payload, dict) or set(payload) != {'run_id', 'evidence'} or not _identifier(payload.get('run_id')):
         raise CliWorkerError('INVALID_PAYLOAD')
     evidence = payload['evidence']
@@ -586,9 +812,10 @@ def _ack(store, workspace, owner, payload):
             scope, baseline, job_identity = _ack_metadata(row['metadata'])
             if not row['stopped'] and not job_is_stopped(job_identity):
                 raise CliWorkerError('TREE_NOT_STOPPED', requires_ack=True, run_id=run_id)
-            observed = _fingerprints(workspace, scope)
+            observed = _fingerprints(workspace, scope, observe=True)
             with store.transaction() as connection:
                 store.acknowledge(connection, run_id, evidence, observed)
+            _LeaseRegistry(home).delete(owner[0], run_id, store.path)
             return {'status': 'ACKNOWLEDGED', 'run_id': run_id, 'requires_ack': False,
                     'baseline': baseline, 'observed': observed}
     except CliWorkerError as exc:
@@ -607,7 +834,7 @@ def _ack(store, workspace, owner, payload):
 def execute(cfg, env, home, provider, operation, payload, source_root):
     adapter, lock_base, workspace, owner, store = _context(cfg, env, home, provider)
     if operation == 'ack':
-        return _ack(store, workspace, owner, payload)
+        return _ack(home, store, workspace, owner, payload)
     if operation == 'run':
         return _run(env, home, adapter, lock_base, workspace, owner, store, payload, source_root)
     if operation == 'inspect':
