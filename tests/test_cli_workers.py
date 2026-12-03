@@ -70,6 +70,59 @@ class SupportedPairTests(unittest.TestCase):
         self.assertIn('/coding-team codex on|off', '\n'.join(workers.help_lines('claude-code')))
         self.assertNotIn('/coding-team codex', '\n'.join(workers.help_lines('codex')))
 
+    def test_bulk_help_lists_the_current_leaders_providers_first(self):
+        for leader, providers in (('claude-code', 'agy, codex'), ('codex', 'agy')):
+            with self.subTest(leader=leader):
+                first_line = workers.help_lines(leader)[0]
+                self.assertTrue(first_line.startswith('/coding-team all on|off '), first_line)
+                self.assertIn(f'({providers})', first_line)
+        self.assertNotIn('/coding-team all', '\n'.join(workers.help_lines('antigravity')))
+
+
+@unittest.skipIf(workers is None, 'controller not implemented yet')
+class BulkControlTests(unittest.TestCase):
+    def test_control_all_continues_after_provider_failure(self):
+        cfg = ct_platform.load_platform('claude-code', ROOT)
+        env = {'CLAUDE_CODE_SESSION_ID': 'leader'}
+        home = ROOT / 'test-home'
+        failure = workers.CliWorkerError('STATE_UNAVAILABLE')
+        success = {'provider': 'codex', 'enabled': True}
+        with mock.patch.object(workers, 'control', side_effect=[failure, success]) as control:
+            result = workers.control_all(cfg, env, home, 'on')
+
+        self.assertEqual(control.call_args_list, [mock.call(cfg, env, home, 'agy', 'on'),
+                                                  mock.call(cfg, env, home, 'codex', 'on')])
+        self.assertIs(result['ok'], False)
+        self.assertEqual(result, {
+            'provider': 'all', 'action': 'on', 'platform': 'claude-code',
+            'providers': ['agy', 'codex'], 'ok': False,
+            'results': {
+                'agy': {'status': 'ERROR', 'reason': 'STATE_UNAVAILABLE', 'requires_ack': False},
+                'codex': success,
+            },
+        })
+
+    def test_parse_all_command_accepts_mixed_case(self):
+        self.assertEqual(workers.parse_command('/CODING-TEAM AlL oN'), ('all', 'on'))
+        self.assertEqual(workers.parse_command('$coding-team ALL OFF'), ('all', 'off'))
+
+    def test_parse_all_command_rejects_invalid_tokens(self):
+        for text in ('/coding-team all', '/coding-team all toggle', '/coding-team all on extra',
+                     '/coding-team all on off', '"/coding-team all on"'):
+            with self.subTest(text=text):
+                self.assertIsNone(workers.parse_command(text))
+
+    def test_parse_all_command_rejects_newlines(self):
+        for text in ('/coding-team all\non', '/coding-team\r\nall off', '/coding-team all on\n/coding-team help'):
+            with self.subTest(text=text):
+                self.assertIsNone(workers.parse_command(text))
+
+    def test_parse_all_command_ignores_surrounding_whitespace_like_provider_commands(self):
+        for text in ('/coding-team all on\n', '\r\n/coding-team all on'):
+            with self.subTest(text=text):
+                self.assertEqual(workers.parse_command(text), ('all', 'on'))
+                self.assertEqual(workers.parse_command(text.replace('all', 'agy')), ('agy', 'on'))
+
 
 @unittest.skipIf(workers is None, 'controller not implemented yet')
 class CliWorkerTests(unittest.TestCase):

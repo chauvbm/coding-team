@@ -25,7 +25,7 @@ Model names are examples; models change, so select from the current catalog each
 ## Activate in the Leader chat
 
 1. Open the project in Codex or Claude Code with Coding Team installed. The official `agy` CLI, and for Codex workers the Codex app or CLI, needs to be available and authenticated on the same machine.
-2. Send `/coding-team agy on` (or, on Claude Code, `/coding-team codex on`) to give the Leader the option to use that worker. The preference defaults to OFF for each chat, worktree and provider.
+2. Send `/coding-team agy on` (or, on Claude Code, `/coding-team codex on`) to give the Leader the option to use that worker. `/coding-team all on` enables every worker the current Leader supports in one step. The preference defaults to OFF for each chat, worktree and provider.
 3. Send `/coding-team agy off` or `/coding-team codex off` to stop new starts for that chat and worktree. Existing turns can finish and be acknowledged. Use `/coding-team status` to inspect the setting and `/coding-team help` to list controls.
 
 The Leader runs the installed `command` entry for these controls using the current runtime chat identity. Only a direct user request authorizes an opt-in change. Turning a provider on gives the Leader a choice of executor for future assignments.

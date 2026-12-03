@@ -111,7 +111,7 @@ def parse_command(text):
     if not isinstance(text, str) or '\n' in text.strip() or '\r' in text.strip():
         return None
     words = text.strip().lower().split()
-    if len(words) == 3 and words[0] in COMMAND_PREFIXES and words[1] in PROVIDERS and words[2] in ('on', 'off'):
+    if len(words) == 3 and words[0] in COMMAND_PREFIXES and (words[1] in PROVIDERS or words[1] == 'all') and words[2] in ('on', 'off'):
         return words[1], words[2]
     return None
 
@@ -119,6 +119,11 @@ def parse_command(text):
 def help_lines(leader=None):
     leaders = [leader] if leader is not None else sorted({pair[0] for pair in SUPPORTED_PAIRS})
     lines = []
+    if leader is not None:
+        supported = providers_for(leader)
+        if supported:
+            lines.append(f'/coding-team all on|off - allow or disable every CLI worker this Leader supports '
+                         f'({", ".join(supported)}) in this chat/workspace')
     for provider in PROVIDERS:
         pairs = [name for name in leaders if (name, provider) in SUPPORTED_PAIRS]
         if not pairs:
@@ -203,6 +208,39 @@ def control(cfg, env, home, provider, action):
         with store.transaction() as connection:
             result = store.set_activation(connection, owner, action == 'on')
     return dict(result, provider=provider, workspace=str(workspace), platform=owner[0], chat_id=owner[1])
+
+
+@_boundary
+def control_all(cfg, env, home, action):
+    if action not in ('on', 'off'):
+        raise CliWorkerError('INVALID_ACTION')
+    platform = cfg['platform']
+    providers = providers_for(platform)
+    if not providers:
+        return {
+            'status': 'ERROR',
+            'reason': 'NO_CLI_WORKERS',
+            'provider': 'all',
+            'action': action,
+            'platform': platform,
+            'hint': f'{_LEADER_NAMES.get(platform, platform)} Leader has no supported CLI workers.',
+        }
+    results = {}
+    ok = True
+    for provider in providers:
+        try:
+            results[provider] = control(cfg, env, home, provider, action)
+        except CliWorkerError as error:
+            results[provider] = error.as_dict()
+            ok = False
+    return {
+        'provider': 'all',
+        'action': action,
+        'platform': platform,
+        'providers': list(providers),
+        'results': results,
+        'ok': ok,
+    }
 
 
 @_boundary

@@ -417,7 +417,12 @@ def _controls(args, env, home):
         text = ct_cli_workers.normalize_command(text)
         external = ct_cli_workers.parse_command(text)
         if external is not None:
-            return ct_cli_workers.control(cfg, env, home, *external), 0
+            provider, worker_action = external
+            if provider == 'all':
+                result = ct_cli_workers.control_all(cfg, env, home, worker_action)
+                code = 0 if result.get('ok') is True else (1 if result.get('reason') == 'NO_CLI_WORKERS' else 2)
+                return result, code
+            return ct_cli_workers.control(cfg, env, home, provider, worker_action), 0
         words = text.lower().split()
         action = ''
         if words and words[0] in ct_cli_workers.COMMAND_PREFIXES and '\n' not in text and '\r' not in text:

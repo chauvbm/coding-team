@@ -114,6 +114,7 @@ Send these commands in a chat where the app makes Coding Team available. The Lea
 | `/coding-team agy on` | Allow this Codex or Claude Code chat to use Agy in the current worktree |
 | `/coding-team agy off` | Stop new Agy turns for this chat and worktree |
 | `/coding-team codex on` / `off` | Claude Code only: allow or stop Codex CLI turns for this chat and worktree |
+| `/coding-team all on` / `off` | Allow or stop every CLI worker this Leader supports: Agy and Codex on Claude Code, Agy on Codex. Antigravity has none |
 
 Agy starts OFF for each chat and worktree. The Leader checks that the current runtime provides a chat ID before handling an Agy change.
 

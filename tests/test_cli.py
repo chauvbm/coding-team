@@ -106,6 +106,92 @@ class CliTests(unittest.TestCase):
     def test_claude_code_agy_controls_scope_to_chat_and_workspace(self):
         self.check_agy_controls('claude-code', '.claude/skills/coding-team', 'CLAUDE_CODE_SESSION_ID')
 
+    def test_claude_code_all_controls_scope_to_chat_and_workspace(self):
+        workspace, other = self.root / 'workspace', self.root / 'other'
+        workspace.mkdir()
+        other.mkdir()
+
+        def command(text, cwd=workspace, chat='leader'):
+            code, data, _ = self.run_cli('command', f'/coding-team {text}', '--platform', 'claude-code',
+                                         cwd=cwd, env={'CLAUDE_CODE_SESSION_ID': chat})
+            self.assertEqual(code, 0, data)
+            return data
+
+        def assert_enabled(expected, cwd=workspace, chat='leader'):
+            workers = command('status', cwd, chat)['external_workers']
+            self.assertEqual(set(workers), {'agy', 'codex'})
+            for worker in workers.values():
+                self.assertIs(worker['enabled'], expected)
+
+        def assert_bulk_result(data, action, enabled):
+            self.assertEqual((data['provider'], data['action'], data['platform']),
+                             ('all', action, 'claude-code'))
+            self.assertIs(data['ok'], True)
+            self.assertEqual(data['providers'], ['agy', 'codex'])
+            self.assertEqual(set(data['results']), {'agy', 'codex'})
+            for provider, result in data['results'].items():
+                self.assertEqual(result['provider'], provider)
+                self.assertIs(result['enabled'], enabled)
+
+        assert_bulk_result(command('all on'), 'on', True)
+        assert_enabled(True)
+        assert_enabled(False, other)
+        assert_enabled(False, chat='different')
+
+        command('all on', other)
+        command('all on', chat='different')
+        assert_bulk_result(command('all off'), 'off', False)
+        assert_enabled(False)
+        assert_enabled(True, other)
+        assert_enabled(True, chat='different')
+
+    def test_codex_all_on_enables_only_agy(self):
+        session = {'CODEX_THREAD_ID': 'leader'}
+        code, data, _ = self.run_cli('command', '/coding-team all on', '--platform', 'codex', env=session)
+        self.assertEqual(code, 0, data)
+        self.assertEqual((data['provider'], data['action'], data['platform']), ('all', 'on', 'codex'))
+        self.assertIs(data['ok'], True)
+        self.assertEqual(data['providers'], ['agy'])
+        self.assertEqual(set(data['results']), {'agy'})
+        self.assertIs(data['results']['agy']['enabled'], True)
+
+        code, status, _ = self.run_cli('status', '--platform', 'codex', env=session)
+        self.assertEqual(code, 0, status)
+        self.assertEqual(set(status['external_workers']), {'agy'})
+        self.assertIs(status['external_workers']['agy']['enabled'], True)
+
+    def test_antigravity_all_on_reports_no_cli_workers_without_writing(self):
+        before = sorted(self.root.rglob('*'))
+        code, data, _ = self.run_cli('command', '/coding-team all on', '--platform', 'antigravity',
+                                     env={'ANTIGRAVITY_CONVERSATION_ID': 'leader'})
+        self.assertEqual(code, 1, data)
+        self.assertEqual(data['reason'], 'NO_CLI_WORKERS')
+        self.assertTrue(data['hint'])
+        self.assertEqual(sorted(self.root.rglob('*')), before)
+
+    def test_all_on_exits_two_when_provider_controls_fail(self):
+        code, data, _ = self.run_cli('command', '/coding-team all on', '--platform', 'claude-code')
+        self.assertEqual(code, 2, data)
+        self.assertIs(data['ok'], False)
+        self.assertEqual({provider: result['reason'] for provider, result in data['results'].items()},
+                         {'agy': 'TRUSTED_CHAT_REQUIRED', 'codex': 'TRUSTED_CHAT_REQUIRED'})
+
+    def test_per_provider_controls_still_work_with_all(self):
+        session = {'CLAUDE_CODE_SESSION_ID': 'leader'}
+        code, data, _ = self.run_cli('command', '/coding-team all on', '--platform', 'claude-code', env=session)
+        self.assertEqual(code, 0, data)
+        for provider, action in (('agy', 'off'), ('agy', 'on'), ('codex', 'off')):
+            with self.subTest(provider=provider, action=action):
+                code, data, _ = self.run_cli('command', f'/coding-team {provider} {action}',
+                                             '--platform', 'claude-code', env=session)
+                self.assertEqual(code, 0, data)
+                self.assertEqual(data['provider'], provider)
+                self.assertIs(data['enabled'], action == 'on')
+        code, status, _ = self.run_cli('status', '--platform', 'claude-code', env=session)
+        self.assertEqual(code, 0, status)
+        self.assertIs(status['external_workers']['agy']['enabled'], True)
+        self.assertIs(status['external_workers']['codex']['enabled'], False)
+
     def test_agy_opt_in_is_scoped_to_the_leader_platform(self):
         for platform in ('codex', 'claude-code'):
             code, installed, _ = self.run_cli('install', '--platform', platform)
@@ -229,6 +315,14 @@ class CliTests(unittest.TestCase):
                 code, data, _ = self.run_cli('command', '/coding-team help', '--platform', target)
                 self.assertEqual(code, 0, data)
                 self.assertEqual('/coding-team agy on|off' in '\n'.join(data['help']), leader)
+                worker_commands = [line for line in data['help']
+                                   if line.startswith('/coding-team ') and ' on|off' in line]
+                if leader:
+                    self.assertTrue(worker_commands[0].startswith('/coding-team all on|off '), worker_commands)
+                    providers = 'agy, codex' if target == 'claude-code' else 'agy'
+                    self.assertIn(f'({providers})', worker_commands[0])
+                else:
+                    self.assertNotIn('/coding-team all', '\n'.join(data['help']))
 
     def test_doctor_reports_guarantees_force_env_and_journal(self):
         self.install()
@@ -349,7 +443,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(list(self.state.parent.iterdir()), [self.state])
 
     def test_quoted_or_multiline_text_is_not_a_command(self):
-        for command in ('"/coding-team help"', '/coding-team agy on\n/coding-team help'):
+        for command in ('"/coding-team help"', '/coding-team agy on\n/coding-team help',
+                        '/coding-team all\non'):
             with self.subTest(command=command):
                 code, data, _ = self.run_cli('command', command, '--platform', 'codex',
                                              env={'CODEX_THREAD_ID': 'runtime'})
