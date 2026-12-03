@@ -85,6 +85,7 @@ def _tokens(segment):
 def _segments(command):
     """Split on shell separators outside single quotes (literal in PowerShell and POSIX shells).
     Double-quoted text can interpolate, so separators inside it still split (conservative)."""
+    command = re.sub(r'[\r\v\f\x85  ]', '\n', command)  # every line terminator separates
     if re.search(r'\\[\'"]', command):
         return re.split(r'[;&|\n(){}`]', command)  # escaped quotes: no quote tracking at all
     parts, current, single, double = [], [], False, False
@@ -127,20 +128,30 @@ def _program(word):
 _CODE_MODE_CMD = re.compile(r'\bcmd\s*:\s*([\'"`])((?:\\.|(?!\1).)*)\1', re.DOTALL)
 # A literal patch only edits files; its text (code that may name a worker) is not a command.
 _CODE_MODE_PATCH = re.compile(r'\btools\.apply_patch\(\s*([\'"`])(?:\\.|(?!\1).)*\1\s*\)', re.DOTALL)
-_JS_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t'}
+_JS_ESCAPES = {'n': '\n', 'r': '\r', 't': '\t', '\\': '\\', "'": "'", '"': '"', '`': '`', '$': '$'}
 
 
 def _js_unescape(text):
-    return re.sub(r'\\(.)', lambda match: _JS_ESCAPES.get(match.group(1), match.group(1)), text, flags=re.DOTALL)
+    """Decode the simple escapes; None (fail closed) for \\x, \\u, line continuations and the rest."""
+    if any(escape not in _JS_ESCAPES for escape in re.findall(r'\\(.)', text, flags=re.DOTALL)):
+        return None
+    return re.sub(r'\\(.)', lambda match: _JS_ESCAPES[match.group(1)], text, flags=re.DOTALL)
+
+
+def _strip_patch(match):
+    # A template literal can interpolate code, so it keeps the full check.
+    return match.group(0) if match.group(1) == '`' and '${' in match.group(0) else 'tools.apply_patch("")'
 
 
 def _launches_worker(command, depth=0):
     if depth > 4:
         return True
     if 'tools.apply_patch' in command:
-        command = _CODE_MODE_PATCH.sub('tools.apply_patch("")', command)
+        command = _CODE_MODE_PATCH.sub(_strip_patch, command)
     if 'tools.exec_command' in command:
         commands = [_js_unescape(match.group(2)) for match in _CODE_MODE_CMD.finditer(command)]
+        if any(inner is None for inner in commands):
+            return True
         rest = _CODE_MODE_CMD.sub('cmd:""', command)
         return any(_launches_worker(inner, depth + 1) for inner in commands) or bool(_WORKER_TOKEN.search(rest))
     for segment in _segments(command):

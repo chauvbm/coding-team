@@ -418,8 +418,15 @@ class CodexTests(unittest.TestCase):
         second_line = "text(await tools.exec_command({cmd:'Get-Date\\nagy --print hi'}))"
         patch = 'text(await tools.apply_patch("*** Update File: t.py\\n+import ct_agy_cli as agy\\n+agy -p x"))'
         patch_then_launch = patch + "; text(await tools.exec_command({cmd:'agy -p x'}))"
+        hex_escape = "text(await tools.exec_command({cmd:'Get-Date; \\x61gy --print hi'}))"
+        unicode_escape = "text(await tools.exec_command({cmd:'Get-Date\\u2028agy --print hi'}))"
+        continuation = "text(await tools.exec_command({cmd:'Get-Date\\\nagy --print hi'}))"
+        separator = "text(await tools.exec_command({cmd:'Get-Date agy --print hi'}))"
+        template_patch = 'text(await tools.apply_patch(`x ${await tools.exec_command({cmd:"agy -p x"})}`))'
         for command, nested in ((safe, False), (unsafe, True), (hidden, True), (multiline, False),
-                                (second_line, True), (patch, False), (patch_then_launch, True)):
+                                (second_line, True), (patch, False), (patch_then_launch, True),
+                                (hex_escape, True), (unicode_escape, True), (continuation, True),
+                                (separator, True), (template_patch, True)):
             with self.subTest(command=command[:40]):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
