@@ -580,6 +580,13 @@ class CliWorkerTests(unittest.TestCase):
         self.enable()
         self.do_run()
         self.assertNotIn('effort', self.adapter.prepared)
+        self.assertNotIn('network', self.adapter.prepared)
+
+    def test_network_is_an_explicit_per_turn_grant(self):
+        self.enable()
+        self.rejected('INVALID_PAYLOAD', lambda: self.do_run(network='yes'))
+        self.do_run(network=True)
+        self.assertIs(self.adapter.prepared['network'], True)
 
     def test_tool_issues_reach_the_leader(self):
         self.enable()

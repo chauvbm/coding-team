@@ -37,7 +37,7 @@ _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', re.ASCII)
 _MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}', re.ASCII)
 _DEVICE_NAME = re.compile(r'(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])',
                           re.IGNORECASE)
-_RUN_KEYS = {'run_id', 'work_item_id', 'variant', 'prompt', 'model', 'effort', 'read_paths',
+_RUN_KEYS = {'run_id', 'work_item_id', 'variant', 'prompt', 'model', 'effort', 'network', 'read_paths',
              'write_paths', 'test_paths', 'check_outputs', 'resume_run_id', 'timeout_seconds'}
 _REQUIRED = {'run_id', 'work_item_id', 'variant', 'prompt', 'model', 'read_paths', 'write_paths'}
 _SCOPE_FIELDS = ('read_paths', 'write_paths', 'test_paths', 'check_outputs')
@@ -262,6 +262,8 @@ def _assignment(raw, source_root):
         raise CliWorkerError('INVALID_PAYLOAD')
     if 'effort' in payload and (not isinstance(payload['effort'], str) or not _IDENTIFIER.fullmatch(payload['effort'])):
         raise CliWorkerError('INVALID_PAYLOAD')
+    if 'network' in payload and type(payload['network']) is not bool:
+        raise CliWorkerError('INVALID_PAYLOAD')
     timeout = payload.get('timeout_seconds', 600)
     if type(timeout) not in (int, float) or not 1 <= timeout <= 3600:
         raise CliWorkerError('INVALID_PAYLOAD')
@@ -403,7 +405,7 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
             raise CliWorkerError('MODEL_QUOTA_EXHAUSTED')
         baseline = _fingerprints(workspace, payload)
         can_write = bool(payload['write_paths'] or payload['check_outputs'])
-        extra = {'effort': payload['effort']} if 'effort' in payload else {}
+        extra = {key: payload[key] for key in ('effort', 'network') if key in payload}
         invocation = adapter.prepare(executable, workspace, env, home, prompt=_prompt(payload, role, caps),
                                      model=payload['model'], conversation_id=conversation,
                                      timeout=payload['timeout_seconds'], can_write=can_write,

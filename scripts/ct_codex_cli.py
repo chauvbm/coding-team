@@ -295,11 +295,12 @@ def guarantees(*, can_write):
 
 
 def prepare(executable, workspace, env, home, *, prompt, model, conversation_id, timeout, can_write, can_shell,
-            effort=None):
+            effort=None, network=False):
     if (not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode('utf-8')) > 800000
             or not isinstance(model, str) or not _ID.fullmatch(model)
             or (conversation_id is not None and (not isinstance(conversation_id, str) or not _ID.fullmatch(conversation_id)))
             or (effort is not None and effort not in _EFFORTS)
+            or type(network) is not bool or (network and not can_write)
             or isinstance(timeout, bool) or not isinstance(timeout, (int, float))
             or not math.isfinite(timeout) or not 0 < timeout <= 86400
             or type(can_write) is not bool or type(can_shell) is not bool):
@@ -308,8 +309,9 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
     # outside the sandbox. Auth still comes from CODEX_HOME; only the Windows sandbox mode is copied.
     options = ['--ignore-user-config', '-c', 'windows.sandbox="%s"' % _windows_sandbox(env, home),
                '-c', 'sandbox_mode="%s"' % ('workspace-write' if can_write else 'read-only'),
-               # Writers may install packages; writes stay confined to the workspace (and TEMP).
-               '-c', 'sandbox_workspace_write.network_access=%s' % ('true' if can_write else 'false'),
+               # Network only on an explicit per-turn grant: the sandbox does not stop reads of credential
+               # files, so network plus reads could send them out. Writes stay in the workspace (and TEMP).
+               '-c', 'sandbox_workspace_write.network_access=%s' % ('true' if network else 'false'),
                '-c', 'web_search="disabled"',
                '-c', 'approval_policy="never"', '--skip-git-repo-check', '-m', model]
     if effort is not None:

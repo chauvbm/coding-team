@@ -82,11 +82,17 @@ class CodexTests(unittest.TestCase):
         self.assertNotIn('review', ' '.join(argv))
         self.assertEqual(invocation.cwd, self.workspace)
 
-    def test_writer_gets_workspace_write_network_and_effort(self):
+    def test_writer_gets_workspace_write_and_effort_with_network_off_by_default(self):
         argv = list(self.prepare(can_write=True, effort='high').argv)
         self.assertIn('sandbox_mode="workspace-write"', arg(argv, '-c'))
-        self.assertIn('sandbox_workspace_write.network_access=true', arg(argv, '-c'))
+        self.assertIn('sandbox_workspace_write.network_access=false', arg(argv, '-c'))
         self.assertIn('model_reasoning_effort="high"', arg(argv, '-c'))
+        argv = list(self.prepare(can_write=True, network=True).argv)
+        self.assertIn('sandbox_workspace_write.network_access=true', arg(argv, '-c'))
+
+    def test_network_requires_a_writer_turn(self):
+        with self.assertRaises(codex.AdapterError):
+            self.prepare(can_write=False, network=True)
 
     def test_resume_uses_thread_id(self):
         argv = list(self.prepare(conversation_id=THREAD).argv)
