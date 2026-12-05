@@ -28,9 +28,9 @@ _DISABLED_FEATURES = ('multi_agent', 'multi_agent_v2', 'apps', 'hooks', 'memorie
 _PROTECTED_READ = re.compile(
     r'(?<![A-Za-z0-9_-])\.(?:ssh|aws|gnupg|kube|netrc|git-credentials)(?![A-Za-z0-9_-])'
     r'|\.netrc\b|\.git-credentials\b'
-    r'|[\\/]\.config[\\/]gcloud\b|\bauth\.json\b|\.credentials\.json\b|\boauth_creds\.json\b'
-    r'|\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:e|ec|en|enc|enco|encod|encodedcommand)\b|FromBase64String',
+    r'|[\\/]\.config[\\/]gcloud\b|\bauth\.json\b|\.credentials\.json\b|\boauth_creds\.json\b',
     re.IGNORECASE)
+_BASE64_DECODE = re.compile(r'FromBase64String', re.IGNORECASE)
 _WINDOWS_SANDBOXES = ('elevated', 'unelevated')
 _MAX_CONFIG = 1_048_576
 _CLI_ENVIRONMENT = {
@@ -141,6 +141,146 @@ def _js_unescape(text):
 def _strip_patch(match):
     # A template literal can interpolate code, so it keeps the full check.
     return match.group(0) if match.group(1) == '`' and '${' in match.group(0) else 'tools.apply_patch("")'
+
+
+_PS_PROGRAMS = {'powershell', 'pwsh'}
+_UNWRAP_SHELLS = {'cmd', 'bash', 'sh', 'zsh'}
+_PS_FIRST_WORD = re.compile(r'\s*(?:"([^"]*)"|\'([^\']*)\'|(\S+))(.*)', re.DOTALL)
+_PS_OPT_SHAPE = re.compile(r'^([A-Za-z]+)(?:[:=](.*))?$', re.DOTALL)
+_PS_FALLBACK_OPT = re.compile(r'(?:^|\s)[-/]([A-Za-z]+)(?=$|\s|[:="\'])')
+
+
+def _ps_is_encoded_opt(name):
+    return bool(name) and (name in ('e', 'ec', 'ea')
+                           or 'encodedcommand'.startswith(name)
+                           or 'encodedarguments'.startswith(name))
+
+
+def _ps_is_command_opt(name):
+    return name == 'c' or (len(name) >= 2 and 'command'.startswith(name))
+
+
+def _ps_is_file_opt(name):
+    return bool(name) and 'file'.startswith(name)
+
+
+def _ps_takes_value_opt(name):
+    return (name in ('ep', 'if', 'o', 'of', 'wd')
+            or (len(name) >= 2 and 'executionpolicy'.startswith(name))
+            or (bool(name) and 'windowstyle'.startswith(name))
+            or (bool(name) and 'version'.startswith(name))
+            or (len(name) >= 4 and 'configurationname'.startswith(name))
+            or (len(name) >= 3 and 'inputformat'.startswith(name))
+            or (len(name) >= 2 and 'outputformat'.startswith(name))
+            or (len(name) >= 2 and 'workingdirectory'.startswith(name))
+            or (len(name) >= 2 and 'psconsolefile'.startswith(name))
+            or (len(name) >= 2 and 'custompipename'.startswith(name))
+            or (len(name) >= 2 and 'settingsfile'.startswith(name)))
+
+
+def _ps_fallback(tail):
+    for match in _PS_FALLBACK_OPT.finditer(tail):
+        opt = match.group(1).lower()
+        if _ps_is_command_opt(opt) or _ps_is_file_opt(opt):
+            return False
+        if _ps_is_encoded_opt(opt):
+            return True
+    return False
+
+
+def _encoded_powershell_segments(command, depth):
+    for segment in _segments(command):
+        tokens = _tokens(segment)
+        if tokens is None:
+            word_match = _PS_FIRST_WORD.match(segment)
+            if not word_match:
+                continue
+            word = next(group for group in word_match.groups()[:3] if group is not None)
+            tail = word_match.group(4)
+            program = _program(word)
+            if program in _UNWRAP_SHELLS:
+                flag_match = re.search(r'(?:^|\s)(?:-c|/c|/k)(?=$|\s)', tail, re.IGNORECASE)
+                if flag_match:
+                    inner = tail[flag_match.end():].lstrip()
+                    if inner and inner[0] in '"\'':
+                        if len(inner) >= 2 and inner[-1] == inner[0]:
+                            inner = inner[1:-1]
+                        else:
+                            inner = inner[1:]
+                    if _encoded_powershell(inner, depth + 1):
+                        return True
+                continue
+            if program in _PS_PROGRAMS and _ps_fallback(tail):
+                return True
+            continue
+        if not tokens:
+            continue
+        program = _program(tokens[0])
+        if program in _UNWRAP_SHELLS:
+            flag = next((i for i, token in enumerate(tokens[1:], 1) if token.lower() in _SHELL_FLAGS), None)
+            if flag is not None and flag + 1 < len(tokens):
+                inner = tokens[flag + 1] if len(tokens) == flag + 2 else shlex.join(tokens[flag + 1:])
+                if _encoded_powershell(inner, depth + 1):
+                    return True
+            continue
+        if program not in _PS_PROGRAMS:
+            continue
+        i = 1
+        while i < len(tokens):
+            token = tokens[i]
+            if len(token) < 2 or token[0] not in '-/' or not token[1].isalpha():
+                inner = token if len(tokens) == i + 1 else shlex.join(tokens[i:])
+                if _encoded_powershell(inner, depth + 1):
+                    return True
+                break
+            match = _PS_OPT_SHAPE.match(token[1:])
+            if not match:
+                i += 1
+                continue
+            name, inline_val = match.group(1).lower(), match.group(2)
+            if _ps_is_encoded_opt(name):
+                return True
+            if _ps_is_command_opt(name):
+                parts = []
+                if inline_val is not None:
+                    parts.append(inline_val)
+                if i + 1 < len(tokens):
+                    parts.append(tokens[i + 1] if len(tokens) == i + 2 and not parts else shlex.join(tokens[i + 1:]))
+                inner = ' '.join(parts)
+                if inner and _encoded_powershell(inner, depth + 1):
+                    return True
+                break
+            if _ps_is_file_opt(name):
+                break
+            if _ps_takes_value_opt(name):
+                i += 1 if inline_val is not None else 2
+                continue
+            i += 1
+    return False
+
+
+def _encoded_powershell(command, depth=0):
+    if depth > 4:
+        return True
+    if 'tools.apply_patch' in command:
+        command = _CODE_MODE_PATCH.sub(_strip_patch, command)
+    if 'tools.exec_command' in command:
+        commands = [_js_unescape(match.group(2)) for match in _CODE_MODE_CMD.finditer(command)]
+        if any(inner is None for inner in commands):
+            return True
+        rest = _CODE_MODE_CMD.sub('cmd:""', command)
+        return any(_encoded_powershell(inner, depth + 1) for inner in commands) or _encoded_powershell_segments(rest, depth)
+    return _encoded_powershell_segments(command, depth)
+
+
+def _protected_read_rule(command):
+    if _PROTECTED_READ.search(command):
+        return 'credential_path'
+    if _encoded_powershell(command):
+        return 'encoded_powershell'
+    if _BASE64_DECODE.search(command):
+        return 'base64_decode'
+    return None
 
 
 def _launches_worker(command, depth=0):
@@ -413,11 +553,17 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
                        stdout_filter=_compact_stdout_line)
 
 
-def _nested(item):
+def _nested_rule(item):
     if item.get('type') in _NESTED_ITEMS:
-        return True
+        return 'collab_tool'
     command = item.get('command')
-    return item.get('type') == 'command_execution' and isinstance(command, str) and _launches_worker(command)
+    if item.get('type') == 'command_execution' and isinstance(command, str) and _launches_worker(command):
+        return 'worker_command'
+    return None
+
+
+def _nested(item):
+    return _nested_rule(item) is not None
 
 
 def decode(capture, *, workspace, model, conversation_id):
@@ -453,6 +599,7 @@ def decode(capture, *, workspace, model, conversation_id):
             return failed('INVALID_OUTPUT')
         response = None
         violation = None
+        violation_detail = None
         protected_read = False
         for event in events[1:-1]:
             item = event.get('item')
@@ -460,14 +607,18 @@ def decode(capture, *, workspace, model, conversation_id):
                 if not isinstance(item, dict):
                     return failed('INVALID_OUTPUT')
                 command = item.get('command')
-                read_secret = (item.get('type') == 'command_execution' and isinstance(command, str)
-                               and bool(_PROTECTED_READ.search(command)))
+                read_rule = (_protected_read_rule(command)
+                             if item.get('type') == 'command_execution' and isinstance(command, str) else None)
+                read_secret = read_rule is not None
                 protected_read |= read_secret
                 if violation is None:
-                    if _nested(item):
+                    nested_rule = _nested_rule(item)
+                    if nested_rule is not None:
                         violation = 'NESTED_EXECUTION'
+                        violation_detail = {'rule': nested_rule}
                     elif read_secret:
                         violation = 'PROTECTED_READ'
+                        violation_detail = {'rule': read_rule}
                 if event['type'] == 'item.completed' and item.get('type') == 'agent_message':
                     text = item.get('text')
                     if not isinstance(text, str):
@@ -478,6 +629,7 @@ def decode(capture, *, workspace, model, conversation_id):
             if not protected_read and isinstance(response, str) and response.strip():
                 result['response'] = response[:_UNTRUSTED_RESPONSE_LIMIT]
                 result['response_untrusted'] = True
+            result['detail'] = violation_detail
             return failed(violation)
         if terminals[0] != 'turn.completed' or capture.returncode != 0:
             return failed('CLI_FAILED')

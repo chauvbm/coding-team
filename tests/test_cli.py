@@ -49,10 +49,10 @@ class CliTests(unittest.TestCase):
         self.agents = self.config_root / 'agents'
         self.state = self.config_root / 'coding-team' / 'state.json'
 
-    def run_cli(self, *args, env=None, cwd=None, script=CLI):
+    def run_cli(self, *args, env=None, cwd=None, script=CLI, stdin=None):
         run_env = dict(self.env, **(env or {}))
         result = subprocess.run([sys.executable, str(script), *map(str, args)], env=run_env,
-                                cwd=str(cwd or self.root), capture_output=True, text=True,
+                                cwd=str(cwd or self.root), input=stdin, capture_output=True, text=True,
                                 encoding='utf-8', timeout=120)
         self.assertEqual(result.stdout.count('\n'), 1, result.stdout + result.stderr)
         try:
@@ -478,6 +478,25 @@ class CliTests(unittest.TestCase):
                 self.assertNotIn(secret, stdout)
         code, data, _ = self.run_cli('status', '--platform', 'claude-code', secret, secret)
         self.assertIn('2 unrecognized argument(s) rejected', data['error'])
+
+    def test_command_rejected_arguments_hint_names_only_accepted_arguments(self):
+        code, data, stdout = self.run_cli('command', '/coding-team status', '--state', 'x')
+        self.assertEqual(code, 2, data)
+        self.assertEqual(data['error_type'], 'CliError')
+        self.assertIn('2 unrecognized argument(s) rejected', data['error'])
+        self.assertEqual(data['hint'], 'command accepts TEXT and --platform only')
+        self.assertNotIn('--state', stdout)
+        self.assertNotRegex(stdout, r'\bx\b')
+
+    def test_external_rejects_oversized_stdin_with_constraint(self):
+        marker = 'private-stdin-marker'
+        payload = json.dumps({'run_id': 'fixture', 'evidence': marker})
+        payload = payload.ljust(256 * 1024 + 1)
+        code, data, stdout = self.run_cli('external', 'ack', 'agy', '--platform', 'codex', stdin=payload,
+                                          env={'CODEX_THREAD_ID': 'fixture-chat'})
+        self.assertEqual((code, data['status'], data['reason']), (2, 'ERROR', 'INVALID_PAYLOAD'))
+        self.assertEqual(data['detail'], {'constraint': 'one UTF-8 JSON object up to 256 KiB on stdin'})
+        self.assertNotIn(marker, stdout)
 
     def test_recover_rejects_other_install_flags(self):
         self.install()

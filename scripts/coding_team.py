@@ -44,6 +44,10 @@ _RETIRED_CONTROLS = {'on', 'off', 'on --global', 'off --global', 'reset'}
 class CliError(Exception):
     """Argument error; reported as JSON instead of argparse's usage text."""
 
+    def __init__(self, message, *, hint=None):
+        super().__init__(message)
+        self.hint = hint
+
 
 class HelpRequested(Exception):
     """-h/--help: reported as one JSON object {"help": text} with exit 0."""
@@ -57,6 +61,32 @@ class HelpRequested(Exception):
 _INVALID_CHOICE = re.compile(r"invalid choice: .*? \(choose from", re.S)
 
 
+def _format_accepted(items):
+    if len(items) == 1:
+        return items[0]
+    return ', '.join(items[:-1]) + ' and ' + items[-1]
+
+
+def _usage_hint(parser, action):
+    sub_action = next((item for item in parser._actions if isinstance(item, argparse._SubParsersAction)), None)
+    if sub_action is None:
+        return None
+    if not action or action not in sub_action.choices:
+        return 'accepted actions: ' + _format_accepted(list(sub_action.choices))
+    subparser = sub_action.choices[action]
+    accepted = []
+    for item in subparser._actions:
+        if isinstance(item, argparse._HelpAction):
+            continue
+        if item.option_strings:
+            accepted.append(item.option_strings[-1])
+        else:
+            accepted.append(item.metavar or item.dest.upper())
+    if not accepted:
+        return f'{action} accepts no arguments'
+    return f'{action} accepts {_format_accepted(accepted)} only'
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         raise CliError(_INVALID_CHOICE.sub('invalid choice (choose from', message))
@@ -68,7 +98,8 @@ class _Parser(argparse.ArgumentParser):
         parsed, extras = self.parse_known_args(args, namespace)
         if extras:
             # Never echo the values: a token or secret may have been typed in the wrong place.
-            raise CliError('%d unrecognized argument(s) rejected; values are not shown' % len(extras))
+            raise CliError('%d unrecognized argument(s) rejected; values are not shown' % len(extras),
+                           hint=_usage_hint(self, getattr(parsed, 'action', None)))
         return parsed
 
 
@@ -450,15 +481,16 @@ def _external(args, env, home):
     payload = {}
     if args.operation != 'inspect':
         limit = 256 * 1024
+        stdin_detail = {'constraint': 'one UTF-8 JSON object up to 256 KiB on stdin'}
         raw = sys.stdin.buffer.read(limit + 1)
         if len(raw) > limit:
-            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD')
+            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD', detail=stdin_detail)
         try:
             payload = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields)
         except (UnicodeError, ValueError, RecursionError):
-            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD') from None
+            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD', detail=stdin_detail) from None
         if not isinstance(payload, dict):
-            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD')
+            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD', detail=stdin_detail)
     result = ct_cli_workers.execute(cfg, env, home, args.provider, args.operation, payload, SOURCE_ROOT)
     failed = result.get('ok') is False or result.get('status') in ('ERROR', 'UNKNOWN')
     return result, (1 if failed else 0)
@@ -553,9 +585,15 @@ HANDLERS = {'install': _install, 'uninstall': _uninstall, 'status': _controls, '
 def _error(error, action):
     if isinstance(error, ct_cli_workers.CliWorkerError):
         return error.as_dict()
+    hint = getattr(error, 'hint', None)
     if action == 'external':
-        return {'ok': False, 'reason': 'EXTERNAL_COMMAND_FAILED'}
-    result: dict[str, object] = {'error': str(error), 'error_type': type(error).__name__}
+        result: dict[str, object] = {'ok': False, 'reason': 'EXTERNAL_COMMAND_FAILED'}
+        if hint:
+            result['hint'] = hint
+        return result
+    result = {'error': str(error), 'error_type': type(error).__name__}
+    if hint:
+        result['hint'] = hint
     paths = getattr(error, 'paths', None)
     if paths:
         result['paths'] = list(paths)

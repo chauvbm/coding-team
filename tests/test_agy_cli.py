@@ -276,17 +276,52 @@ class AgyTests(unittest.TestCase):
         self.assertEqual(result['models'][0]['remaining_fraction'], 0.0)
         self.assertIsNone(result['models'][2]['remaining_fraction'])
 
-    def test_catalog_failure_is_stable_and_quota_failure_is_unknown(self):
-        class Handle:
-            def __init__(self, capture): self.capture = capture
-            def wait(self, timeout): return self.capture
-        with patch.object(process, 'start', return_value=Handle(process.Capture(1, b'', b'private', 'EXITED', True))):
+    def test_inspect_retries_models_probe_once_after_transient_failure(self):
+        models = process.Capture(0, b'id\tModel\n', b'', 'EXITED', True)
+        usage = {'status': 'SUCCESS', 'command': {'data': {'groups': []}}}
+        quota = process.Capture(0, json.dumps(usage).encode(), b'', 'EXITED', True)
+        failure = process.Capture(1, b'', b'transient', 'EXITED', True)
+        with patch.object(process, 'start') as start, patch.object(agy.time, 'sleep') as sleep:
+            start.return_value.wait.side_effect = [failure, models, quota]
+            result = agy.inspect(self.binary, self.workspace, {})
+        self.assertEqual([call.args[0].argv[0] for call in start.call_args_list], ['models', 'models', '--print'])
+        sleep.assert_called_once()
+        self.assertEqual([model['id'] for model in result['models']], ['id'])
+        self.assertEqual(result['quota_status'], 'AVAILABLE')
+
+    def test_inspect_reports_models_unavailable_after_two_failed_probes(self):
+        failure = process.Capture(1, b'', b'private', 'EXITED', True)
+        with patch.object(process, 'start') as start, patch.object(agy.time, 'sleep') as sleep:
+            start.return_value.wait.return_value = failure
             with self.assertRaises(agy.AdapterError) as raised:
                 agy.inspect(self.binary, self.workspace, {})
+        self.assertEqual([call.args[0].argv for call in start.call_args_list], [('models',), ('models',)])
+        sleep.assert_called_once()
         self.assertEqual(raised.exception.reason, 'MODELS_UNAVAILABLE')
-        with patch.object(process, 'start', side_effect=[
-            Handle(process.Capture(0, b'id\tModel\n', b'', 'EXITED', True)),
-            Handle(process.Capture(1, b'', b'private', 'EXITED', True))]):
+
+    def test_inspect_never_retries_a_probe_whose_tree_did_not_stop(self):
+        # Review finding: a retry while the first probe may still run hides the unverified shutdown.
+        unstopped = process.Capture(None, b'', b'', 'TIMEOUT', False)
+        raised_unstopped = process.ProcessError('PROCESS_IO_FAILED', stopped=False, started=True)
+        for outcome in (unstopped, raised_unstopped):
+            with self.subTest(outcome=type(outcome).__name__):
+                with patch.object(process, 'start') as start, patch.object(agy.time, 'sleep') as sleep:
+                    if isinstance(outcome, Exception):
+                        start.return_value.wait.side_effect = outcome
+                    else:
+                        start.return_value.wait.return_value = outcome
+                    with self.assertRaises(agy.AdapterError) as raised:
+                        agy.inspect(self.binary, self.workspace, {})
+                self.assertEqual(start.call_count, 1)
+                sleep.assert_not_called()
+                self.assertEqual(raised.exception.reason, 'MODELS_UNAVAILABLE')
+
+    def test_quota_failure_is_unknown(self):
+        with patch.object(process, 'start') as start:
+            start.return_value.wait.side_effect = [
+                process.Capture(0, b'id\tModel\n', b'', 'EXITED', True),
+                process.Capture(1, b'', b'private', 'EXITED', True),
+            ]
             result = agy.inspect(self.binary, self.workspace, {})
         self.assertEqual(result['quota_status'], 'UNKNOWN')
         self.assertIsNone(result['models'][0]['remaining_fraction'])

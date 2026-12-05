@@ -303,6 +303,8 @@ class CodexTests(unittest.TestCase):
                 result = self.decode(self.capture(events))
                 self.assertEqual((result['status'], result['reason'], result['response']),
                                  ('ERROR', 'NESTED_EXECUTION', 'Final answer'))
+                rule = 'collab_tool' if item['type'] == 'collab_tool_call' else 'worker_command'
+                self.assertEqual(result['detail'], {'rule': rule})
                 self.assertIs(result['response_untrusted'], True)
 
     def test_decode_rejects_credential_reads(self):
@@ -318,6 +320,7 @@ class CodexTests(unittest.TestCase):
                 # The answer may echo the secret, so it is never forwarded.
                 self.assertEqual((result['status'], result['reason'], result['response']),
                                  ('ERROR', 'PROTECTED_READ', None))
+                self.assertEqual(result['detail'], {'rule': 'credential_path'})
                 self.assertNotIn('response_untrusted', result)
 
     def test_nested_turn_that_also_read_secrets_forwards_no_answer(self):
@@ -325,6 +328,7 @@ class CodexTests(unittest.TestCase):
         secret = {'type': 'command_execution', 'command': 'cat ~/.ssh/id_rsa', 'exit_code': 0, 'status': 'completed'}
         result = self.decode(self.capture(self.events(nested, secret, {'type': 'agent_message', 'text': 'key'})))
         self.assertEqual((result['reason'], result['response']), ('NESTED_EXECUTION', None))
+        self.assertEqual(result['detail'], {'rule': 'worker_command'})
         self.assertNotIn('response_untrusted', result)
 
     def test_decode_rejects_bare_segments_and_encoded_commands(self):
@@ -337,6 +341,45 @@ class CodexTests(unittest.TestCase):
                 item = {'type': 'command_execution', 'command': command, 'exit_code': 0, 'status': 'completed'}
                 result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
                 self.assertEqual(result['reason'], 'PROTECTED_READ')
+
+    def test_powershell_search_arguments_are_not_encoded_options(self):
+        commands = (
+            'powershell -Command "git grep -n -e x -- src"',
+            'pwsh -NoProfile -Command "rg -n -E \'a|b\'"',
+            'powershell -NoProfile -ExecutionPolicy Bypass -Command "Select-String -Pattern e -Path a.py"',
+            'powershell -Command "git grep -e a -e b"',
+        )
+        for command in commands:
+            for event_command in (command, 'tools.exec_command({cmd:' + json.dumps(command) + '})'):
+                with self.subTest(command=event_command):
+                    self.assertIsNone(codex._protected_read_rule(event_command))
+                    item = {'type': 'command_execution', 'command': event_command}
+                    result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'ok'})))
+                    self.assertEqual((result['status'], result['response']), ('SUCCESS', 'ok'))
+                    self.assertNotIn('detail', result)
+
+    def test_protected_read_rule_reports_only_the_matching_rule(self):
+        encoded = (
+            'powershell -enc X',
+            'powershell -NoProfile -ExecutionPolicy Bypass -e X',
+            'pwsh -EncodedCommand X',
+            'pwsh -ea X',
+            'powershell -Command "powershell -ec X"',
+            'cmd /c "powershell -enc X"',
+            "tools.exec_command({cmd:'powershell -enc X'})",
+        )
+        cases = [(command, 'encoded_powershell') for command in encoded] + [
+            ('powershell -Command "[Convert]::FromBase64String(\'eA==\')"', 'base64_decode'),
+            ('Get-Content fixture/auth.json', 'credential_path'),
+        ]
+        for command, rule in cases:
+            with self.subTest(command=command):
+                self.assertEqual(codex._protected_read_rule(command), rule)
+                item = {'type': 'command_execution', 'command': command}
+                result = self.decode(self.capture(self.events(item, {'type': 'agent_message', 'text': 'withheld'})))
+                self.assertEqual((result['status'], result['reason'], result['response']),
+                                 ('ERROR', 'PROTECTED_READ', None))
+                self.assertEqual(result['detail'], {'rule': rule})
 
     def test_windows_sandbox_mode_comes_from_user_config(self):
         codex_home = self.home / '.codex'

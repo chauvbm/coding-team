@@ -7,6 +7,7 @@ enter the coordination database. A stopped tree and a Leader ack are separate.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime
 from functools import wraps
 import hashlib
 import json
@@ -48,16 +49,22 @@ _STATE_FAILURES = (StateError, sqlite3.Error, OSError, ct_storage.LinkedPathErro
 
 
 class CliWorkerError(ValueError):
-    def __init__(self, reason, *, requires_ack=False, run_id=None):
+    def __init__(self, reason, *, requires_ack=False, run_id=None, detail=None, hint=None):
         super().__init__(reason)
         self.reason = reason
         self.requires_ack = requires_ack
         self.run_id = run_id
+        self.detail = detail
+        self.hint = hint
 
     def as_dict(self):
         result = {'status': 'ERROR', 'reason': self.reason, 'requires_ack': self.requires_ack}
         if self.run_id is not None:
             result['run_id'] = self.run_id
+        if self.detail is not None:
+            result['detail'] = self.detail
+        if self.hint is not None:
+            result['hint'] = self.hint
         return result
 
 
@@ -312,23 +319,77 @@ def _inspect_lease(store_path, run_id):
     return 'ACTIVE'
 
 
-def _check_and_prune_leases(connection, workspace_key):
-    busy = False
+def _this_store_holders(connection, owner):
+    workspace = owner[2]
+    prefix = workspace.rstrip('/\\') + '/'
+    rows = connection.execute(
+        "SELECT run_id, platform, chat, workspace, provider, state FROM runs "
+        "WHERE state NOT IN ('ACKNOWLEDGED','NOT_STARTED')"
+    )
+    holders = []
+    for row in rows:
+        other = row['workspace']
+        if other == workspace or other.startswith(prefix) or workspace.startswith(other.rstrip('/\\') + '/'):
+            holders.append({
+                'source': 'this_store',
+                'provider': row['provider'],
+                'run_id': row['run_id'],
+                'state': row['state'],
+                'same_chat': row['platform'] == owner[0] and row['chat'] == owner[1],
+            })
+    return holders
+
+
+def _busy_hint(holders):
+    for holder in holders:
+        if holder.get('source') == 'this_store' and holder.get('same_chat'):
+            ack_payload = json.dumps({'run_id': holder['run_id'], 'evidence': '...'})
+            return f'Verify the workspace, then run: external ack {holder["provider"]} with {ack_payload}'
+    return 'Another chat or app owns this workspace; its Leader must acknowledge the run.'
+
+
+def _check_and_prune_leases(connection, workspace_key, *, own_store_path=None, prune=True):
+    own_key = os.path.normcase(os.path.abspath(own_store_path)) if own_store_path is not None else None
+    holders = []
     rows = [dict(row) for row in connection.execute(
         'SELECT run_id, platform, workspace, store_path FROM leases')]
     for row in rows:
         workspace = row['workspace']
         if not isinstance(workspace, str) or not workspace:
-            busy = True
+            holders.append({
+                'source': 'other_store',
+                'platform': row.get('platform'),
+                'run_id': row.get('run_id'),
+                'state': 'UNVERIFIABLE',
+            })
             continue
         if not _workspaces_overlap(workspace_key, workspace):
             continue
-        if _inspect_lease(row['store_path'], row['run_id']) == 'STALE':
-            connection.execute('DELETE FROM leases WHERE platform=? AND run_id=?',
-                               (row['platform'], row['run_id']))
+        store_path = row['store_path']
+        is_own = (own_key is not None and isinstance(store_path, str) and store_path
+                  and Path(store_path).is_absolute()
+                  and os.path.normcase(os.path.abspath(store_path)) == own_key)
+        verdict = _inspect_lease(store_path, row['run_id'])
+        if verdict == 'STALE':
+            if prune:
+                connection.execute('DELETE FROM leases WHERE platform=? AND run_id=?',
+                                   (row['platform'], row['run_id']))
+        elif is_own:
+            continue
+        elif verdict == 'UNVERIFIABLE':
+            holders.append({
+                'source': 'other_store',
+                'platform': row['platform'],
+                'run_id': row['run_id'],
+                'state': 'UNVERIFIABLE',
+            })
         else:
-            busy = True
-    return busy
+            holders.append({
+                'source': 'other_store',
+                'platform': row['platform'],
+                'run_id': row['run_id'],
+            })
+    return holders
 
 
 def _registry_busy(home, workspace_key, *, own_store_path):
@@ -439,46 +500,76 @@ def _identifier(value):
     return isinstance(value, str) and _IDENTIFIER.fullmatch(value) is not None
 
 
-def _paths(value):
+def _paths(value, field='paths'):
     if not isinstance(value, list) or len(value) > 512:
-        raise CliWorkerError('INVALID_ASSIGNMENT')
+        raise CliWorkerError('INVALID_ASSIGNMENT', detail={'field': field, 'paths': [], 'problem': 'invalid_path'})
     result = []
+    seen = set()
+    bad = {}
     for path in value:
         if (not isinstance(path, str) or not path or len(path) > 1024
                 or any(ord(char) < 32 or char in '\\:<>"|?*' for char in path)):
-            raise CliWorkerError('INVALID_ASSIGNMENT')
-        parts = path.split('/')
-        if any(part.casefold() in ('', '.', '..', '.git') for part in parts):
-            raise CliWorkerError('INVALID_ASSIGNMENT')
-        if os.name == 'nt' and any(part.endswith((' ', '.'))
-                                  or _DEVICE_NAME.fullmatch(part.partition('.')[0].rstrip()) for part in parts):
-            raise CliWorkerError('INVALID_ASSIGNMENT')
-        if path in result:
-            raise CliWorkerError('INVALID_ASSIGNMENT')
-        result.append(path)
+            problem = 'invalid_path'
+        else:
+            parts = path.split('/')
+            if '..' in parts:
+                problem = 'outside_workspace'
+            elif any(part.casefold() == '.git' for part in parts):
+                problem = 'git_dir'
+            elif any(part in ('', '.') for part in parts):
+                problem = 'invalid_path'
+            elif os.name == 'nt' and any(part.endswith((' ', '.'))
+                                          or _DEVICE_NAME.fullmatch(part.partition('.')[0].rstrip()) for part in parts):
+                problem = 'invalid_path'
+            elif path in seen:
+                problem = 'duplicate'
+            else:
+                seen.add(path)
+                result.append(path)
+                continue
+        if isinstance(path, str) and len(path) <= 1024 and not any(ord(char) < 32 for char in path):
+            bad.setdefault(problem, []).append(path)
+        else:
+            bad.setdefault(problem, [])
+    if bad:
+        problem, paths = next(iter(bad.items()))
+        raise CliWorkerError('INVALID_ASSIGNMENT',
+                             detail={'field': field, 'paths': list(dict.fromkeys(paths)), 'problem': problem})
     return result
 
 
 def _assignment(raw, source_root):
-    if not isinstance(raw, dict) or not _REQUIRED <= raw.keys() or raw.keys() - _RUN_KEYS:
-        raise CliWorkerError('INVALID_PAYLOAD')
+    if not isinstance(raw, dict):
+        raise CliWorkerError('INVALID_PAYLOAD', detail={'constraint': 'payload must be a JSON object'})
+    missing = sorted(_REQUIRED - raw.keys())
+    if missing:
+        raise CliWorkerError('INVALID_PAYLOAD', detail={'missing': missing})
+    unknown = sorted(raw.keys() - _RUN_KEYS)
+    if unknown:
+        raise CliWorkerError('INVALID_PAYLOAD',
+                             detail={'field': [str(k)[:64] for k in unknown[:32]], 'constraint': 'unknown field'})
     payload = dict(raw)
+    id_constraint = 'identifier matching [A-Za-z0-9][A-Za-z0-9._-]{0,127}'
     for field in ('run_id', 'work_item_id', 'variant'):
         if not _identifier(payload[field]):
-            raise CliWorkerError('INVALID_PAYLOAD')
+            raise CliWorkerError('INVALID_PAYLOAD', detail={'field': field, 'constraint': id_constraint})
     if 'resume_run_id' in payload and not _identifier(payload['resume_run_id']):
-        raise CliWorkerError('INVALID_PAYLOAD')
-    if not isinstance(payload['prompt'], str) or not payload['prompt'].strip() or len(payload['prompt']) > 262144 or '\x00' in payload['prompt']:
-        raise CliWorkerError('INVALID_PAYLOAD')
+        raise CliWorkerError('INVALID_PAYLOAD', detail={'field': 'resume_run_id', 'constraint': id_constraint})
+    if (not isinstance(payload['prompt'], str) or not payload['prompt'].strip()
+            or len(payload['prompt']) > 262144 or '\x00' in payload['prompt']):
+        raise CliWorkerError('INVALID_PAYLOAD',
+                             detail={'field': 'prompt', 'constraint': 'non-empty string up to 262144 chars without NUL'})
     if not isinstance(payload['model'], str) or not _MODEL.fullmatch(payload['model']):
-        raise CliWorkerError('INVALID_PAYLOAD')
+        raise CliWorkerError('INVALID_PAYLOAD',
+                             detail={'field': 'model', 'constraint': 'model id matching [A-Za-z0-9][A-Za-z0-9._:/-]{0,199}'})
     if 'effort' in payload and (not isinstance(payload['effort'], str) or not _IDENTIFIER.fullmatch(payload['effort'])):
-        raise CliWorkerError('INVALID_PAYLOAD')
+        raise CliWorkerError('INVALID_PAYLOAD', detail={'field': 'effort', 'constraint': id_constraint})
     if 'network' in payload and type(payload['network']) is not bool:
-        raise CliWorkerError('INVALID_PAYLOAD')
+        raise CliWorkerError('INVALID_PAYLOAD', detail={'field': 'network', 'constraint': 'boolean'})
     timeout = payload.get('timeout_seconds', 600)
     if type(timeout) not in (int, float) or not 1 <= timeout <= 3600:
-        raise CliWorkerError('INVALID_PAYLOAD')
+        raise CliWorkerError('INVALID_PAYLOAD',
+                             detail={'field': 'timeout_seconds', 'constraint': 'number between 1 and 3600'})
     payload['timeout_seconds'] = timeout
     try:
         roles = ct_roles.load_roles(Path(source_root) / 'agents' / 'roles')
@@ -486,22 +577,52 @@ def _assignment(raw, source_root):
         raise CliWorkerError('ROLE_CATALOG_UNAVAILABLE') from None
     role = next((data for data in roles.values() if payload['variant'] in data['variants']), None)
     if role is None:
-        raise CliWorkerError('INVALID_ASSIGNMENT')
+        raise CliWorkerError('INVALID_ASSIGNMENT', detail={'field': 'variant', 'paths': [], 'problem': 'scope'})
     caps = role['variants'][payload['variant']]
     for name in ('read_paths', 'write_paths', 'test_paths', 'check_outputs'):
-        payload[name] = _paths(payload.get(name, []))
-    all_paths = set(payload['read_paths'] + payload['write_paths'] + payload['test_paths'] + payload['check_outputs'])
-    if len(all_paths) != len({os.path.normcase(path) for path in all_paths}):
-        raise CliWorkerError('INVALID_ASSIGNMENT')
+        payload[name] = _paths(payload.get(name, []), name)
+    seen_norm = {}
+    collisions = {}
+    for field in _SCOPE_FIELDS:
+        for path in payload[field]:
+            key = os.path.normcase(path)
+            existing = seen_norm.get(key)
+            if existing is None:
+                seen_norm[key] = path
+            elif existing != path:
+                collisions.setdefault(field, []).append(path)
+    if collisions:
+        field, paths = next(iter(collisions.items()))
+        raise CliWorkerError('INVALID_ASSIGNMENT',
+                             detail={'field': field, 'paths': list(dict.fromkeys(paths)), 'problem': 'duplicate'})
     writes, tests, outputs = payload['write_paths'], payload['test_paths'], payload['check_outputs']
     if 'write:assigned' in caps:
-        valid = bool(writes) and set(outputs) <= set(writes)
+        if not writes:
+            raise CliWorkerError('INVALID_ASSIGNMENT', detail={'field': 'write_paths', 'paths': [], 'problem': 'scope'})
+        extra = [path for path in outputs if path not in set(writes)]
+        if extra:
+            raise CliWorkerError('INVALID_ASSIGNMENT',
+                                 detail={'field': 'check_outputs', 'paths': extra, 'problem': 'scope'})
     elif 'write:tests' in caps:
-        valid = bool(writes) and bool(tests) and set(writes) <= set(tests) and set(outputs) <= set(tests)
+        if not tests:
+            raise CliWorkerError('INVALID_ASSIGNMENT', detail={'field': 'test_paths', 'paths': [], 'problem': 'scope'})
+        if not writes:
+            raise CliWorkerError('INVALID_ASSIGNMENT', detail={'field': 'write_paths', 'paths': [], 'problem': 'scope'})
+        extra_writes = [path for path in writes if path not in set(tests)]
+        if extra_writes:
+            raise CliWorkerError('INVALID_ASSIGNMENT',
+                                 detail={'field': 'write_paths', 'paths': extra_writes, 'problem': 'scope'})
+        extra_outputs = [path for path in outputs if path not in set(tests)]
+        if extra_outputs:
+            raise CliWorkerError('INVALID_ASSIGNMENT',
+                                 detail={'field': 'check_outputs', 'paths': extra_outputs, 'problem': 'scope'})
     else:
-        valid = not writes and not tests and not outputs and not payload.get('network')
-    if not valid:
-        raise CliWorkerError('INVALID_ASSIGNMENT')
+        for field, values in (('write_paths', writes), ('test_paths', tests), ('check_outputs', outputs)):
+            if values:
+                raise CliWorkerError('INVALID_ASSIGNMENT',
+                                     detail={'field': field, 'paths': list(values), 'problem': 'scope'})
+        if payload.get('network'):
+            raise CliWorkerError('INVALID_ASSIGNMENT', detail={'field': 'network', 'paths': [], 'problem': 'scope'})
     return payload, role, caps
 
 
@@ -509,42 +630,60 @@ def _fingerprints(workspace, payload, *, observe=False):
     inputs = {}
     root = Path(workspace).resolve()
     may_create = set(payload['write_paths'] + payload['check_outputs'])
-    for name in sorted(set(sum((payload[key] for key in ('read_paths', 'write_paths', 'test_paths', 'check_outputs')), []))):
+    field_of = {}
+    for field in _SCOPE_FIELDS:
+        for name in payload[field]:
+            field_of.setdefault(name, field)
+    errors = []
+    for name in sorted(field_of):
         path = workspace / name
+        field = field_of[name]
         try:
             try:
                 ct_storage.reject_links(path, workspace)
             except ct_storage.LinkedPathError:
                 if not observe:
-                    raise
+                    errors.append(('link', field, name))
+                    continue
                 inputs[name] = 'LINK'  # a worker replaced it with a link; report, never follow
                 continue
             resolved = path.resolve()
             try:
                 relative = resolved.relative_to(root)
             except ValueError:
-                raise CliWorkerError('INVALID_ASSIGNMENT') from None
+                errors.append(('outside_workspace', field, name))
+                continue
             if any(part.casefold() == '.git' for part in relative.parts):
-                raise CliWorkerError('INVALID_ASSIGNMENT')
+                errors.append(('git_dir', field, name))
+                continue
             if not path.exists():
                 if not observe and name not in may_create:
-                    raise CliWorkerError('INVALID_ASSIGNMENT')
+                    errors.append(('missing', field, name))
+                    continue
                 inputs[name] = 'ABSENT'
                 continue
             if not path.is_file():
                 if not observe:
-                    raise CliWorkerError('INVALID_ASSIGNMENT')
+                    errors.append(('not_file', field, name))
+                    continue
                 inputs[name] = 'NOT_FILE'
                 continue
             digest = hashlib.sha256()
             with path.open('rb') as stream:
                 if not observe and name in may_create and os.fstat(stream.fileno()).st_nlink != 1:
-                    raise CliWorkerError('INVALID_ASSIGNMENT')
+                    errors.append(('link', field, name))
+                    continue
                 for chunk in iter(lambda: stream.read(1024 * 1024), b''):
                     digest.update(chunk)
             inputs[name] = digest.hexdigest()
-        except (OSError, RuntimeError, ct_storage.LinkedPathError):
-            raise CliWorkerError('INVALID_ASSIGNMENT') from None
+        except ct_storage.LinkedPathError:
+            errors.append(('link', field, name))
+        except (OSError, RuntimeError):
+            errors.append(('invalid_path', field, name))
+    if errors:
+        problem, field, _ = errors[0]
+        paths = [name for err_problem, err_field, name in errors if err_problem == problem and err_field == field]
+        raise CliWorkerError('INVALID_ASSIGNMENT', detail={'field': field, 'paths': paths, 'problem': problem})
     head = _git_output(workspace, '--verify', 'HEAD') if (workspace / '.git').exists() else None
     if head is not None and not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head):
         raise CliWorkerError('INVALID_WORKSPACE')
@@ -576,6 +715,102 @@ def _prompt(payload, role, caps):
             + json.dumps(contract, ensure_ascii=False) + '\nCapabilities: ' + ', '.join(caps)
             + '\nScope restrictions are ADVISORY; preserve other workers\' changes. '
             'Do not start nested agents or CLI sessions.\n\nTask:\n' + payload['prompt'])
+
+
+def _safe_detail_value(value, depth=0):
+    if depth > 4:
+        return False
+    if value is None or type(value) in (bool, int):
+        return True
+    if type(value) is float:
+        return math.isfinite(value)
+    if isinstance(value, str):
+        return len(value) <= 512
+    if isinstance(value, list):
+        return len(value) <= 512 and all(_safe_detail_value(item, depth + 1) for item in value)
+    if isinstance(value, dict):
+        return (len(value) <= 32
+                and all(isinstance(key, str) and 1 <= len(key) <= 64 and _safe_detail_value(item, depth + 1)
+                        for key, item in value.items()))
+    return False
+
+
+def _parse_reset_dt(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(('Z', 'z')):
+        text = text[:-1] + '+00:00'
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _earliest_reset(times):
+    if not times:
+        return None
+    if all(type(value) in (int, float) and math.isfinite(value) for value in times):
+        return min(times)
+    if all(isinstance(value, str) for value in times):
+        parsed = [_parse_reset_dt(value) for value in times]
+        if all(dt is not None for dt in parsed) and len({dt.tzinfo is not None for dt in parsed}) == 1:
+            return min(zip(parsed, times), key=lambda pair: pair[0])[1]
+        return min(times)
+    return times[0]
+
+
+def _quota_detail(catalog, model_entry):
+    if not isinstance(model_entry, dict):
+        return None
+    quota_group = model_entry.get('quota_group')
+    reset_time = None
+    if quota_group is not None and isinstance(catalog, dict):
+        groups = catalog.get('quota_groups')
+        if isinstance(groups, list):
+            group = next((item for item in groups if isinstance(item, dict) and item.get('id') == quota_group), None)
+            if group is not None and isinstance(group.get('buckets'), list):
+                buckets = [bucket for bucket in group['buckets'] if isinstance(bucket, dict)]
+                zero_times = [bucket.get('reset_time') for bucket in buckets
+                              if type(bucket.get('remaining_fraction')) in (int, float)
+                              and bucket.get('remaining_fraction') == 0
+                              and bucket.get('reset_time') is not None]
+                all_times = [bucket.get('reset_time') for bucket in buckets if bucket.get('reset_time') is not None]
+                reset_time = _earliest_reset(zero_times or all_times)
+    detail = {}
+    if quota_group is not None:
+        detail['quota_group'] = quota_group
+    if reset_time is not None:
+        detail['reset_time'] = reset_time
+    return detail or None
+
+
+def _with_quota(result, quota):
+    remaining = quota['remaining_fraction']
+    updated = dict(result)
+    updated['quota'] = {'remaining_fraction': remaining, 'quota_group': quota['quota_group']}
+    if type(remaining) in (int, float) and remaining < 0.1:
+        updated['quota_warning'] = True
+    return updated
+
+
+def _recheck_quota_exhausted(adapter, executable, workspace, env, model_id):
+    try:
+        catalog = adapter.inspect(executable, workspace, env)
+        models = catalog.get('models') if isinstance(catalog, dict) else None
+        if not isinstance(models, list):
+            return False, None
+        selected = next((item for item in models if isinstance(item, dict) and item.get('id') == model_id), None)
+        if selected is None:
+            return False, None
+        remaining = selected.get('remaining_fraction')
+        if type(remaining) in (int, float) and math.isfinite(remaining) and remaining == 0:
+            return True, _quota_detail(catalog, selected)
+    except Exception:
+        pass
+    return False, None
 
 
 def _checked_result(raw, payload, conversation):
@@ -611,6 +846,25 @@ def _checked_result(raw, payload, conversation):
                 or any(type(value) is not int or value < 0 for value in issues.values())):
             raise ValueError('invalid tool issues')
         result['tool_issues'] = dict(issues)
+    detail = raw.get('detail')
+    if detail is not None:
+        if not isinstance(detail, dict) or not _safe_detail_value(detail):
+            raise ValueError('invalid detail')
+        result['detail'] = dict(detail)
+    if 'quota' in raw and raw['quota'] is not None:
+        quota = raw['quota']
+        if (not isinstance(quota, dict) or set(quota) != {'remaining_fraction', 'quota_group'}
+                or (quota['remaining_fraction'] is not None
+                    and (type(quota['remaining_fraction']) not in (int, float)
+                         or not math.isfinite(quota['remaining_fraction'])
+                         or not 0 <= quota['remaining_fraction'] <= 1))
+                or (quota['quota_group'] is not None and not isinstance(quota['quota_group'], str))):
+            raise ValueError('invalid quota')
+        result['quota'] = dict(quota)
+    if 'quota_warning' in raw:
+        if type(raw['quota_warning']) is not bool:
+            raise ValueError('invalid quota_warning')
+        result['quota_warning'] = raw['quota_warning']
     return result
 
 
@@ -637,7 +891,8 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
         if remaining is not None and (type(remaining) not in (int, float) or not math.isfinite(remaining) or not 0 <= remaining <= 1):
             raise CliWorkerError('INVALID_MODEL_CATALOG')
         if remaining == 0:
-            raise CliWorkerError('MODEL_QUOTA_EXHAUSTED')
+            raise CliWorkerError('MODEL_QUOTA_EXHAUSTED', detail=_quota_detail(catalog, selected[0]))
+        preflight_quota = {'remaining_fraction': remaining, 'quota_group': selected[0].get('quota_group')}
         baseline = _fingerprints(workspace, payload)
         can_write = any(cap in caps for cap in _WRITE_CAPS) and bool(payload['write_paths'])
         extra = {key: payload[key] for key in ('effort', 'network') if key in payload}
@@ -672,12 +927,27 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
                                 raise CliWorkerError('BASELINE_CHANGED')
                             if store.run(connection, run_id, parse_metadata=False) is not None:
                                 raise CliWorkerError('RUN_ID_USED')
-                            if store.workspace_busy(connection, owner[2]):
-                                raise CliWorkerError('WORKSPACE_BUSY')
+                            own_holders = _this_store_holders(connection, owner)
+                            if own_holders:
+                                lease_holders = []
+                                registry = _LeaseRegistry(home)
+                                try:
+                                    with registry.transaction(create=False) as leases:
+                                        if leases is not None:
+                                            lease_holders = _check_and_prune_leases(
+                                                leases, owner[2], own_store_path=store.path, prune=False)
+                                except _STATE_FAILURES:
+                                    pass
+                                holders = own_holders + lease_holders
+                                raise CliWorkerError('WORKSPACE_BUSY', detail={'holders': holders},
+                                                     hint=_busy_hint(holders))
                             lease_error = None
+                            busy_holders = []
                             registry = _LeaseRegistry(home)
                             with registry.transaction(create=True) as leases:
-                                if _check_and_prune_leases(leases, owner[2]):
+                                busy_holders = _check_and_prune_leases(
+                                    leases, owner[2], own_store_path=store.path, prune=True)
+                                if busy_holders:
                                     lease_error = 'WORKSPACE_BUSY'
                                 else:
                                     existing = leases.execute(
@@ -697,6 +967,9 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
                                         'INSERT INTO leases (run_id, platform, workspace, store_path) VALUES (?,?,?,?)',
                                         (run_id, owner[0], owner[2], os.path.abspath(store.path)))
                             if lease_error is not None:
+                                if lease_error == 'WORKSPACE_BUSY':
+                                    raise CliWorkerError('WORKSPACE_BUSY', detail={'holders': busy_holders},
+                                                         hint=_busy_hint(busy_holders))
                                 raise CliWorkerError(lease_error)
                             # Commit or connection close can fail after the row is durable.
                             reservation_written = True
@@ -713,9 +986,12 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
                             _LeaseRegistry(home).delete(owner[0], run_id, store.path)
                         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                             raise
-                        return {'run_id': run_id, 'status': 'ERROR' if stopped or not started else 'UNKNOWN',
-                                'reason': reason, 'requires_ack': started, 'requested_model': payload['model'],
-                                'baseline': baseline}
+                        return _with_quota(
+                            {'run_id': run_id, 'status': 'ERROR' if stopped or not started else 'UNKNOWN',
+                             'reason': reason, 'requires_ack': started, 'requested_model': payload['model'],
+                             'baseline': baseline},
+                            preflight_quota,
+                        )
             except BaseException:
                 if handle is not None:
                     try:
@@ -726,15 +1002,20 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
                         pass
                 raise
             return _wait_for_result(handle, adapter, store, workspace, payload, baseline, conversation,
-                                    guarantees)
+                                    guarantees, executable=executable, env=env, quota=preflight_quota)
     except _STATE_FAILURES:
         if not reservation_written:
             raise
-        return {'run_id': run_id, 'status': 'UNKNOWN', 'reason': 'STATE_UNAVAILABLE',
-                'requested_model': payload['model'], 'requires_ack': True, 'baseline': baseline}
+        return _with_quota(
+            {'run_id': run_id, 'status': 'UNKNOWN', 'reason': 'STATE_UNAVAILABLE',
+             'requested_model': payload['model'], 'requires_ack': True, 'baseline': baseline},
+            preflight_quota,
+        )
 
 
-def _wait_for_result(handle, adapter, store, workspace, payload, baseline, conversation, guarantees):
+def _wait_for_result(handle, adapter, store, workspace, payload, baseline, conversation, guarantees,
+                     *, executable=None, env=None, quota=None):
+    quota_info = quota or {'remaining_fraction': None, 'quota_group': None}
     run_id = payload['run_id']
     try:
         capture = handle.wait(payload['timeout_seconds'])
@@ -743,8 +1024,11 @@ def _wait_for_result(handle, adapter, store, workspace, payload, baseline, conve
             store.finish(connection, run_id, stopped=False, reason='PROCESS_WAIT_FAILED')
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
-        return {'run_id': run_id, 'status': 'UNKNOWN', 'reason': 'PROCESS_WAIT_FAILED',
-                'requested_model': payload['model'], 'requires_ack': True, 'baseline': baseline}
+        return _with_quota(
+            {'run_id': run_id, 'status': 'UNKNOWN', 'reason': 'PROCESS_WAIT_FAILED',
+             'requested_model': payload['model'], 'requires_ack': True, 'baseline': baseline},
+            quota_info,
+        )
     stopped = getattr(capture, 'stopped', False) is True
     # Persist quiescence before invoking output handlers, so a handler crash is recoverable.
     with store.transaction() as connection:
@@ -760,11 +1044,20 @@ def _wait_for_result(handle, adapter, store, workspace, payload, baseline, conve
         except Exception as exc:
             result = {'status': 'ERROR', 'reason': _adapter_failure(exc, 'ADAPTER_DECODE_FAILED'),
                       'requested_model': payload['model'], 'conversation_id': None, 'effective_model': None}
+        if result.get('status') == 'ERROR' and result.get('reason') == 'CLI_FAILED' and executable is not None:
+            exhausted, quota_detail = _recheck_quota_exhausted(adapter, executable, workspace, env, payload['model'])
+            if exhausted:
+                result['reason'] = 'MODEL_QUOTA_EXHAUSTED'
+                if quota_detail is not None:
+                    result['detail'] = quota_detail
         with store.transaction() as connection:
             store.finish(connection, run_id, stopped=stopped, reason=result['reason'],
                          conversation_id=result.get('conversation_id'))
-    return dict(result, run_id=run_id, requires_ack=True, baseline=baseline,
-                workspace=str(workspace), reservation='EXCLUSIVE', guarantees=dict(guarantees))
+    return _with_quota(
+        dict(result, run_id=run_id, requires_ack=True, baseline=baseline,
+             workspace=str(workspace), reservation='EXCLUSIVE', guarantees=dict(guarantees)),
+        quota_info,
+    )
 
 
 def _ack_metadata(raw):
@@ -775,7 +1068,7 @@ def _ack_metadata(raw):
     if (not isinstance(scope, dict) or scope.keys() != set(_SCOPE_FIELDS)
             or not isinstance(baseline, dict) or baseline.keys() != {'head', 'inputs'}):
         raise StateError('STATE_UNAVAILABLE')
-    paths = {path for key in _SCOPE_FIELDS for path in _paths(scope[key])}
+    paths = {path for key in _SCOPE_FIELDS for path in _paths(scope[key], key)}
     head, inputs = baseline['head'], baseline['inputs']
     if ((head is not None and (not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head)))
             or not isinstance(inputs, dict) or inputs.keys() != paths
@@ -786,11 +1079,15 @@ def _ack_metadata(raw):
 
 
 def _ack(home, store, workspace, owner, payload):
-    if not isinstance(payload, dict) or set(payload) != {'run_id', 'evidence'} or not _identifier(payload.get('run_id')):
-        raise CliWorkerError('INVALID_PAYLOAD')
+    if not isinstance(payload, dict) or set(payload) != {'run_id', 'evidence'}:
+        raise CliWorkerError('INVALID_PAYLOAD', detail={'required': ['run_id', 'evidence']})
+    if not _identifier(payload['run_id']):
+        raise CliWorkerError('INVALID_PAYLOAD', detail={'field': 'run_id',
+                             'constraint': 'identifier matching [A-Za-z0-9][A-Za-z0-9._-]{0,127}'})
     evidence = payload['evidence']
     if not isinstance(evidence, str) or not evidence.strip() or len(evidence) > 8192 or '\x00' in evidence:
-        raise CliWorkerError('INVALID_PAYLOAD')
+        raise CliWorkerError('INVALID_PAYLOAD',
+                             detail={'field': 'evidence', 'constraint': 'non-empty string up to 8192 chars without NUL'})
     run_id = payload['run_id']
     lock_acquired = owned_active = False
     try:
@@ -820,7 +1117,8 @@ def _ack(home, store, workspace, owner, payload):
                     'baseline': baseline, 'observed': observed}
     except CliWorkerError as exc:
         if owned_active and not exc.requires_ack:
-            raise CliWorkerError(exc.reason, requires_ack=True, run_id=run_id) from None
+            raise CliWorkerError(exc.reason, requires_ack=True, run_id=run_id,
+                                 detail=exc.detail, hint=exc.hint) from None
         raise
     except _STATE_FAILURES as exc:
         if owned_active:
@@ -839,7 +1137,7 @@ def execute(cfg, env, home, provider, operation, payload, source_root):
         return _run(env, home, adapter, lock_base, workspace, owner, store, payload, source_root)
     if operation == 'inspect':
         if payload not in (None, {}):
-            raise CliWorkerError('INVALID_PAYLOAD')
+            raise CliWorkerError('INVALID_PAYLOAD', detail={'constraint': 'inspect takes no payload'})
         with ct_storage.locked(lock_base):
             with store.transaction(create=False) as connection:
                 if not store.activation(connection, owner)['enabled']:

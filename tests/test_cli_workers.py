@@ -284,7 +284,12 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(result['response'], 'private-response-marker')
         self.assertTrue(result['requires_ack'])
         self.assertEqual(result['baseline']['inputs']['output.txt'], 'ABSENT')
-        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2', work_item_id='item-2'))
+        busy = self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2', work_item_id='item-2')).as_dict()
+        self.assertEqual(busy['detail'], {'holders': [
+            {'source': 'this_store', 'provider': 'agy', 'run_id': 'run-1', 'state': 'NEEDS_ACK', 'same_chat': True},
+        ]})
+        self.assertIn('external ack agy', busy['hint'])
+        self.assertIn('run-1', busy['hint'])
         self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
         self.rejected('RUN_ID_USED', self.do_run)
         self.assertEqual(self.do_run(run_id='run-2', work_item_id='item-2')['status'], 'SUCCESS')
@@ -301,7 +306,9 @@ class CliWorkerTests(unittest.TestCase):
         self.assertFalse(self.adapter.prepared['can_shell'])
         self.env['CODEX_THREAD_ID'] = 'chat-two'
         self.enable()
-        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+        busy = self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2')).as_dict()
+        self.assertIs(busy['detail']['holders'][0]['same_chat'], False)
+        self.assertIn('its Leader must acknowledge', busy['hint'])
 
     def test_different_workspace_can_run_while_first_requires_ack(self):
         self.enable()
@@ -321,6 +328,7 @@ class CliWorkerTests(unittest.TestCase):
         status = workers.status(self.cfg, self.env, self.home)['agy']
         self.assertEqual(status['active_runs'], 0)
         self.assertIs(status.get('workspace_busy'), True)
+        self.assertTrue({'detail', 'hint', 'holders'}.isdisjoint(status))
         self.assertNotIn('run-1', json.dumps(status))
         self.assertNotIn('chat-one', json.dumps(status))
         nested = self.workspace / 'nested'
@@ -355,7 +363,12 @@ class CliWorkerTests(unittest.TestCase):
                 status = workers.status(self.cfg, self.env, self.home)['agy']
                 self.assertIs(status['workspace_busy'], True)
                 self.assertEqual(status['active_runs'], 0)
-                self.rejected('WORKSPACE_BUSY', self.do_run)
+                self.assertTrue({'detail', 'hint', 'holders'}.isdisjoint(status))
+                busy = self.rejected('WORKSPACE_BUSY', self.do_run).as_dict()
+                self.assertEqual(busy['detail'], {'holders': [
+                    {'source': 'other_store', 'platform': other, 'run_id': other_run},
+                ]})
+                self.assertIn('its Leader must acknowledge', busy['hint'])
                 self.rejected('WORKSPACE_BUSY', lambda: self.do_run(source_root=source))
                 self.start.assert_not_called()
 
@@ -621,10 +634,85 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_exhausted_model_rejected_but_unknown_quota_runs(self):
         self.enable()
-        self.adapter.remaining = 0
-        self.rejected('MODEL_QUOTA_EXHAUSTED', self.do_run)
+        catalog, detail = self.exhausted_catalog()
+        with mock.patch.object(self.adapter, 'inspect', return_value=catalog):
+            error = self.rejected('MODEL_QUOTA_EXHAUSTED', self.do_run).as_dict()
+        self.assertEqual(error['detail'], detail)
+        self.assertIs(error['requires_ack'], False)
+        self.start.assert_not_called()
         self.adapter.remaining = None
-        self.assertEqual(self.do_run()['status'], 'SUCCESS')
+        result = self.do_run()
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['quota'], {'remaining_fraction': None, 'quota_group': None})
+        self.assertNotIn('quota_warning', result)
+
+    def exhausted_catalog(self):
+        quota_group = 'group-a'
+        reset_time = '2026-12-06T10:00:00Z'
+        catalog = {
+            'models': [{'id': 'model-a', 'label': 'Model A', 'quota_group': quota_group, 'remaining_fraction': 0}],
+            'quota_groups': [{'id': quota_group, 'buckets': [
+                {'remaining_fraction': 0, 'reset_time': '2026-12-06T11:00:00Z'},
+                {'remaining_fraction': 0.5, 'reset_time': '2026-12-06T09:00:00Z'},
+                {'remaining_fraction': 0, 'reset_time': reset_time},
+            ]}],
+        }
+        return catalog, {'quota_group': quota_group, 'reset_time': reset_time}
+
+    def test_cli_failure_rechecks_quota_without_releasing_the_reservation(self):
+        self.enable()
+        exhausted, detail = self.exhausted_catalog()
+        available = dict(exhausted, models=[dict(exhausted['models'][0], remaining_fraction=0.3)])
+        decoded = {'status': 'ERROR', 'reason': 'CLI_FAILED', 'conversation_id': 'observed-session'}
+        cases = (
+            (exhausted, 'MODEL_QUOTA_EXHAUSTED', detail),
+            (RuntimeError('model re-inspect failed'), 'CLI_FAILED', None),
+        )
+        for index, (recheck, reason, expected_detail) in enumerate(cases):
+            run_id = f'quota-recheck-{index}'
+            with self.subTest(reason=reason), \
+                    mock.patch.object(self.adapter, 'inspect', side_effect=[available, recheck]) as inspect, \
+                    mock.patch.object(self.adapter, 'decode', return_value=decoded):
+                result = self.do_run(run_id=run_id)
+                self.assertEqual((result['status'], result['reason']), ('ERROR', reason))
+                self.assertIs(result['requires_ack'], True)
+                self.assertEqual(result['conversation_id'], 'observed-session')
+                self.assertEqual(result.get('detail'), expected_detail)
+                self.assertEqual(result['quota'], {'remaining_fraction': 0.3, 'quota_group': 'group-a'})
+                self.assertEqual(inspect.call_count, 2)
+                self.assertEqual(self.ack(run_id)['status'], 'ACKNOWLEDGED')
+
+    def test_quota_warning_is_present_only_below_threshold(self):
+        self.enable()
+        for index, remaining in enumerate((0.09, 0.1, 0.11)):
+            with self.subTest(remaining=remaining):
+                self.adapter.remaining = remaining
+                run_id = f'quota-warning-{index}'
+                result = self.do_run(run_id=run_id)
+                self.assertEqual(result['status'], 'SUCCESS')
+                self.assertEqual(result['quota']['remaining_fraction'], remaining)
+                if remaining < 0.1:
+                    self.assertIs(result['quota_warning'], True)
+                else:
+                    self.assertNotIn('quota_warning', result)
+                self.ack(run_id)
+
+    def test_invalid_payload_details_identify_bad_or_missing_fields(self):
+        self.enable()
+        cases = (
+            ({'field': 'timeout_seconds', 'constraint': 'number between 1 and 3600'},
+             lambda: self.do_run(timeout_seconds=5400)),
+            ({'field': ['unexpected'], 'constraint': 'unknown field'},
+             lambda: self.do_run(unexpected='private-value')),
+            ({'missing': ['model', 'prompt', 'read_paths', 'variant', 'work_item_id', 'write_paths']},
+             lambda: workers.execute(self.cfg, self.env, self.home, 'agy', 'run', {'run_id': 'run-1'}, ROOT)),
+            ({'required': ['run_id', 'evidence']},
+             lambda: workers.execute(self.cfg, self.env, self.home, 'agy', 'ack', {'run_id': 'run-1'}, ROOT)),
+        )
+        for detail, action in cases:
+            with self.subTest(detail=detail):
+                self.assertEqual(self.rejected('INVALID_PAYLOAD', action).as_dict()['detail'], detail)
+        self.start.assert_not_called()
 
     def test_unknown_model_or_payload_and_untrusted_session_rejected(self):
         self.enable()
@@ -677,9 +765,21 @@ class CliWorkerTests(unittest.TestCase):
         self.enable()
         for variant, test_paths in (('ct-developer', []), ('ct-test-engineer', ['output.txt'])):
             with self.subTest(variant=variant):
-                self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(
+                error = self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(
                     variant=variant, test_paths=test_paths, check_outputs=['output.txt', 'input.txt']))
+                self.assertEqual(error.as_dict()['detail'],
+                                 {'field': 'check_outputs', 'paths': ['input.txt'], 'problem': 'scope'})
         self.assertIsNone(self.adapter.prepared)
+        self.start.assert_not_called()
+
+    def test_invalid_read_paths_report_path_and_problem_before_launch(self):
+        self.enable()
+        (self.workspace / 'directory').mkdir()
+        for path, problem in (('missing.txt', 'missing'), ('directory', 'not_file'), ('.git/HEAD', 'git_dir')):
+            with self.subTest(path=path):
+                error = self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(read_paths=[path]))
+                self.assertEqual(error.as_dict()['detail'],
+                                 {'field': 'read_paths', 'paths': [path], 'problem': problem})
         self.start.assert_not_called()
 
     def test_ack_observes_read_input_deleted_or_replaced_by_directory(self):

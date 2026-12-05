@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 
 import ct_cli_process as process
 
@@ -132,7 +133,9 @@ def _json(payload):
 
 def _probe(executable, workspace, env, argv):
     capture = process.start(_invocation(executable, workspace, env, argv)).wait(_PROBE_TIMEOUT)
-    if (capture.reason != 'EXITED' or capture.returncode != 0 or not capture.stopped
+    if not capture.stopped:
+        raise AdapterError('PROBE_NOT_STOPPED')  # never retried: the first probe may still run
+    if (capture.reason != 'EXITED' or capture.returncode != 0
             or len(capture.stdout) > process.STDOUT_LIMIT):
         raise AdapterError('PROBE_FAILED')
     return capture.stdout.decode('utf-8', errors='strict')
@@ -222,14 +225,27 @@ def _quota(payload, models):
 
 
 def inspect(executable, workspace, env):
-    try:
-        models = _models(_probe(executable, workspace, env, ('models',)))
-    except process.ProcessError as exc:
-        if exc.reason == 'UNSUPPORTED_PLATFORM':
-            raise AdapterError('UNSUPPORTED_PLATFORM') from None
-        raise AdapterError('MODELS_UNAVAILABLE') from None
-    except (AdapterError, UnicodeError, ValueError):
-        raise AdapterError('MODELS_UNAVAILABLE') from None
+    for attempt in range(2):
+        try:
+            models = _models(_probe(executable, workspace, env, ('models',)))
+            break
+        except process.ProcessError as exc:
+            if exc.reason == 'UNSUPPORTED_PLATFORM':
+                raise AdapterError('UNSUPPORTED_PLATFORM') from None
+            if attempt == 0 and getattr(exc, 'stopped', False) is True:
+                time.sleep(1)
+                continue
+            raise AdapterError('MODELS_UNAVAILABLE') from None
+        except AdapterError as exc:
+            if attempt == 0 and exc.reason in ('PROBE_FAILED', 'INVALID_MODEL_CATALOG'):
+                time.sleep(1)
+                continue
+            raise AdapterError('MODELS_UNAVAILABLE') from None
+        except (UnicodeError, ValueError):
+            if attempt == 0:
+                time.sleep(1)
+                continue
+            raise AdapterError('MODELS_UNAVAILABLE') from None
     quota_status, groups = 'UNKNOWN', []
     try:
         payload = _json(_probe(executable, workspace, env,
@@ -394,6 +410,7 @@ def decode(capture, *, workspace, model, conversation_id):
                 if isinstance(response, str) and response.strip():
                     result['response'] = response[:_UNTRUSTED_RESPONSE_LIMIT]
                 result['response_untrusted'] = True
+                result['detail'] = {'rule': 'collab_tool'}
             return failed(issue)
         if capture.returncode != 0:
             return failed('CLI_FAILED')
