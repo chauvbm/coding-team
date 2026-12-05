@@ -145,7 +145,6 @@ def _strip_patch(match):
 
 _PS_PROGRAMS = {'powershell', 'pwsh'}
 _UNWRAP_SHELLS = {'cmd', 'bash', 'sh', 'zsh'}
-_PS_FIRST_WORD = re.compile(r'\s*(?:"([^"]*)"|\'([^\']*)\'|(\S+))(.*)', re.DOTALL)
 _PS_OPT_SHAPE = re.compile(r'^([A-Za-z]+)(?:[:=](.*))?$', re.DOTALL)
 _PS_FALLBACK_OPT = re.compile(r'(?:^|\s)[-/]([A-Za-z]+)(?=$|\s|[:="\'])')
 
@@ -188,74 +187,73 @@ def _ps_fallback(tail):
     return False
 
 
+_PS_WORD = re.compile(r'(?<![\w.-])(?:powershell|pwsh)(?:\.exe)?(?![\w.-])', re.IGNORECASE)
+_SHELL_RUN_FLAG = re.compile(r'(?:-[a-z]*c|/c|/k|-command)', re.IGNORECASE)  # -c, -lc, -ec, /c ...
+
+
+def _ps_walk(tokens, start, depth):
+    """Walk powershell's own options from tokens[start] (the program word)."""
+    i = start + 1
+    while i < len(tokens):
+        token = tokens[i]
+        if len(token) < 2 or token[0] not in '-/' or not token[1].isalpha():
+            inner = token if len(tokens) == i + 1 else shlex.join(tokens[i:])
+            return _encoded_powershell(inner, depth + 1)
+        match = _PS_OPT_SHAPE.match(token[1:])
+        if not match:
+            # A quoted option list such as Start-Process -ArgumentList '-enc X': read its options too.
+            inner = _tokens(token)
+            if inner and _ps_walk(['powershell', *inner], 0, depth + 1):
+                return True
+            i += 1
+            continue
+        name, inline_val = match.group(1).lower(), match.group(2)
+        if _ps_is_encoded_opt(name):
+            return True
+        if _ps_is_command_opt(name):
+            parts = []
+            if inline_val is not None:
+                parts.append(inline_val)
+            if i + 1 < len(tokens):
+                parts.append(tokens[i + 1] if len(tokens) == i + 2 and not parts else shlex.join(tokens[i + 1:]))
+            inner = ' '.join(parts)
+            return bool(inner) and _encoded_powershell(inner, depth + 1)
+        if _ps_is_file_opt(name):
+            return False
+        if _ps_takes_value_opt(name):
+            i += 1 if inline_val is not None else 2
+            continue
+        i += 1
+    return False
+
+
 def _encoded_powershell_segments(command, depth):
     for segment in _segments(command):
         tokens = _tokens(segment)
         if tokens is None:
-            word_match = _PS_FIRST_WORD.match(segment)
-            if not word_match:
-                continue
-            word = next(group for group in word_match.groups()[:3] if group is not None)
-            tail = word_match.group(4)
-            program = _program(word)
+            # Unparsable: check the options after every powershell word (fail closed on an encoded one).
+            if any(_ps_fallback(segment[match.end():]) for match in _PS_WORD.finditer(segment)):
+                return True
+            flag_match = re.search(r'(?:^|\s)(?:-[a-z]*c|/c|/k)(?=$|\s)', segment, re.IGNORECASE)
+            if flag_match and _program(segment.split(None, 1)[0]) in _UNWRAP_SHELLS:
+                inner = segment[flag_match.end():].strip()
+                if len(inner) >= 2 and inner[0] in '"\'' and inner[-1] == inner[0]:
+                    inner = inner[1:-1]
+                if _encoded_powershell(inner, depth + 1):
+                    return True
+            continue
+        for index, token in enumerate(tokens):
+            program = _program(token)
+            # Any position: env/nohup/start/Start-Process/xargs can launch powershell indirectly.
+            if program in _PS_PROGRAMS and _ps_walk(tokens, index, depth):
+                return True
             if program in _UNWRAP_SHELLS:
-                flag_match = re.search(r'(?:^|\s)(?:-c|/c|/k)(?=$|\s)', tail, re.IGNORECASE)
-                if flag_match:
-                    inner = tail[flag_match.end():].lstrip()
-                    if inner and inner[0] in '"\'':
-                        if len(inner) >= 2 and inner[-1] == inner[0]:
-                            inner = inner[1:-1]
-                        else:
-                            inner = inner[1:]
+                flag = next((i for i, item in enumerate(tokens[index + 1:], index + 1)
+                             if _SHELL_RUN_FLAG.fullmatch(item)), None)
+                if flag is not None and flag + 1 < len(tokens):
+                    inner = tokens[flag + 1] if len(tokens) == flag + 2 else shlex.join(tokens[flag + 1:])
                     if _encoded_powershell(inner, depth + 1):
                         return True
-                continue
-            if program in _PS_PROGRAMS and _ps_fallback(tail):
-                return True
-            continue
-        if not tokens:
-            continue
-        program = _program(tokens[0])
-        if program in _UNWRAP_SHELLS:
-            flag = next((i for i, token in enumerate(tokens[1:], 1) if token.lower() in _SHELL_FLAGS), None)
-            if flag is not None and flag + 1 < len(tokens):
-                inner = tokens[flag + 1] if len(tokens) == flag + 2 else shlex.join(tokens[flag + 1:])
-                if _encoded_powershell(inner, depth + 1):
-                    return True
-            continue
-        if program not in _PS_PROGRAMS:
-            continue
-        i = 1
-        while i < len(tokens):
-            token = tokens[i]
-            if len(token) < 2 or token[0] not in '-/' or not token[1].isalpha():
-                inner = token if len(tokens) == i + 1 else shlex.join(tokens[i:])
-                if _encoded_powershell(inner, depth + 1):
-                    return True
-                break
-            match = _PS_OPT_SHAPE.match(token[1:])
-            if not match:
-                i += 1
-                continue
-            name, inline_val = match.group(1).lower(), match.group(2)
-            if _ps_is_encoded_opt(name):
-                return True
-            if _ps_is_command_opt(name):
-                parts = []
-                if inline_val is not None:
-                    parts.append(inline_val)
-                if i + 1 < len(tokens):
-                    parts.append(tokens[i + 1] if len(tokens) == i + 2 and not parts else shlex.join(tokens[i + 1:]))
-                inner = ' '.join(parts)
-                if inner and _encoded_powershell(inner, depth + 1):
-                    return True
-                break
-            if _ps_is_file_opt(name):
-                break
-            if _ps_takes_value_opt(name):
-                i += 1 if inline_val is not None else 2
-                continue
-            i += 1
     return False
 
 

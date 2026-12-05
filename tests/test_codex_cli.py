@@ -367,7 +367,14 @@ class CodexTests(unittest.TestCase):
             'powershell -Command "powershell -ec X"',
             'cmd /c "powershell -enc X"',
             "tools.exec_command({cmd:'powershell -enc X'})",
+            # Indirect launchers and combined shell flags (security review 2026-12-06).
+            'env powershell -enc X', 'nohup pwsh -ec X', 'xargs powershell -e X',
+            "Start-Process powershell -ArgumentList '-enc X'", 'bash -lc "powershell -enc X"',
         )
+        for harmless in ('git grep -n powershell -- docs', 'rg -n "pwsh -enc" docs',
+                         "echo 'powershell -enc' > notes.md"):
+            with self.subTest(harmless=harmless):
+                self.assertIsNone(codex._protected_read_rule(harmless))
         cases = [(command, 'encoded_powershell') for command in encoded] + [
             ('powershell -Command "[Convert]::FromBase64String(\'eA==\')"', 'base64_decode'),
             ('Get-Content fixture/auth.json', 'credential_path'),
