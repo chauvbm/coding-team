@@ -373,6 +373,9 @@ class CodexTests(unittest.TestCase):
             # Unmodelled launchers fail closed (security review 2026-12-06).
             'cmd /cpowershell -enc X', 'cmd /r powershell -enc X', 'dash -c "powershell -ec X"',
             'fish -c "pwsh -e X"',
+            # Obfuscation and unsafe options on a "read-only" tool (security review 2026-12-06).
+            'cmd /c p^ower^shell -e^nc X', 'cmd /c "powershell" "-enc" X',
+            'rg --pre "powershell -enc X" x',
         )
         for harmless in ('git grep -n powershell -- docs', 'rg -n "pwsh -enc" docs',
                          'git grep -n -e "powershell -enc" -- docs', 'powershell -Command "git status"'):

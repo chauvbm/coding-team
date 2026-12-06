@@ -258,9 +258,12 @@ def _encoded_powershell_segments(command, depth):
         # Fail closed for launchers the walk does not model (cmd /cpowershell, cmd /r, dash -c, ...):
         # outside read-only search tools, check the options after every powershell word in the text.
         first = _program(tokens[0]) if tokens else ''
-        searching = first in _READ_ONLY_PROGRAMS or (
-            first == 'git' and len(tokens) > 1 and tokens[1].lower() in _READ_ONLY_GIT)
-        if not searching and any(_ps_fallback(segment[match.end():]) for match in _PS_ANYWHERE.finditer(segment)):
+        searching = (first in _READ_ONLY_PROGRAMS and _options_safe(tokens, git=False)) or (
+            first == 'git' and len(tokens) > 1 and tokens[1].lower() in _READ_ONLY_GIT
+            and _options_safe(tokens, git=True))
+        # Drop cmd carets and quotes so p^ower"shell" -"enc" reads as powershell -enc.
+        plain = re.sub(r'[\^"\'`]', '', segment)
+        if not searching and any(_ps_fallback(plain[match.end():]) for match in _PS_ANYWHERE.finditer(plain)):
             return True
     return False
 
