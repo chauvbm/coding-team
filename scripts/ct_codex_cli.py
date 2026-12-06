@@ -188,6 +188,7 @@ def _ps_fallback(tail):
 
 
 _PS_WORD = re.compile(r'(?<![\w.-])(?:powershell|pwsh)(?:\.exe)?(?![\w.-])', re.IGNORECASE)
+_PS_ANYWHERE = re.compile(r'(?:powershell|pwsh)(?:\.exe)?(?![\w.-])', re.IGNORECASE)  # also /cpowershell
 _SHELL_RUN_FLAG = re.compile(r'(?:-[a-z]*c|/c|/k|-command)', re.IGNORECASE)  # -c, -lc, -ec, /c ...
 
 
@@ -254,6 +255,13 @@ def _encoded_powershell_segments(command, depth):
                     inner = tokens[flag + 1] if len(tokens) == flag + 2 else shlex.join(tokens[flag + 1:])
                     if _encoded_powershell(inner, depth + 1):
                         return True
+        # Fail closed for launchers the walk does not model (cmd /cpowershell, cmd /r, dash -c, ...):
+        # outside read-only search tools, check the options after every powershell word in the text.
+        first = _program(tokens[0]) if tokens else ''
+        searching = first in _READ_ONLY_PROGRAMS or (
+            first == 'git' and len(tokens) > 1 and tokens[1].lower() in _READ_ONLY_GIT)
+        if not searching and any(_ps_fallback(segment[match.end():]) for match in _PS_ANYWHERE.finditer(segment)):
+            return True
     return False
 
 
