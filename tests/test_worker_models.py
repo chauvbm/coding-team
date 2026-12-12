@@ -1,4 +1,4 @@
-"""Worker model policy: latest vendor version, allowed vendors and families."""
+"""Worker model policy: allowed vendors and families, latest version within each family."""
 import json
 from pathlib import Path
 import shutil
@@ -47,20 +47,26 @@ class PolicyTests(unittest.TestCase):
             'gemini-pro-orchestrator-neon': 'UNRECOGNIZED_MODEL',
             'claude-opus-5-5-high': 'VENDOR_NOT_ALLOWED', 'claude-sonnet-5-5-low': 'VENDOR_NOT_ALLOWED'})
 
-    def test_codex_uses_only_latest_sol(self):
+    def test_codex_uses_latest_sol_and_latest_astra(self):
         self.assertEqual(verdicts('codex', CODEX_IDS), {
-            'gpt-6.2-sol': 'OK', 'gpt-6.2-astra': 'FAMILY_NOT_ALLOWED', 'gpt-6.1-terra': 'OLDER_VERSION',
-            'gpt-6.1-sol': 'OLDER_VERSION', 'gpt-6-luna': 'OLDER_VERSION', 'gpt-5.6-luna': 'OLDER_VERSION',
+            'gpt-6.2-sol': 'OK', 'gpt-6.2-astra': 'OK', 'gpt-6.1-terra': 'FAMILY_NOT_ALLOWED',
+            'gpt-6.1-sol': 'OLDER_VERSION', 'gpt-6-luna': 'FAMILY_NOT_ALLOWED', 'gpt-5.6-luna': 'FAMILY_NOT_ALLOWED',
             'codex-auto-review': 'UNRECOGNIZED_MODEL'})
 
-    def test_latest_version_counts_every_family_of_the_vendor(self):
-        # A newer premium-only release makes the older allowed family ineligible.
-        result = verdicts('codex', ['gpt-6.3-astra', 'gpt-6.2-sol'])
-        self.assertEqual(result, {'gpt-6.3-astra': 'FAMILY_NOT_ALLOWED', 'gpt-6.2-sol': 'OLDER_VERSION'})
+    def test_newer_premium_family_does_not_retire_the_economical_one(self):
+        # Families are parallel price tiers: a newer Astra must not make the current Sol ineligible.
+        self.assertEqual(verdicts('codex', ['gpt-6.3-astra', 'gpt-6.2-sol']),
+                         {'gpt-6.3-astra': 'OK', 'gpt-6.2-sol': 'OK'})
 
-    def test_new_release_moves_eligibility_forward(self):
-        result = verdicts('agy', ['gemini-4-neon-high', 'gemini-4.5-hydrogen-high'])
-        self.assertEqual(result, {'gemini-4-neon-high': 'OLDER_VERSION', 'gemini-4.5-hydrogen-high': 'OK'})
+    def test_latest_version_is_computed_per_family(self):
+        result = verdicts('codex', ['gpt-6.3-sol', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.4-terra'])
+        self.assertEqual(result, {'gpt-6.3-sol': 'OK', 'gpt-6.2-sol': 'OLDER_VERSION', 'gpt-6.2-astra': 'OK',
+                                  'gpt-6.4-terra': 'FAMILY_NOT_ALLOWED'})
+
+    def test_new_release_moves_eligibility_forward_within_a_family(self):
+        result = verdicts('agy', ['gemini-4-neon-high', 'gemini-4.5-neon-low', 'gemini-4-hydrogen-high'])
+        self.assertEqual(result, {'gemini-4-neon-high': 'OLDER_VERSION', 'gemini-4.5-neon-low': 'OK',
+                                  'gemini-4-hydrogen-high': 'OK'})
 
     def test_provider_without_policy_is_unconstrained(self):
         annotated = wm.annotate('other', models(['model-a']), wm.load_policy(ROOT))
@@ -99,7 +105,7 @@ class LoadTests(unittest.TestCase):
     def test_shipped_policy_loads(self):
         self.assertEqual(wm.load_policy(ROOT), {
             'agy': {'vendors': frozenset({'gemini'}), 'families': None},
-            'codex': {'vendors': frozenset({'gpt'}), 'families': frozenset({'sol'})},
+            'codex': {'vendors': frozenset({'gpt'}), 'families': frozenset({'sol', 'astra'})},
         })
 
     def test_rejects_missing_families_null_codex_families_and_empty_vendors(self):

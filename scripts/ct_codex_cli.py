@@ -17,7 +17,9 @@ import ct_cli_process as process
 from ct_agy_cli import AdapterError, _inside, _json
 
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,159}\Z')
-_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
+# Codex adds effort levels over time; the model catalog says which a model has. Only the shape is
+# fixed here, because the value is written into a -c override.
+_EFFORT = re.compile(r'[a-z][a-z0-9_-]{0,31}\Z')
 _PROBE_TIMEOUT = 60
 # The alpha CLI still exposes collaboration.spawn_agent with these off; decode() fails such turns.
 _DISABLED_FEATURES = ('multi_agent', 'multi_agent_v2', 'apps', 'hooks', 'memories', 'plugins', 'image_generation',
@@ -484,7 +486,7 @@ def inspect(executable, workspace, env):
             levels = entry.get('supported_reasoning_levels') or []
             efforts = [level.get('effort') if isinstance(level, dict) else level for level in levels]
             if (not isinstance(label, str) or len(label) > 500 or not isinstance(levels, list)
-                    or any(value not in _EFFORTS for value in efforts)):
+                    or any(not isinstance(value, str) or not _EFFORT.match(value) for value in efforts)):
                 raise ValueError('invalid model fields')
             default = entry.get('default_reasoning_level')
             models.append({'id': slug, 'label': label, 'efforts': efforts,
@@ -531,7 +533,7 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
     if (not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode('utf-8')) > 800000
             or not isinstance(model, str) or not _ID.fullmatch(model)
             or (conversation_id is not None and (not isinstance(conversation_id, str) or not _ID.fullmatch(conversation_id)))
-            or (effort is not None and effort not in _EFFORTS)
+            or (effort is not None and (not isinstance(effort, str) or not _EFFORT.match(effort)))
             or type(network) is not bool or (network and not can_write)
             or isinstance(timeout, bool) or not isinstance(timeout, (int, float))
             or not math.isfinite(timeout) or not 0 < timeout <= 86400

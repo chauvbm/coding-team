@@ -112,10 +112,16 @@ class CodexTests(unittest.TestCase):
                 self.assertEqual(event['item']['text'], 'x' * 4096 + '...[truncated 1 chars]')
 
     def test_prepare_rejects_bad_input(self):
-        for changes in ({'model': 'bad model'}, {'effort': 'turbo'}, {'timeout': float('nan')},
+        for changes in ({'model': 'bad model'}, {'effort': 'high" x'}, {'effort': 'High'}, {'effort': ''},
+                        {'effort': 3}, {'timeout': float('nan')},
                         {'conversation_id': '../x'}, {'prompt': ' '}, {'can_write': 1}):
             with self.subTest(changes=changes), self.assertRaises(codex.AdapterError):
                 self.prepare(**changes)
+
+    def test_prepare_accepts_a_new_well_formed_effort(self):
+        # The catalog, not a fixed list, says which efforts a model has; prepare only rejects unsafe text.
+        argv = list(self.prepare(effort='persistent').argv)
+        self.assertIn('model_reasoning_effort="persistent"', arg(argv, '-c'))
 
     def test_environment_is_filtered(self):
         environment = {'CLAUDE_CODE_SESSION_ID': 'leader', 'OPENAI_API_KEY': 'fake', 'CUSTOM_SECRET': 'x',
@@ -191,6 +197,25 @@ class CodexTests(unittest.TestCase):
                                              'default_effort': 'low', 'quota_group': None,
                                              'remaining_fraction': None}])
         self.assertEqual(result['quota_status'], 'UNKNOWN')
+
+    def test_inspect_keeps_models_with_new_efforts(self):
+        catalog = {'models': [
+            {'slug': 'gpt-6.3-astra', 'display_name': 'GPT-6.3-Astra', 'visibility': 'list',
+             'supported_reasoning_levels': [{'effort': 'high'}, {'effort': 'persistent'}],
+             'default_reasoning_level': 'persistent'},
+            {'slug': 'gpt-6.2-sol', 'visibility': 'list', 'supported_reasoning_levels': ['low']}]}
+        with patch.object(codex, '_probe', return_value=json.dumps(catalog)):
+            result = codex.inspect(self.binary, self.workspace, {})
+        self.assertEqual([(m['id'], m['efforts'], m['default_effort']) for m in result['models']],
+                         [('gpt-6.3-astra', ['high', 'persistent'], 'persistent'), ('gpt-6.2-sol', ['low'], None)])
+
+    def test_inspect_rejects_malformed_efforts(self):
+        for effort in ('bad effort', 'x"y', None, 7, 'a' * 33):
+            catalog = {'models': [{'slug': 'gpt-6.2-sol', 'supported_reasoning_levels': [{'effort': effort}]}]}
+            with self.subTest(effort=effort), patch.object(codex, '_probe', return_value=json.dumps(catalog)):
+                with self.assertRaises(codex.AdapterError) as raised:
+                    codex.inspect(self.binary, self.workspace, {})
+                self.assertEqual(raised.exception.reason, 'MODELS_UNAVAILABLE')
 
     def test_inspect_failure_is_stable(self):
         for payload in ('not json', json.dumps({'models': []}), json.dumps({'models': [{'slug': 'bad slug'}]})):

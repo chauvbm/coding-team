@@ -1,8 +1,10 @@
 """External worker model policy.
 
-Workers may use only the newest version of an allowed vendor, and only allowed
-families. An older version is often dearer than a newer, stronger family, so
-the latest version is computed per vendor over every listed family.
+Workers may use only allowed vendors and families, and only the newest version
+within each family. Families are parallel price tiers (for example economical
+Sol beside premium Astra) with their own release cadence, so a newer premium
+release must not retire the current economical model; the Leader picks the
+family by difficulty. An older version of the same family is never eligible.
 """
 from __future__ import annotations
 
@@ -72,8 +74,8 @@ def annotate(provider, models, policy):
     parsed = [parse(model.get('id')) for model in models]
     latest = {}
     for item in parsed:
-        if item is not None and item[1] > latest.get(item[0], ()):
-            latest[item[0]] = item[1]
+        if item is not None and item[1] > latest.get((item[0], item[2]), ()):
+            latest[(item[0], item[2])] = item[1]
     result = []
     for model, item in zip(models, parsed):
         entry = dict(model)
@@ -85,10 +87,10 @@ def annotate(provider, models, policy):
                 reason = 'UNRECOGNIZED_MODEL'
             elif item[0] not in rule['vendors']:
                 reason = 'VENDOR_NOT_ALLOWED'
-            elif item[1] != latest[item[0]]:
-                reason = 'OLDER_VERSION'
             elif rule['families'] is not None and item[2] not in rule['families']:
                 reason = 'FAMILY_NOT_ALLOWED'
+            elif item[1] != latest[(item[0], item[2])]:
+                reason = 'OLDER_VERSION'
         entry.update(eligible=reason is None, ineligible_reason=reason)
         result.append(entry)
     return result

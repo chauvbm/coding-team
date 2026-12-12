@@ -7,7 +7,7 @@
     },
     "codex": {
       "vendors": ["gpt"],
-      "families": ["sol"]
+      "families": ["sol", "astra"]
     }
   }
 }

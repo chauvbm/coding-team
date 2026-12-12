@@ -9,7 +9,7 @@ The Leader usually runs a premium model. Spend it on coordination, Specs, Plans 
 | Work | Executor | Model guidance (choose from `inspect`) |
 | --- | --- | --- |
 | Implementation with its own test runs, default from L1 up | Agy | An economical eligible family (for example Gemini Hydrogen) at high or xhigh; a stronger family (for example Neon) for hard parts or after a failed repair |
-| Independent tests and checks, diagnosis that needs an isolated sandbox, review that runs checks | Codex | The eligible Sol model, effort `high`; `xhigh` for hard diagnosis |
+| Independent tests and checks, diagnosis that needs an isolated sandbox, review that runs checks | Codex | The eligible Sol model, effort `high`; `xhigh`, or the eligible Astra model, for hard diagnosis |
 | Independent review of a CLI worker's change | Codex first when enabled and it has quota: it runs checks in a read-only sandbox and finds more defects | Never the author's executor and model |
 | No CLI worker suitable or available | Native subagent | Tier from the platform config |
 | L0 edits and explanations | Leader | - |
@@ -25,7 +25,7 @@ A fresh turn of the author's same executor and family is never independent revie
 
 ## Model policy
 
-[`worker-model-policy.json`](worker-model-policy.json) limits each provider to allowed vendors and families, and to the newest version of that vendor. An older version can cost more than a newer, stronger family, so the newest version is computed across every family the vendor lists. Today this means Agy uses only Gemini models (not the Claude models it also offers) and Codex uses only the newest Sol model. If the newest version has no allowed family, no model is eligible and the Leader uses a native subagent.
+[`worker-model-policy.json`](worker-model-policy.json) limits each provider to allowed vendors and families, and to the newest version within each family. Families are parallel price tiers with their own release cadence, so a newer premium release does not retire the current economical model; an older version of the same family is never eligible. Today this means Agy uses only Gemini models (not the Claude models it also offers) and Codex uses the newest Sol (economical, the default) or the newest Astra (premium, for hard work); the Leader chooses by difficulty. If no allowed family has a model, no model is eligible and the Leader uses a native subagent.
 
 `inspect` marks each model with `eligible` and, when not eligible, `ineligible_reason` (`VENDOR_NOT_ALLOWED`, `OLDER_VERSION`, `FAMILY_NOT_ALLOWED` or `UNRECOGNIZED_MODEL`). `run` refuses an ineligible model with `MODEL_NOT_ELIGIBLE` before launching anything.
 
@@ -58,7 +58,7 @@ Use the installed `coding_team.py` with the workspace selected as the tool's wor
 }
 ```
 
-For Codex, `"network": true` (writer turns only) allows package installs for that turn. Add `"effort"` with one of the model's listed `efforts` (for example `"high"`); Agy encodes effort in the model ID and refuses `effort`. `timeout_seconds` defaults to `600` (max `3600`). A CLI worker turn's deadline is its own `timeout_seconds`, chosen by difficulty, not `review_deadline_seconds`.
+For Codex, `"network": true` (writer turns only) allows package installs for that turn. Add `"effort"` with one of the model's listed `efforts` (for example `"high"`; new Codex levels such as `"persistent"` are accepted when the catalog lists them); Agy encodes effort in the model ID and refuses `effort`. `timeout_seconds` defaults to `600` (max `3600`). A CLI worker turn's deadline is its own `timeout_seconds`, chosen by difficulty, not `review_deadline_seconds`.
 
 Give writing roles explicit relative file paths. For `ct-test-engineer`, provide `test_paths` covering the assigned writes. `check_outputs` is only for writer roles (within `write_paths` for `ct-developer`, or `test_paths` for `ct-test-engineer`); review roles report verification results in their response. Treat runtime results as worker evidence. Check scope, actual changes and tests before accepting the work. Report the effective model only when it is observed from the runtime. Keep a captured result with your normal planning record when you need it across context changes.
 

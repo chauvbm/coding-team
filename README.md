@@ -53,7 +53,7 @@ On Codex the commands also accept the `$coding-team` prefix. The installed metad
 
 On Windows, open your project in Codex or Claude Code and send `/coding-team agy on` in the Leader chat with the official `agy` CLI installed and authenticated. This opt-in is OFF by default and belongs to that chat and workspace. When useful, the Leader checks the available models and quota, chooses a model, starts a headless turn in the workspace, and reviews the result. A follow-up can resume the exact CLI conversation. Use `/coding-team agy off` to stop new turns and `/coding-team status` to inspect your settings.
 
-A Claude Code Leader can also enable Codex CLI with `/coding-team codex on`. Codex turns run inside the Codex sandbox (read-only for review roles, workspace-write for writers) and can run tests themselves. Workers may only use the newest model version of an allowed vendor and family: Agy is Gemini-only, Codex uses the latest Sol. The policy is in [worker-model-policy.json](references/worker-model-policy.json). [CLI worker guide](references/cli-workers.md)
+A Claude Code Leader can also enable Codex CLI with `/coding-team codex on`. Codex turns run inside the Codex sandbox (read-only for review roles, workspace-write for writers) and can run tests themselves. Workers may only use allowed vendors and families, and only the newest version within each family: Agy is Gemini-only, Codex uses the latest Sol or the latest Astra, chosen by the Leader. The policy is in [worker-model-policy.json](references/worker-model-policy.json). [CLI worker guide](references/cli-workers.md)
 
 ### Antigravity
 

@@ -60,7 +60,7 @@ Choose the role and work item first. The Leader spends its own model on coordina
 - Independent review uses a different executor or model family from the author. Prefer a CLI worker that runs checks in a read-only sandbox. Otherwise follow the [review fallback](references/cli-workers.md#executor-priorities): a fresh turn on a different family, then a native subagent.
 - The Leader implements only L0 work itself (or in SOLO mode); L1+ implementation without an enabled Agy worker goes to a native `ct-developer` subagent.
 
-Before each CLI turn, inspect current models and select an eligible one. The runtime refuses a model that is not the latest version of an allowed vendor and family ([worker model policy](references/worker-model-policy.json)). Choose effort by difficulty and raise the model or effort after a failed repair.
+Before each CLI turn, inspect current models and select an eligible one. The runtime refuses a model outside an allowed vendor and family, or older than the newest version of its family ([worker model policy](references/worker-model-policy.json)). Choose the family and effort by difficulty (for example economical Sol by default, premium Astra for hard work) and raise the model or effort after a failed repair.
 
 Workers without terminal access report the checks to run; the Leader or a worker with a sandboxed shell runs them. A native subagent takes the work when no CLI worker is suitable or available and the worktree is free. Verify scope and reconcile the result before reusing the worktree. [External CLI workers](references/cli-workers.md)
 
