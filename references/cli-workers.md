@@ -13,7 +13,7 @@ Apply the following guidance when Dot is off, unsupported, unavailable or inelig
 ## Activate in the Leader chat
 
 1. Open the project in Codex with Coding Team installed. Use the prerequisites for [Agy](#agy-worker) or [Dot](#dot-worker).
-2. Send `/coding-team agy on` or `/coding-team dot on` to enable the provider according to the [executor priorities](#executor-priorities). When Dot is enabled, the Leader shows its [numbered model choices](control-policy.md#dot-worker-picker) in chat. Each setting defaults to OFF for the actual Codex chat and canonical workspace. Use `/coding-team all on` to opt into both in one operation.
+2. Send `/coding-team agy on` or `/coding-team dot on` to enable the provider according to the [executor priorities](#executor-priorities). When Dot is enabled, the Leader posts the numbered choices in chat before opening its [worker picker](control-policy.md#dot-worker-picker). Each setting defaults to OFF for the actual Codex chat and canonical workspace. Use `/coding-team all on` to opt into both in one operation and open the picker when Dot is enabled.
 3. Send `/coding-team agy off` or `/coding-team dot off` to stop new starts for that provider, or `/coding-team all off` to stop both in one operation. Existing turns can finish and be acknowledged. Use `/coding-team status` to inspect settings and `/coding-team help` to list controls.
 
 The Leader runs the installed `command` entry for these controls using the current runtime chat identity. Only a direct user request authorizes an opt-in change.
