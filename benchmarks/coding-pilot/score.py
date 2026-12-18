@@ -28,6 +28,11 @@ class Results(unittest.TestResult):
         self.outcomes.append({'test': test.id(), 'task': type(test).__name__, 'passed': False,
                               'detail': self._exc_info_to_string(error, test)})
 
+    def addExpectedFailure(self, test, error):
+        super().addExpectedFailure(test, error)
+        self.outcomes.append({'test': test.id(), 'task': type(test).__name__, 'passed': False,
+                              'detail': self.expectedFailures[-1][1]})
+
     def addSubTest(self, test, subtest, error):
         super().addSubTest(test, subtest, error)
         if error:
@@ -50,10 +55,12 @@ def score(workspace, acceptance):
              for name in sorted(expected_tasks)}
     return {'tests_run': result.testsRun, 'tasks': tasks,
             'tasks_passed': sum(tasks.values()), 'task_count': len(tasks),
-            'accepted': result.wasSuccessful() and all(tasks.values()) and not result.skipped,
+            'accepted': (result.wasSuccessful() and all(tasks.values())
+                         and not result.skipped and not result.expectedFailures),
             'acceptance_runtime_seconds': time.perf_counter() - started,
             'failures': [r for r in result.outcomes if not r['passed']],
-            'skipped': len(result.skipped)}
+            'skipped': len(result.skipped),
+            'expected_failures': len(result.expectedFailures)}
 
 
 def main():
@@ -64,10 +71,17 @@ def main():
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.worker:
-        process = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker',
-                                  '--workspace', str(args.workspace.resolve()), '--acceptance',
-                                  str(args.acceptance.resolve())], capture_output=True, text=True,
-                                 timeout=60)
+        try:
+            process = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), '--worker',
+                 '--workspace', str(args.workspace.resolve()),
+                 '--acceptance', str(args.acceptance.resolve())],
+                capture_output=True, text=True, timeout=60,
+            )
+        except subprocess.TimeoutExpired as error:
+            message = f'Acceptance worker timed out after {error.timeout} seconds'
+            print(json.dumps({'accepted': False, 'execution_error': message}))
+            return 2
         print(process.stdout, end='')
         if process.stderr:
             print(process.stderr, file=sys.stderr, end='')

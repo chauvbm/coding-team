@@ -84,18 +84,25 @@ def distinct_core(baseline):
         for scope in baseline['scopes'])
 
 
-def owned_path(root, value, *, inspect=True):
+def portable_path(value):
     require(nonempty(value), 'owned path must be a relative file')
-    path = Path(value)
-    win = PureWindowsPath(value)
+    normalized = value.replace('\\', '/')
+    path = Path(normalized)
+    win = PureWindowsPath(normalized)
     require(not path.is_absolute() and not win.is_absolute() and not win.drive and not win.root,
             'absolute owned path is forbidden')
-    require('..' not in value.replace('\\', '/').split('/'), 'parent traversal is forbidden')
-    require(not any(c in value for c in '*?[]'), 'ownership requires explicit file paths')
-    resolved = (root / path).resolve() if inspect else root / path
+    require('..' not in normalized.split('/'), 'parent traversal is forbidden')
+    require(not any(c in normalized for c in '*?[]'), 'ownership requires explicit file paths')
+    return path
+
+
+def owned_path(root, value, *, inspect=True):
+    relative = portable_path(value)
+    path = root / relative
+    resolved = path.resolve() if inspect else path
     require(resolved != root and resolved.is_relative_to(root), 'owned path escapes project root')
     require(not inspect or not resolved.is_dir(), 'owned path must name a file')
-    return str(resolved).casefold()  # conservative collision handling across hosts
+    return relative, resolved
 
 
 def freshness(state, ledger_path=None):
@@ -103,8 +110,7 @@ def freshness(state, ledger_path=None):
     root = Path(state['project_root']).resolve()
     declared = {}
     def declare(value):
-        owned_path(root, value)
-        relative = Path(value.replace('\\', '/'))
+        relative, _ = owned_path(root, value)
         path = root / relative
         for part in (path, *path.parents):
             if part == root:
@@ -271,10 +277,11 @@ def validate(state, *, inspect_paths=True):
             require(type(work['cancellation'].get('acceptance_unchanged')) is bool,
                     'cancellation must state whether acceptance is unchanged')
         for filename in work['files']:
-            path = owned_path(root, filename, inspect=inspect_paths)
+            _, resolved = owned_path(root, filename, inspect=inspect_paths)
             if work['status'] == 'ACTIVE':
-                require(path not in owners, 'duplicate active file ownership: ' + filename)
-                owners[path] = work['owner']
+                key = str(resolved).casefold()  # conservative collision handling across hosts
+                require(key not in owners, 'duplicate active file ownership: ' + filename)
+                owners[key] = work['owner']
         require(work['owner'] in b['writers'] or not work['files'], 'file owner missing from writers')
     require(state.get('continuation') is None or isinstance(state['continuation'], dict), 'invalid continuation')
     if state.get('continuation'):
@@ -403,9 +410,9 @@ def readiness(state, ledger_path=None):
             block(not confirmations or not accepted_review(confirmations[-1])
                   or not fresh_review(confirmations[-1]),
                   'unresolved final verification rejection: ' + predecessor + '/' + scope)
-    declared_count = len({Path(value.replace('\\', '/')).as_posix()
-                          for value in state.get('delivery_files', [])
-                          + [value for item in state['work_items'] for value in item['files']]})
+    declared_count = (len(observed['files']) if observed is not None else
+                      len({portable_path(value).as_posix() for value in state.get('delivery_files', [])
+                           + [value for item in state['work_items'] for value in item['files']]}))
     coverage = {'scope': 'declared_files_only', 'declared_file_count': declared_count,
                 'status': 'UNAVAILABLE' if observed is None else 'EMPTY' if not declared_count else 'OBSERVED',
                 'posix_executable_bits': os.name == 'posix',

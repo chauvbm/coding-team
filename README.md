@@ -8,16 +8,23 @@ This README is a repository guide for users, maintainers and independent reviewe
 
 ## Install and try
 
-For a compact installation, use the runtime-only ZIP built with `python scripts/build_runtime_package.py`. It contains the operational skill and a hash manifest under `coding-team/`, excluding benchmark/vendor/evaluation data. Extract into staging first and preserve any existing personal `.agents/skills/coding-team` installation before replacing it. The builder writes no policy or global configuration. See [runtime packaging](CONTRIBUTING.md#runtime-only-installation-package). The source clone below includes the full evidence repository.
+Requires Python 3.11 or newer. Install the skill one of two ways:
 
-Requires Git and Python 3.11 or newer. Clone into your personal skill directory using the folder name `coding-team`. Git refuses an existing nonempty destination; inspect and preserve an existing installation rather than overwriting it.
+- **Runtime ZIP:** Use the compact ZIP built with `python scripts/build_runtime_package.py`. It contains the operational skill and a hash manifest under `coding-team/`, excluding benchmark/vendor/evaluation data. Extract into staging first, then place the extracted `coding-team` directory under your personal `.agents/skills` directory. See [runtime packaging](CONTRIBUTING.md#runtime-only-installation-package).
+- **Source clone (requires Git):** For the full evidence repository, run the command for your shell. If cloning fails, inspect the destination before continuing.
+  - PowerShell: `git clone https://github.com/chauvbm/coding-team-codex.git (Join-Path $env:USERPROFILE '.agents/skills/coding-team')`
+  - POSIX: `git clone https://github.com/chauvbm/coding-team-codex.git "$HOME/.agents/skills/coding-team"`
+
+Inspect and preserve any existing installation before replacing it. The installed `.agents/skills/coding-team` directory should directly contain `SKILL.md` and `scripts/`.
+
+### Initialize saved policy
+
+After placing the extracted skill directory, or after cloning, run `init` from the installed copy. Installing the files does not create saved eligibility state. If you do not already have state, this step is needed before automatic eligibility can be established.
 
 Windows PowerShell:
 
 ```powershell
 $skillPath = Join-Path $env:USERPROFILE '.agents/skills/coding-team'
-git clone https://github.com/chauvbm/coding-team-codex.git $skillPath
-if ($LASTEXITCODE -ne 0) { throw 'Clone failed; inspect the existing destination.' }
 python "$skillPath/scripts/coding_team_policy.py" init
 if ($LASTEXITCODE -ne 0) { throw 'State initialization failed; preserve and inspect it.' }
 ```
@@ -26,11 +33,10 @@ POSIX shell (use your installed interpreter if named differently):
 
 ```sh
 skill_path="$HOME/.agents/skills/coding-team"
-git clone https://github.com/chauvbm/coding-team-codex.git "$skill_path" &&
 python3 "$skill_path/scripts/coding_team_policy.py" init
 ```
 
-Setup creates eligibility state with global ON; it does not install global instructions. Existing valid state is preserved; missing/corrupt state is not silently reset during use. See [control policy](references/control-policy.md) for custom paths and scope. An explicit task request can authorize relevant team use when saved eligibility cannot be established; it never supplies a missing runtime capability or waives a required gate.
+`init` creates missing eligibility state with global ON and leaves existing valid state unchanged. It does not install global instructions. If initialization fails, inspect the error and preserve any existing state. Use `status` in place of `init` to verify setup. See [control policy](references/control-policy.md) for custom paths and scope. An explicit task request can authorize relevant team use when saved eligibility cannot be established; it never supplies a missing runtime capability or waives a required gate.
 
 Start a fresh chat to load updated instructions, then ask:
 

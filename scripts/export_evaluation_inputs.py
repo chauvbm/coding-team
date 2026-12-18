@@ -3,6 +3,7 @@ import argparse
 from importlib.machinery import SourceFileLoader
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -34,8 +35,36 @@ def _load_resource_selector():
     return module.select_resources
 
 
+def _populate(out, root, files, instructions, cases):
+    skill = out / 'skill'
+    for path in files:
+        destination = skill / path.relative_to(root)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, destination)
+    inputs = out / 'inputs'
+    inputs.mkdir()
+    for number, case in enumerate(cases, 1):
+        payload = {'instructions': instructions,
+                   'case': {'id': case['id'], 'input': case['input']}}
+        (inputs / f'{number:02d}.json').write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
+
+
+def _discard_output(out):
+    def retry_readonly_file(function, path, exc_info):
+        error = exc_info[1]
+        if os.name != 'nt' or function is not os.unlink or not isinstance(error, PermissionError):
+            raise error
+        # copy2 can carry the source's read-only flag into the new output.
+        Path(path).chmod(stat.S_IWRITE)
+        function(path)
+
+    shutil.rmtree(out, onerror=retry_readonly_file)
+
+
 def export_inputs(skill_root, cases_path, output=None):
     data = json.loads(Path(cases_path).read_text(encoding='utf-8-sig'))
+    if not isinstance(data, dict):
+        raise ValueError('fixture must be a JSON object')
     if not isinstance(data.get('instructions'), str) or not isinstance(data.get('cases'), list):
         raise ValueError('fixture requires instructions and cases')
     cases = data['cases']
@@ -46,22 +75,36 @@ def export_inputs(skill_root, cases_path, output=None):
     root, files = _load_resource_selector()(skill_root)
     if output is None:
         out = Path(tempfile.mkdtemp(prefix='coding-team-eval-'))
-    else:
-        out = Path(output).resolve()
-        if out.is_relative_to(root):
-            raise ValueError('export outside the skill to avoid recursive copies or accidental commits')
-        out.mkdir(parents=True, exist_ok=False)
-    skill = out / 'skill'
-    for path in files:
-        destination = skill / path.relative_to(root)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, destination)
-    inputs = out / 'inputs'
-    inputs.mkdir()
-    for number, case in enumerate(cases, 1):
-        payload = {'instructions': data['instructions'],
-                   'case': {'id': case['id'], 'input': case['input']}}
-        (inputs / f'{number:02d}.json').write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
+        try:
+            _populate(out, root, files, data['instructions'], cases)
+        except BaseException:
+            _discard_output(out)
+            raise
+        return out
+
+    requested = Path(output)
+    # Resolve ancestors, but don't follow an existing leaf link as an export destination.
+    out = requested.resolve() if requested.name == '..' else requested.parent.resolve() / requested.name
+    if out.is_relative_to(root):
+        raise ValueError('export outside the skill to avoid recursive copies or accidental commits')
+    if os.path.lexists(out):
+        raise FileExistsError(f'export destination already exists: {out}')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.coding-team-eval-', dir=out.parent) as stage:
+        staging = Path(stage) / 'export'
+        staging.mkdir()
+        _populate(staging, root, files, data['instructions'], cases)
+        # Windows rename refuses existing entries. POSIX rename can replace an empty
+        # directory, so it may replace only the empty reservation we create here.
+        reserve = os.name != 'nt'
+        if reserve:
+            out.mkdir()
+        try:
+            staging.rename(out)
+        except BaseException:
+            if reserve:
+                out.rmdir()
+            raise
     return out
 
 

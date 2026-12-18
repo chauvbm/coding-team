@@ -108,6 +108,29 @@ class PolicyTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertEqual(self.state.read_bytes(), payload)
 
+    def test_duplicate_json_keys_fail_closed_without_overwrite(self):
+        fixtures = {
+            'top-level': b'{"schema_version":1,"global_policy":"OFF","global_policy":"ON","chat_policies":{}}',
+            'chat override': (
+                b'{"schema_version":1,"global_policy":"OFF","chat_policies":{"fixture-chat":"OFF","fixture-chat":"ON"}}'
+            ),
+            'deep object': (
+                b'{"schema_version":1,"global_policy":"ON","chat_policies":{},"metadata":[{"flag":true,"flag":true}]}'
+            ),
+        }
+        self.state.parent.mkdir(parents=True)
+        for location, payload in fixtures.items():
+            with self.subTest(location=location):
+                payload += b'\r\n'
+                self.state.write_bytes(payload)
+                result = self.cli('status', '--chat-id', 'fixture-chat')
+                self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+                status = json.loads(result.stdout)
+                self.assertEqual(set(status), {'error', 'automatic_use_allowed'})
+                self.assertIs(status['automatic_use_allowed'], False)
+                self.assertIn('duplicate JSON key', status['error'])
+                self.assertEqual(self.state.read_bytes(), payload)
+
     def test_cli_chat_identity_and_alias(self):
         self.initialize()
         result = self.cli('command', '/coding-team off', '--chat-id', 'fixture-chat')

@@ -612,7 +612,9 @@ class LedgerTests(unittest.TestCase):
         state = self.start()
         def item(path, ident='work'):
             return {'id': ident, 'owner': 'writer', 'status': 'ACTIVE', 'files': [path]}
-        for path in ('../outside.py', 'sub/../../outside.py', str(self.root / 'absolute.py'), 'C:\\outside.py', '\\outside.py', 'C:relative.py', '*.py', '.'):
+        for path in ('../outside.py', 'sub/../../outside.py', r'sub\..\outside.py',
+                     str(self.root / 'absolute.py'), r'C:\outside.py', r'\outside.py',
+                     r'\\server\share\outside.py', 'C:relative.py', '*.py', '.'):
             candidate = copy.deepcopy(state)
             candidate['work_items'] = [item(path)]
             with self.subTest(path=path), self.assertRaises(ValueError):
@@ -623,6 +625,28 @@ class LedgerTests(unittest.TestCase):
         state['work_items'][1]['status'] = 'DONE'
         ledger.validate(state)
 
+    def posix_separator_model(self, backslash):
+        # Windows already treats backslashes as separators. On that host only,
+        # model POSIX's raw spelling as a distinct, literal relative name.
+        def native_path(value, *parts):
+            if sys.platform == 'win32' and value == backslash:
+                value = value.replace('\\', '_')
+            return Path(value, *parts)
+        return mock.patch.object(ledger, 'Path', side_effect=native_path)
+
+    def test_portable_separators_cannot_create_two_active_owners(self):
+        state = self.initial()
+        state['baseline']['writers'].append('other-writer')
+        backslash = r'src\result.py'
+        state['work_items'] = [
+            {'id': 'first', 'owner': 'writer', 'status': 'ACTIVE', 'files': ['src/result.py']},
+            {'id': 'second', 'owner': 'other-writer', 'status': 'ACTIVE', 'files': [backslash]},
+        ]
+        with self.posix_separator_model(backslash):
+            with self.assertRaisesRegex(ValueError, 'duplicate active file ownership'):
+                ledger.initialize(self.path, state)
+        self.assertFalse(self.path.exists())
+
     def test_symlink_escape(self):
         with tempfile.TemporaryDirectory() as external:
             try:
@@ -630,9 +654,11 @@ class LedgerTests(unittest.TestCase):
             except OSError:
                 self.skipTest('host cannot create symlinks')
             state = self.start()
-            state['work_items'] = [{'id': 'work', 'owner': 'writer', 'status': 'ACTIVE', 'files': ['link/out.py']}]
-            with self.assertRaises(ValueError):
-                ledger.validate(state)
+            for filename in ('link/out.py', r'link\out.py'):
+                state['work_items'] = [{'id': 'work', 'owner': 'writer', 'status': 'ACTIVE',
+                                        'files': [filename]}]
+                with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, 'escapes project root'):
+                    ledger.validate(state)
 
     def test_stale_concurrent_revision_preserves_winner(self):
         candidate = self.start()
@@ -907,6 +933,38 @@ class LedgerTests(unittest.TestCase):
         result = ledger.readiness(state, self.path)
         self.assertEqual(result['file_coverage']['status'], 'UNAVAILABLE')
         self.assertEqual(result['delivery'], 'HOLD')
+
+    def test_portable_separators_share_freshness_and_declared_coverage(self):
+        backslash = r'src\result.py'
+        delivered = self.root / 'src' / 'result.py'
+        delivered.parent.mkdir()
+        delivered.write_bytes(b'original bytes\n')
+        literal = backslash.replace('\\', '_') if sys.platform == 'win32' else backslash
+        (self.root / literal).mkdir()  # A raw POSIX spelling is not the declared file.
+
+        state = self.initial()
+        state['work_items'] = [{'id': 'job', 'owner': 'writer', 'status': 'DONE',
+                                'files': ['src/result.py']}]
+        self.review(state)
+        self.assertEqual(ledger.initialize(self.path, state)['delivery'], 'PASS')
+        saved = ledger.read_json(self.path)
+        original_review = copy.deepcopy(saved['reviews'][0])
+        saved['work_items'][0]['files'].append(backslash)
+        saved['delivery_files'] = [backslash, './src//result.py']
+        with self.posix_separator_model(backslash):
+            result = ledger.update(self.path, saved, 0, 'change path spellings only')
+        self.assertEqual(result['delivery'], 'PASS')
+        self.assertEqual(result['file_coverage']['declared_file_count'], 1)
+        self.assertEqual(result['file_coverage']['status'], 'OBSERVED')
+        self.assertEqual(ledger.read_json(self.path)['reviews'][0], original_review)
+
+        delivered.write_bytes(b'changed bytes\n')
+        checked = subprocess.run([sys.executable, str(HELPER), 'check', '--ledger', str(self.path)],
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+        result = json.loads(checked.stdout)
+        self.assertEqual(result['file_coverage']['declared_file_count'], 1)
+        self.assertTrue(any('stale final content binding' in item for item in result['blockers']))
 
     def test_metadata_binding_requires_reverification_of_older_byte_only_review(self):
         state, _ = self.declared_review(status='DONE')

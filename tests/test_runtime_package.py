@@ -81,6 +81,45 @@ class RuntimePackageTests(unittest.TestCase):
             self.assertEqual({name: first.read(name) for name in first.namelist()},
                              {name: second.read(name) for name in second.namelist()})
 
+    def test_extracted_real_package_initializes_and_preserves_policy_state(self):
+        builder.build_package(output=self.out)
+        unpacked = self.root.parent / 'unpacked'
+        with zipfile.ZipFile(self.out) as archive:
+            archive.extractall(unpacked)
+        policy = unpacked / 'coding-team/scripts/coding_team_policy.py'
+        state = self.root.parent / 'policy-state.json'
+        env = {**os.environ, 'CODEX_HOME': str(self.root.parent / 'codex-home'),
+               'HOME': self.temp.name, 'USERPROFILE': self.temp.name}
+        # Give status a known test identity so it can resolve global eligibility.
+        chat_id = '00000000-0000-4000-8000-000000000001'
+
+        def run_policy(*args, expected_returncode=0):
+            result = subprocess.run(
+                [sys.executable, '-E', '-B', '-X', 'utf8', str(policy), *args,
+                 '--state', str(state), '--chat-id', chat_id],
+                cwd=self.root.parent, env=env, capture_output=True, text=True, encoding='utf-8', timeout=30,
+            )
+            self.assertEqual(result.returncode, expected_returncode, result.stdout + result.stderr)
+            return result.stdout
+
+        self.assertFalse(state.exists())
+        missing = json.loads(run_policy('status', expected_returncode=2))
+        self.assertIn('error', missing)
+        self.assertIs(missing['automatic_use_allowed'], False)
+        self.assertFalse(state.exists())
+
+        run_policy('init')
+        initial_state = state.read_bytes()
+        self.assertEqual(json.loads(run_policy('status'))['effective_policy'], 'ON')
+        run_policy('command', '/coding-team off all')
+        existing_state = state.read_bytes()
+        self.assertNotEqual(existing_state, initial_state)
+        self.assertEqual(json.loads(run_policy('status'))['effective_policy'], 'OFF')
+
+        run_policy('init')
+        self.assertEqual(state.read_bytes(), existing_state)
+        self.assertEqual(json.loads(run_policy('status'))['effective_policy'], 'OFF')
+
     def test_existing_output_and_in_tree_output_are_preserved(self):
         self.out.write_bytes(b'keep')
         with self.assertRaises(FileExistsError): builder.build_package(self.root, self.out)

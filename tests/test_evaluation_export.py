@@ -49,6 +49,14 @@ class ExportTests(unittest.TestCase):
         self.assertFalse((skill / 'tests').exists())
         self.assertFalse((skill / 'evaluations').exists())
 
+    def test_default_destination_remains_a_temporary_export(self):
+        with mock.patch.object(exporter.tempfile, 'tempdir', str(self.root.parent)):
+            out = exporter.export_inputs(self.root, self.fixture)
+        self.assertEqual(out.parent, self.root.parent)
+        self.assertTrue(out.name.startswith('coding-team-eval-'))
+        self.assertTrue((out / 'inputs/01.json').is_file())
+        self.assertTrue((out / 'skill/SKILL.md').is_file())
+
     def test_exported_snapshot_can_export_again_without_git_or_license(self):
         for module in (exporter, runtime_resources):
             script = Path(module.__file__)
@@ -67,6 +75,9 @@ class ExportTests(unittest.TestCase):
 
     def test_refuses_overwrite_and_in_tree_destination(self):
         self.output.mkdir()
+        with self.assertRaises(FileExistsError):
+            exporter.export_inputs(self.root, self.fixture, self.output)
+        self.assertEqual(list(self.output.iterdir()), [])
         marker = self.output / 'keep'
         marker.write_text('preserve')
         with self.assertRaises(FileExistsError):
@@ -81,6 +92,102 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             exporter.export_inputs(self.root, self.fixture, self.output)
         self.assertFalse(self.output.exists())
+
+    def test_cli_rejects_non_object_json_with_controlled_error(self):
+        script = Path(exporter.__file__).resolve()
+        for data in ([], None, 1, 'fixture', True):
+            with self.subTest(data=data):
+                self.fixture.write_text(json.dumps(data), encoding='utf-8')
+                result = subprocess.run(
+                    [sys.executable, '-B', str(script), '--cases', str(self.fixture),
+                     '--output', str(self.output)],
+                    cwd=self.root.parent, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertEqual(json.loads(result.stdout), {'error': 'fixture must be a JSON object'})
+                self.assertFalse(self.output.exists())
+
+    def test_missing_selected_file_precedes_explicit_and_temporary_destinations(self):
+        name = 'scripts/check_model_profiles.py'
+        (self.root / name).unlink()
+        with mock.patch.object(exporter.tempfile, 'mkdtemp') as create_temp:
+            for output in (self.output / 'nested', None):
+                with self.subTest(output=output):
+                    with self.assertRaisesRegex(ValueError, 'missing runtime resource: ' + name):
+                        exporter.export_inputs(self.root, self.fixture, output)
+            create_temp.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_mid_write_failure_cleans_staging_and_allows_retry(self):
+        self.fixture.write_text(json.dumps({'instructions': 'decide', 'cases': [
+            {'id': 'a', 'input': 'one'}, {'id': 'b', 'input': 'two'}]}), encoding='utf-8')
+        original_entries = set(self.output.parent.iterdir())
+        write_text = Path.write_text
+
+        def fail_second_input(path, *args, **kwargs):
+            if path.name == '02.json':
+                staging = path.parents[1]
+                self.assertEqual(staging.parent.parent, self.output.parent.resolve())
+                self.assertFalse(self.output.exists())
+                self.assertTrue(path.with_name('01.json').is_file())
+                write_text(path, 'partial', encoding='utf-8')
+                raise OSError('simulated write failure')
+            return write_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'write_text', fail_second_input):
+            with self.assertRaisesRegex(OSError, 'simulated write failure'):
+                exporter.export_inputs(self.root, self.fixture, self.output)
+        self.assertEqual(set(self.output.parent.iterdir()), original_entries)
+        self.assertEqual(exporter.export_inputs(self.root, self.fixture, self.output), self.output.resolve())
+        self.assertEqual(json.loads((self.output / 'inputs/02.json').read_text())['case']['id'], 'b')
+        self.assertEqual(set(self.output.parent.iterdir()), original_entries | {self.output})
+
+    def test_publish_failure_cleans_staging_and_reservation_and_allows_retry(self):
+        (self.root / 'SKILL.md').chmod(stat.S_IREAD)
+        original_entries = set(self.output.parent.iterdir())
+
+        def fail_rename(staging, destination):
+            self.assertEqual(destination, self.output.resolve())
+            self.assertEqual(staging.parent.parent, destination.parent)
+            self.assertTrue((staging / 'skill/SKILL.md').is_file())
+            self.assertTrue((staging / 'inputs/01.json').is_file())
+            if os.name == 'nt':
+                self.assertFalse(destination.exists())
+            else:
+                self.assertEqual(list(destination.iterdir()), [])
+            raise OSError('simulated publish failure')
+
+        with mock.patch.object(Path, 'rename', fail_rename):
+            with self.assertRaisesRegex(OSError, 'simulated publish failure'):
+                exporter.export_inputs(self.root, self.fixture, self.output)
+        self.assertEqual(set(self.output.parent.iterdir()), original_entries)
+        exporter.export_inputs(self.root, self.fixture, self.output)
+        self.assertTrue((self.output / 'skill/SKILL.md').is_file())
+        self.assertTrue((self.output / 'inputs/01.json').is_file())
+        self.assertEqual(set(self.output.parent.iterdir()), original_entries | {self.output})
+
+    def test_preserves_empty_destination_that_appears_before_publish(self):
+        original_entries = set(self.output.parent.iterdir())
+        mkdir, rename = Path.mkdir, Path.rename
+        destination = self.output.resolve()
+
+        def compete_before_mkdir(path, *args, **kwargs):
+            if os.name != 'nt' and path == destination:
+                mkdir(destination)
+            return mkdir(path, *args, **kwargs)
+
+        def compete_before_rename(path, target):
+            if os.name == 'nt' and target == destination:
+                mkdir(destination)
+            return rename(path, target)
+
+        with mock.patch.object(Path, 'mkdir', compete_before_mkdir), \
+                mock.patch.object(Path, 'rename', compete_before_rename):
+            with self.assertRaises(FileExistsError):
+                exporter.export_inputs(self.root, self.fixture, self.output)
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(set(self.output.parent.iterdir()), original_entries | {self.output})
 
     def test_link_preflight_precedes_explicit_and_temporary_destinations(self):
         original = Path.lstat

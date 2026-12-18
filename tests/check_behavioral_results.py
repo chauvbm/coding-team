@@ -6,9 +6,15 @@ from pathlib import Path
 
 
 def check_results(cases, responses):
-    """Return decision-level failures, including missing or duplicate evaluations."""
+    """Validate unique fixture IDs before checking evaluator decisions."""
+    expected = {}
+    for case in cases:
+        case_id = case["id"]
+        if case_id in expected:
+            return [f"{case_id}: duplicate expected case ID"]
+        expected[case_id] = case
+
     failures = []
-    expected = {case["id"]: case for case in cases}
     seen = set()
     required = {
         "id": str, "action": str, "gate": str, "operating_state": str,

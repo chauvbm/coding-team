@@ -34,8 +34,17 @@ def validate(state):
         raise ValueError('chat_policies must map actual chat IDs to ON or OFF')
 
 
+def _reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key in policy state')
+        result[key] = value
+    return result
+
+
 def load(path):
-    state = json.loads(Path(path).read_text(encoding='utf-8'))
+    state = json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=_reject_duplicate_keys)
     validate(state)
     return state
 
