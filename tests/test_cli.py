@@ -82,9 +82,22 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 0, data)
             self.assertEqual((data['platform'], data['chat_id']), ('claude-code', 's1'))
             self.assertEqual(set(data['external_workers']), {'agy', 'codex'})
-            self.assertIs(data['external_workers']['agy']['enabled'], False)
+            self.assertFalse(any(worker['enabled'] for worker in data['external_workers'].values()))
         self.assertFalse(self.state.exists())
 
+    def test_status_reports_catalog_capabilities_for_each_agent_role_variant(self):
+        catalog = json.loads((ROOT / 'agents' / 'roles' / 'roles.json').read_text(encoding='utf-8'))
+        expected = {
+            variant: {'description': role['description'], 'capabilities': capabilities}
+            for role in catalog['roles'].values()
+            for variant, capabilities in role['variants'].items()
+        }
+        for platform in ('codex', 'claude-code', 'antigravity'):
+            for args in (('status',), ('command', '/coding-team status')):
+                with self.subTest(platform=platform, args=args):
+                    code, data, _ = self.run_cli(*args, '--platform', platform)
+                    self.assertEqual(code, 0, data)
+                    self.assertEqual(data['agent_roles'], expected)
     def test_antigravity_status_lists_no_external_workers(self):
         code, data, _ = self.run_cli('status', '--platform', 'antigravity',
                                      env={'ANTIGRAVITY_CONVERSATION_ID': 'a1'})
@@ -145,20 +158,28 @@ class CliTests(unittest.TestCase):
         assert_enabled(True, other)
         assert_enabled(True, chat='different')
 
-    def test_codex_all_on_enables_only_agy(self):
+    def test_codex_all_on_enables_supported_workers_without_selecting_dot_settings(self):
         session = {'CODEX_THREAD_ID': 'leader'}
-        code, data, _ = self.run_cli('command', '/coding-team all on', '--platform', 'codex', env=session)
+        workspace = self.root / 'workspace'
+        workspace.mkdir()
+        providers = ['agy', 'dot'] if sys.platform == 'win32' else ['agy']
+        code, data, _ = self.run_cli('command', '/coding-team all on', '--platform', 'codex',
+                                     cwd=workspace, env=session)
         self.assertEqual(code, 0, data)
         self.assertEqual((data['provider'], data['action'], data['platform']), ('all', 'on', 'codex'))
         self.assertIs(data['ok'], True)
-        self.assertEqual(data['providers'], ['agy'])
-        self.assertEqual(set(data['results']), {'agy'})
-        self.assertIs(data['results']['agy']['enabled'], True)
+        self.assertEqual(data['providers'], providers)
+        self.assertEqual(set(data['results']), set(providers))
+        self.assertTrue(all(result['enabled'] for result in data['results'].values()))
 
-        code, status, _ = self.run_cli('status', '--platform', 'codex', env=session)
+        code, status, _ = self.run_cli('status', '--platform', 'codex', cwd=workspace, env=session)
         self.assertEqual(code, 0, status)
-        self.assertEqual(set(status['external_workers']), {'agy'})
-        self.assertIs(status['external_workers']['agy']['enabled'], True)
+        self.assertEqual(set(status['external_workers']), set(providers))
+        self.assertTrue(all(worker['enabled'] for worker in status['external_workers'].values()))
+        if sys.platform == 'win32':
+            dot = status['external_workers']['dot']
+            self.assertIsNone(dot['model_settings'])
+            self.assertFalse(dot['ready'])
 
     def test_antigravity_all_on_reports_no_cli_workers_without_writing(self):
         before = sorted(self.root.rglob('*'))
@@ -211,6 +232,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, data)
         help_text = '\n'.join(data['help'])
         self.assertIn('/coding-team agy on|off', help_text)
+        self.assertIn('/coding-team codex on|off', help_text)
+        self.assertNotIn('/coding-team dot', help_text)
         self.assertIn('Claude Code Leader -> Agy CLI', help_text)
 
     def check_agy_controls(self, platform, skill_rel, chat_env):
@@ -314,15 +337,22 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(data['external_workers'], {})
                 code, data, _ = self.run_cli('command', '/coding-team help', '--platform', target)
                 self.assertEqual(code, 0, data)
-                self.assertEqual('/coding-team agy on|off' in '\n'.join(data['help']), leader)
+                help_text = '\n'.join(data['help'])
+                self.assertEqual('/coding-team agy on|off' in help_text, leader)
+                codex_dot = target == 'codex' and sys.platform == 'win32'
+                self.assertEqual('/coding-team dot on|off' in help_text, codex_dot)
+                self.assertEqual('/coding-team dot select agent' in help_text, codex_dot)
+                self.assertNotIn('/coding-team dot agent', help_text)
                 worker_commands = [line for line in data['help']
                                    if line.startswith('/coding-team ') and ' on|off' in line]
                 if leader:
                     self.assertTrue(worker_commands[0].startswith('/coding-team all on|off '), worker_commands)
-                    providers = 'agy, codex' if target == 'claude-code' else 'agy'
+                    provider_labels = {'claude-code': 'agy, codex',
+                                       'codex': 'agy, dot' if codex_dot else 'agy'}
+                    providers = provider_labels[target]
                     self.assertIn(f'({providers})', worker_commands[0])
                 else:
-                    self.assertNotIn('/coding-team all', '\n'.join(data['help']))
+                    self.assertNotIn('/coding-team all', help_text)
 
     def test_doctor_reports_guarantees_force_env_and_journal(self):
         self.install()
@@ -484,7 +514,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 2, data)
         self.assertEqual(data['error_type'], 'CliError')
         self.assertIn('2 unrecognized argument(s) rejected', data['error'])
-        self.assertEqual(data['hint'], 'command accepts TEXT and --platform only')
+        self.assertEqual(data['hint'], 'command accepts TEXT, --dot-selection and --platform only')
         self.assertNotIn('--state', stdout)
         self.assertNotRegex(stdout, r'\bx\b')
 

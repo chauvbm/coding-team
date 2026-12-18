@@ -18,6 +18,7 @@ import shutil
 import ct_rules
 from ct_platform import EXTERNAL_WORKER_LEADERS, resolve_config_root, target_paths
 from ct_roles import load_roles, render_all
+from ct_runtime_resources import includes_resource
 from ct_storage import LinkedPathError, atomic_write, lock_path, locked, reject_links
 
 MANIFEST_NAME = 'install-manifest.json'
@@ -251,16 +252,18 @@ def _json_bytes(data):
 
 def _skill_files(source_root, cfg):
     root = Path(source_root)
+    platform = cfg['platform']
     rels = ['SKILL.md', 'LICENSE']
     for sub in ('references', 'agents/roles'):
         rels += sorted(p.relative_to(root).as_posix() for p in (root / sub).rglob('*')
                        if p.is_file() and '__pycache__' not in p.parts)
     rels += sorted(f'scripts/{p.name}' for p in (root / 'scripts').glob('*.py')
                    if p.is_file() and p.name not in _EXCLUDED_SCRIPTS)
-    if cfg['platform'] == 'codex':
+    if platform == 'codex':
         rels.append('agents/openai.yaml')
-    files = [(_safe_rel(rel), (root / rel).read_bytes().replace(b'\r\n', b'\n')) for rel in rels]
-    rel = f'platforms/{cfg["platform"]}.json'
+    files = [(_safe_rel(rel), (root / rel).read_bytes().replace(b'\r\n', b'\n'))
+             for rel in rels if includes_resource(platform, rel)]
+    rel = f'platforms/{platform}.json'
     source = root / rel
     data = source.read_bytes().replace(b'\r\n', b'\n') if source.is_file() else None
     if data is None or json.loads(data.decode('utf-8-sig')) != cfg:

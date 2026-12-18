@@ -17,17 +17,20 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
+from uuid import uuid4
 
 import ct_roles
 import ct_storage
 import ct_worker_models
 from ct_cli_process import job_is_stopped, new_job_identity, start as process_start
-from ct_platform import chat_id_from_env, target_paths
+from ct_platform import chat_id_from_env, resolve_config_root, target_paths
 from ct_cli_worker_state import StateError, Store
 
-PROVIDERS = ('agy', 'claude', 'codex')
+PROVIDERS = ('agy', 'claude', 'codex', 'dot')
 # Leader platform -> provider pairs with a verified adapter.
-SUPPORTED_PAIRS = frozenset({('codex', 'agy'), ('claude-code', 'agy'), ('claude-code', 'codex')})
+SUPPORTED_PAIRS = frozenset({('codex', 'agy'), ('codex', 'dot'),
+                             ('claude-code', 'agy'), ('claude-code', 'codex')})
 # Provider identity of each Leader platform, used to refuse self-pairs.
 _LEADER_PROVIDER = {'codex': 'codex', 'claude-code': 'claude', 'antigravity': 'agy'}
 _LEADER_NAMES = {'codex': 'Codex', 'claude-code': 'Claude Code', 'antigravity': 'Antigravity'}
@@ -87,8 +90,11 @@ def adapter_for(leader, provider):
         raise CliWorkerError('UNKNOWN_PROVIDER')
     if _LEADER_PROVIDER.get(leader, leader) == provider:
         raise CliWorkerError('SELF_PAIR_UNSUPPORTED')
-    if (leader, provider) not in SUPPORTED_PAIRS:
+    if provider not in providers_for(leader):
         raise CliWorkerError('PAIR_UNSUPPORTED')
+    if provider == 'dot':
+        import ct_dot_worker
+        return ct_dot_worker
     if provider == 'codex':
         import ct_codex_cli
         return ct_codex_cli
@@ -104,7 +110,8 @@ def _model_policy(source_root):
 
 
 def providers_for(leader):
-    return tuple(provider for provider in PROVIDERS if (leader, provider) in SUPPORTED_PAIRS)
+    return tuple(provider for provider in PROVIDERS if (leader, provider) in SUPPORTED_PAIRS
+                 and (provider != 'dot' or sys.platform == 'win32'))
 
 
 def normalize_command(text):
@@ -121,6 +128,9 @@ def parse_command(text):
     if not isinstance(text, str) or '\n' in text.strip() or '\r' in text.strip():
         return None
     words = text.strip().lower().split()
+    if (words and words[0] in COMMAND_PREFIXES
+            and words[1:] in (['dot', 'select', 'agent'], ['dot', 'agent'])):
+        return 'dot', 'agent'
     if len(words) == 3 and words[0] in COMMAND_PREFIXES and (words[1] in PROVIDERS or words[1] == 'all') and words[2] in ('on', 'off'):
         return words[1], words[2]
     return None
@@ -135,8 +145,15 @@ def help_lines(leader=None):
             lines.append(f'/coding-team all on|off - allow or disable every CLI worker this Leader supports '
                          f'({", ".join(supported)}) in this chat/workspace')
     for provider in PROVIDERS:
-        pairs = [name for name in leaders if (name, provider) in SUPPORTED_PAIRS]
+        pairs = [name for name in leaders if provider in providers_for(name)]
         if not pairs:
+            continue
+        if provider == 'dot':
+            lines += ['/coding-team dot on|off - allow or disable Dot via the Codex CLI on Windows (default OFF)',
+                      '/coding-team dot select agent - choose a model and reasoning effort for enabled Dot',
+                      'Dot: external inspect dot, external run dot, external reconcile dot if delivery is '
+                      'uncertain, verify the workspace diff, external ack dot. '
+                      'Use uv run --script for Dot run and reconcile.']
             continue
         lines += [f'/coding-team {provider} on|off - allow or disable {provider.capitalize()} CLI '
                   'in this chat/workspace (default OFF)',
@@ -343,6 +360,8 @@ def _this_store_holders(connection, owner):
 def _busy_hint(holders):
     for holder in holders:
         if holder.get('source') == 'this_store' and holder.get('same_chat'):
+            if holder['provider'] == 'dot' and holder['state'] in ('RUNNING', 'UNKNOWN'):
+                return f'Check external reconcile dot for {holder["run_id"]} before acknowledging it.'
             ack_payload = json.dumps({'run_id': holder['run_id'], 'evidence': '...'})
             return f'Verify the workspace, then run: external ack {holder["provider"]} with {ack_payload}'
     return 'Another chat or app owns this workspace; its Leader must acknowledge the run.'
@@ -392,6 +411,55 @@ def _check_and_prune_leases(connection, workspace_key, *, own_store_path=None, p
     return holders
 
 
+def _reserve_workspace(connection, home, store, owner, payload, metadata):
+    """Record a run's workspace lease while holding both admission locks."""
+    run_id = payload['run_id']
+    if store.run(connection, run_id, parse_metadata=False) is not None:
+        raise CliWorkerError('RUN_ID_USED')
+    own_holders = _this_store_holders(connection, owner)
+    if own_holders:
+        lease_holders = []
+        registry = _LeaseRegistry(home)
+        try:
+            with registry.transaction(create=False) as leases:
+                if leases is not None:
+                    lease_holders = _check_and_prune_leases(
+                        leases, owner[2], own_store_path=store.path, prune=False)
+        except _STATE_FAILURES:
+            pass
+        holders = own_holders + lease_holders
+        raise CliWorkerError('WORKSPACE_BUSY', detail={'holders': holders},
+                             hint=_busy_hint(holders))
+    lease_error = None
+    busy_holders = []
+    registry = _LeaseRegistry(home)
+    with registry.transaction(create=True) as leases:
+        busy_holders = _check_and_prune_leases(
+            leases, owner[2], own_store_path=store.path, prune=True)
+        if busy_holders:
+            lease_error = 'WORKSPACE_BUSY'
+        else:
+            existing = leases.execute(
+                'SELECT store_path FROM leases WHERE platform=? AND run_id=?',
+                (owner[0], run_id)).fetchone()
+            if existing is not None:
+                if _inspect_lease(existing['store_path'], run_id) == 'STALE':
+                    leases.execute('DELETE FROM leases WHERE platform=? AND run_id=?',
+                                   (owner[0], run_id))
+                else:
+                    lease_error = 'RUN_ID_USED'
+        if lease_error is None:
+            store.reserve(connection, owner, payload, metadata)
+            leases.execute(
+                'INSERT INTO leases (run_id, platform, workspace, store_path) VALUES (?,?,?,?)',
+                (run_id, owner[0], owner[2], os.path.abspath(store.path)))
+    if lease_error is not None:
+        if lease_error == 'WORKSPACE_BUSY':
+            raise CliWorkerError('WORKSPACE_BUSY', detail={'holders': busy_holders},
+                                 hint=_busy_hint(busy_holders))
+        raise CliWorkerError(lease_error)
+
+
 def _registry_busy(home, workspace_key, *, own_store_path):
     own_key = os.path.normcase(os.path.abspath(own_store_path))
     registry = _LeaseRegistry(home)
@@ -418,37 +486,99 @@ def _registry_busy(home, workspace_key, *, own_store_path):
     return False
 
 
-def _context(cfg, env, home, provider):
+def _dot_environment(cfg, env, home, workspace):
+    root = resolve_config_root(cfg, env, Path(home))
+    if not root.is_absolute():
+        raise CliWorkerError('DOT_ABSOLUTE_CODEX_HOME_REQUIRED')
+    ct_storage.reject_links(root, Path(root.anchor))
+    root = root.resolve()
+    if root.is_relative_to(workspace):
+        raise CliWorkerError('DOT_CODEX_HOME_INSIDE_WORKSPACE')
+    return dict(env, CODEX_HOME=str(root))
+
+
+def _context(cfg, env, home, provider, *, check_dot_profile=True):
     adapter = adapter_for(cfg['platform'], provider)
     trusted = chat_id_from_env(cfg, env)
     if trusted is None or len(trusted) > 256 or any(ord(char) < 32 for char in trusted):
         raise CliWorkerError('TRUSTED_CHAT_REQUIRED')
+    workspace = current_workspace()
+    if provider == 'dot' and check_dot_profile:
+        env = _dot_environment(cfg, env, home, workspace)
     # Preserve the installed lock name and SQLite location used by older workers.
     lock_base = target_paths(cfg, 'user', env, home, None)['state_file'].absolute()
-    ct_storage.reject_links(lock_base.with_name(lock_base.name + '.lock'), Path(lock_base.anchor))
-    workspace = current_workspace()
+    ct_storage.reject_links(ct_storage.lock_path(lock_base), Path(lock_base.anchor))
     owner = (cfg['platform'], trusted, _workspace_key(workspace), provider)
     return adapter, lock_base, workspace, owner, Store(lock_base)
 
 
-@_boundary
-def control(cfg, env, home, provider, action):
-    if action not in ('on', 'off'):
-        raise CliWorkerError('INVALID_ACTION')
-    _, lock_base, workspace, owner, store = _context(cfg, env, home, provider)
-    with ct_storage.locked(lock_base):
-        with store.transaction() as connection:
-            result = store.set_activation(connection, owner, action == 'on')
-    return dict(result, provider=provider, workspace=str(workspace), platform=owner[0], chat_id=owner[1])
+def _dot_agent(adapter, lock_base, workspace, owner, store, env, home, dot_selection):
+    from ct_dot_batch import valid_worker_settings
+    from ct_dot_models import list_models
+
+    if dot_selection is not None:
+        token, model_number, effort_number = dot_selection
+        if (not re.fullmatch(r'[a-f0-9]{32}', token)
+                or any(not re.fullmatch(r'[1-9][0-9]{0,3}', choice) for choice in (model_number, effort_number))):
+            raise CliWorkerError('INVALID_DOT_SELECTION')
+        with ct_storage.locked(lock_base), store.transaction() as connection:
+            activation = store.activation(connection, owner)
+            if not activation['enabled']:
+                raise CliWorkerError('WORKER_OFF')
+            models = store.dot_catalog(connection, owner, token)
+            try:
+                model = models[int(model_number) - 1]
+                effort = model['reasoning_efforts'][int(effort_number) - 1]
+            except IndexError:
+                raise CliWorkerError('INVALID_DOT_SELECTION') from None
+            settings = {'model': model['model'], 'reasoning_effort': effort}
+            if not valid_worker_settings(**settings):
+                raise CliWorkerError('INVALID_DOT_SELECTION')
+            store.set_dot_settings(connection, owner, settings)
+            store.clear_dot_selection(connection, owner, token)
+            return dict(store.activation(connection, owner), model_settings=settings, ready=True)
+
+    token = uuid4().hex
+    with ct_storage.locked(lock_base), store.transaction() as connection:
+        if not store.activation(connection, owner)['enabled']:
+            raise CliWorkerError('WORKER_OFF')
+        store.begin_dot_selection(connection, owner, token)
+    try:
+        executable = adapter.find_executable(workspace, env, home)
+        models = list_models(executable, workspace=workspace, env=env)
+        with ct_storage.locked(lock_base), store.transaction() as connection:
+            store.set_dot_catalog(connection, owner, token, models)
+            activation = store.activation(connection, owner)
+            settings = store.dot_settings(connection, owner)
+    except CliWorkerError:
+        with ct_storage.locked(lock_base), store.transaction() as connection:
+            store.clear_dot_selection(connection, owner, token)
+        raise
+    return dict(activation, status='DOT_SELECTION_REQUIRED', selection_id=token, models=models,
+                model_settings=settings, ready=settings is not None, availability_verified=False)
+
+
+def _set_activations(cfg, env, home, providers, *, enabled):
+    # Disabling workers must remain possible if the Dot runtime cannot use this profile.
+    _, lock_base, workspace, owner, store = _context(cfg, env, home, providers[-1], check_dot_profile=enabled)
+    with ct_storage.locked(lock_base), store.transaction() as connection:
+        activations = {}
+        for provider in providers:
+            worker_owner = (*owner[:3], provider)
+            state = store.set_activation(connection, worker_owner, enabled)
+            if provider == 'dot':
+                if not enabled:
+                    store.clear_dot_selection(connection, worker_owner)
+                settings = store.dot_settings(connection, worker_owner)
+                state.update(model_settings=settings, ready=enabled and settings is not None)
+            activations[provider] = state
+    return {'workspace': str(workspace), 'platform': owner[0], 'chat_id': owner[1]}, activations
 
 
 @_boundary
-def control_all(cfg, env, home, action):
-    if action not in ('on', 'off'):
-        raise CliWorkerError('INVALID_ACTION')
-    platform = cfg['platform']
-    providers = providers_for(platform)
+def _control_all(cfg, env, home, action, providers):
     if not providers:
+        platform = cfg['platform']
         return {
             'status': 'ERROR',
             'reason': 'NO_CLI_WORKERS',
@@ -457,38 +587,67 @@ def control_all(cfg, env, home, action):
             'platform': platform,
             'hint': f'{_LEADER_NAMES.get(platform, platform)} Leader has no supported CLI workers.',
         }
-    results = {}
-    ok = True
-    for provider in providers:
-        try:
-            results[provider] = control(cfg, env, home, provider, action)
-        except CliWorkerError as error:
-            results[provider] = error.as_dict()
-            ok = False
-    return {
-        'provider': 'all',
-        'action': action,
-        'platform': platform,
-        'providers': list(providers),
-        'results': results,
-        'ok': ok,
-    }
+    context, activations = _set_activations(cfg, env, home, providers, enabled=action == 'on')
+    results = {name: dict(context, provider=name, **state) for name, state in activations.items()}
+    return dict(context, provider='all', action=action, providers=list(providers),
+                results=results, external_workers=activations, ok=True)
+
+
+@_boundary
+def control(cfg, env, home, provider, action, *, dot_selection=None):
+    if provider == 'dot' and action == 'agent':
+        adapter, lock_base, workspace, owner, store = _context(cfg, env, home, provider)
+        result = _dot_agent(adapter, lock_base, workspace, owner, store,
+                            _dot_environment(cfg, env, home, workspace), home, dot_selection)
+        return dict(result, workspace=str(workspace), platform=owner[0], chat_id=owner[1], provider='dot')
+    if dot_selection is not None:
+        raise CliWorkerError('INVALID_DOT_SELECTION')
+    if action not in ('on', 'off'):
+        raise CliWorkerError('INVALID_ACTION')
+    if provider == 'all':
+        return _control_all(cfg, env, home, action, providers_for(cfg['platform']))
+    context, activations = _set_activations(cfg, env, home, (provider,), enabled=action == 'on')
+    return dict(context, provider=provider, **activations[provider])
+
+
+@_boundary
+def control_all(cfg, env, home, action):
+    if action not in ('on', 'off'):
+        raise CliWorkerError('INVALID_ACTION')
+    platform = cfg['platform']
+    providers = providers_for(platform)
+    try:
+        return _control_all(cfg, env, home, action, providers)
+    except CliWorkerError as error:
+        return {'provider': 'all', 'action': action, 'platform': platform,
+                'providers': list(providers), 'results': dict.fromkeys(providers, error.as_dict()), 'ok': False}
 
 
 @_boundary
 def status(cfg, env, home):
     report = {}
     for provider in providers_for(cfg['platform']):
-        adapter, _, workspace, owner, store = _context(cfg, env, home, provider)
+        adapter, _, workspace, owner, store = _context(cfg, env, home, provider, check_dot_profile=False)
         with store.transaction(create=False) as connection:
             own_busy = store.workspace_busy(connection, owner[2])
             result = dict(store.activation(connection, owner), active_runs=store.active_count(connection, owner),
                           workspace_busy=own_busy,
                           supported=True, workspace=str(workspace))
+            if provider == 'dot':
+                settings = store.dot_settings(connection, owner)
+                result.update(model_settings=settings, ready=result['enabled'] and settings is not None,
+                              room_busy=store.provider_busy(connection, 'dot'),
+                              pending_runs=store.active_runs(connection, owner))
         if not own_busy:
             result['workspace_busy'] = _registry_busy(home, owner[2], own_store_path=store.path)
+        discovery_env = env
+        if provider == 'dot':
+            try:
+                discovery_env = _dot_environment(cfg, env, home, workspace)
+            except CliWorkerError as error:
+                result['preflight_error'] = {'reason': error.reason}
         try:
-            adapter.find_executable(workspace, env, home)
+            adapter.find_executable(workspace, discovery_env, home)
             result['executable_found'] = True
         except Exception:
             result['executable_found'] = False
@@ -500,8 +659,8 @@ def _identifier(value):
     return isinstance(value, str) and _IDENTIFIER.fullmatch(value) is not None
 
 
-def _paths(value, field='paths'):
-    if not isinstance(value, list) or len(value) > 512:
+def _paths(value, field='paths', *, max_paths=512, allow_root=False):
+    if not isinstance(value, list) or (max_paths is not None and len(value) > max_paths):
         raise CliWorkerError('INVALID_ASSIGNMENT', detail={'field': field, 'paths': [], 'problem': 'invalid_path'})
     result = []
     seen = set()
@@ -511,7 +670,7 @@ def _paths(value, field='paths'):
                 or any(ord(char) < 32 or char in '\\:<>"|?*' for char in path)):
             problem = 'invalid_path'
         else:
-            parts = path.split('/')
+            parts = [] if allow_root and path == '.' else path.split('/')
             if '..' in parts:
                 problem = 'outside_workspace'
             elif any(part.casefold() == '.git' for part in parts):
@@ -538,7 +697,7 @@ def _paths(value, field='paths'):
     return result
 
 
-def _assignment(raw, source_root):
+def _assignment(raw, source_root, *, read_limit=512, allow_review_outputs=False):
     if not isinstance(raw, dict):
         raise CliWorkerError('INVALID_PAYLOAD', detail={'constraint': 'payload must be a JSON object'})
     missing = sorted(_REQUIRED - raw.keys())
@@ -580,7 +739,8 @@ def _assignment(raw, source_root):
         raise CliWorkerError('INVALID_ASSIGNMENT', detail={'field': 'variant', 'paths': [], 'problem': 'scope'})
     caps = role['variants'][payload['variant']]
     for name in ('read_paths', 'write_paths', 'test_paths', 'check_outputs'):
-        payload[name] = _paths(payload.get(name, []), name)
+        limit = read_limit if name == 'read_paths' else 512
+        payload[name] = _paths(payload.get(name, []), name, max_paths=limit)
     seen_norm = {}
     collisions = {}
     for field in _SCOPE_FIELDS:
@@ -617,7 +777,9 @@ def _assignment(raw, source_root):
             raise CliWorkerError('INVALID_ASSIGNMENT',
                                  detail={'field': 'check_outputs', 'paths': extra_outputs, 'problem': 'scope'})
     else:
-        for field, values in (('write_paths', writes), ('test_paths', tests), ('check_outputs', outputs)):
+        review_outputs = allow_review_outputs and payload['variant'] == 'ct-reviewer-verify'
+        for field, values in (('write_paths', writes), ('test_paths', tests),
+                              ('check_outputs', [] if review_outputs else outputs)):
             if values:
                 raise CliWorkerError('INVALID_ASSIGNMENT',
                                      detail={'field': field, 'paths': list(values), 'problem': 'scope'})
@@ -925,52 +1087,10 @@ def _run(env, home, adapter, lock_base, workspace, owner, store, raw, source_roo
                                 raise CliWorkerError('RESUME_SESSION_UNVERIFIED')
                             if _fingerprints(workspace, payload) != baseline:
                                 raise CliWorkerError('BASELINE_CHANGED')
-                            if store.run(connection, run_id, parse_metadata=False) is not None:
-                                raise CliWorkerError('RUN_ID_USED')
-                            own_holders = _this_store_holders(connection, owner)
-                            if own_holders:
-                                lease_holders = []
-                                registry = _LeaseRegistry(home)
-                                try:
-                                    with registry.transaction(create=False) as leases:
-                                        if leases is not None:
-                                            lease_holders = _check_and_prune_leases(
-                                                leases, owner[2], own_store_path=store.path, prune=False)
-                                except _STATE_FAILURES:
-                                    pass
-                                holders = own_holders + lease_holders
-                                raise CliWorkerError('WORKSPACE_BUSY', detail={'holders': holders},
-                                                     hint=_busy_hint(holders))
-                            lease_error = None
-                            busy_holders = []
-                            registry = _LeaseRegistry(home)
-                            with registry.transaction(create=True) as leases:
-                                busy_holders = _check_and_prune_leases(
-                                    leases, owner[2], own_store_path=store.path, prune=True)
-                                if busy_holders:
-                                    lease_error = 'WORKSPACE_BUSY'
-                                else:
-                                    existing = leases.execute(
-                                        'SELECT store_path FROM leases WHERE platform=? AND run_id=?',
-                                        (owner[0], run_id)).fetchone()
-                                    if existing is not None:
-                                        if _inspect_lease(existing['store_path'], run_id) == 'STALE':
-                                            leases.execute('DELETE FROM leases WHERE platform=? AND run_id=?',
-                                                           (owner[0], run_id))
-                                        else:
-                                            lease_error = 'RUN_ID_USED'
-                                if lease_error is None:
-                                    store.reserve(connection, owner, payload, {'baseline': baseline,
-                                                  'scope': {key: payload[key] for key in _SCOPE_FIELDS},
-                                                  'exclusive': True, 'job_identity': job_identity})
-                                    leases.execute(
-                                        'INSERT INTO leases (run_id, platform, workspace, store_path) VALUES (?,?,?,?)',
-                                        (run_id, owner[0], owner[2], os.path.abspath(store.path)))
-                            if lease_error is not None:
-                                if lease_error == 'WORKSPACE_BUSY':
-                                    raise CliWorkerError('WORKSPACE_BUSY', detail={'holders': busy_holders},
-                                                         hint=_busy_hint(busy_holders))
-                                raise CliWorkerError(lease_error)
+                            _reserve_workspace(connection, home, store, owner, payload,
+                                               {'baseline': baseline,
+                                                'scope': {key: payload[key] for key in _SCOPE_FIELDS},
+                                                'exclusive': True, 'job_identity': job_identity})
                             # Commit or connection close can fail after the row is durable.
                             reservation_written = True
                     # Reservation commits before child creation. Agy OFF uses the same lock.
@@ -1060,7 +1180,7 @@ def _wait_for_result(handle, adapter, store, workspace, payload, baseline, conve
     )
 
 
-def _ack_metadata(raw):
+def _ack_metadata(raw, *, read_limit=512):
     metadata = json.loads(raw) if isinstance(raw, str) else None
     if not isinstance(metadata, dict):
         raise StateError('STATE_UNAVAILABLE')
@@ -1068,7 +1188,8 @@ def _ack_metadata(raw):
     if (not isinstance(scope, dict) or scope.keys() != set(_SCOPE_FIELDS)
             or not isinstance(baseline, dict) or baseline.keys() != {'head', 'inputs'}):
         raise StateError('STATE_UNAVAILABLE')
-    paths = {path for key in _SCOPE_FIELDS for path in _paths(scope[key], key)}
+    paths = {path for key in _SCOPE_FIELDS for path in _paths(
+        scope[key], key, max_paths=read_limit if key == 'read_paths' else 512)}
     head, inputs = baseline['head'], baseline['inputs']
     if ((head is not None and (not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head)))
             or not isinstance(inputs, dict) or inputs.keys() != paths
@@ -1131,6 +1252,10 @@ def _ack(home, store, workspace, owner, payload):
 @_boundary
 def execute(cfg, env, home, provider, operation, payload, source_root):
     adapter, lock_base, workspace, owner, store = _context(cfg, env, home, provider)
+    if provider == 'dot':
+        return adapter.execute(operation, payload, workspace=workspace, owner=owner, store=store,
+                               lock_base=lock_base, env=_dot_environment(cfg, env, home, workspace),
+                               home=home, source_root=source_root)
     if operation == 'ack':
         return _ack(home, store, workspace, owner, payload)
     if operation == 'run':

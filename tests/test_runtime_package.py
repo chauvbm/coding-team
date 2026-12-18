@@ -103,6 +103,8 @@ class RuntimePackageTests(unittest.TestCase):
         required = {'scripts/ct_cli_workers.py', 'scripts/ct_cli_worker_state.py',
                     'scripts/ct_agy_cli.py', 'scripts/ct_cli_process.py', 'scripts/ct_roles.py',
                     'references/cli-workers.md', 'agents/roles/roles.json'}
+        dot = {'scripts/ct_dot_batch.py', 'scripts/ct_dot_models.py', 'scripts/ct_dot_review.py', 'scripts/ct_dot_worker.py',
+               'references/dot-batch-prompt.md', 'references/dot-followup-prompt.md'}
         for platform in (None, 'codex', 'antigravity', 'claude-code'):
             with self.subTest(platform=platform):
                 root = self.root.parent / ('release-' + (platform or 'all'))
@@ -111,6 +113,10 @@ class RuntimePackageTests(unittest.TestCase):
                 with zipfile.ZipFile(bundle) as archive:
                     document = json.loads(archive.read('coding-team/runtime-package.json'))
                     self.assertTrue(required <= document['files'].keys())
+                    expected_dot = dot if platform in (None, 'codex') else set()
+                    self.assertEqual(dot & document['files'].keys(), expected_dot)
+                    self.assertEqual({name for name in dot if f'coding-team/{name}' in archive.namelist()},
+                                     expected_dot)
                     self.assertNotIn('scripts/ct_policy.py', document['files'])
                     self.assertFalse(any(name.startswith(('scripts/ct_bridge_', 'workers/'))
                                          for name in document['files']))
@@ -140,6 +146,10 @@ class RuntimePackageTests(unittest.TestCase):
                     self.assertIn('agents_dir', installed['files'])
                     for name in required:
                         self.assertIn(name, installed['files']['skill_dir'])
+                    expected_dot = dot if target == 'codex' else set()
+                    self.assertEqual(dot & installed['files']['skill_dir'].keys(), expected_dot)
+                    self.assertEqual({name for name in dot if (manifest.parent / name).is_file()},
+                                     expected_dot)
                     status = subprocess.run([sys.executable, installed_cli, 'command', '/coding-team status'],
                                             cwd=root, env=env,
                                             capture_output=True, text=True, timeout=30)
@@ -151,6 +161,15 @@ class RuntimePackageTests(unittest.TestCase):
                     self.assertEqual(help_result.returncode, 0, help_result.stdout + help_result.stderr)
                     help_text = '\n'.join(json.loads(help_result.stdout)['help'])
                     self.assertIn('/coding-team status', help_text)
+                    expected_providers = {
+                        'claude-code': {'agy', 'codex'},
+                        'codex': {'agy', 'dot'} if sys.platform == 'win32' else {'agy'},
+                        'antigravity': set(),
+                    }[target]
+                    self.assertEqual(set(data['external_workers']), expected_providers)
+                    for provider in expected_providers:
+                        self.assertFalse(data['external_workers'][provider]['enabled'])
+                        self.assertIn(f'/coding-team {provider} on', help_text)
                     if target in ('codex', 'claude-code'):
                         self.assertIn('/coding-team agy on|off', help_text)
                         self.assertFalse(data['external_workers']['agy']['enabled'])

@@ -5,7 +5,7 @@ description: "Use for complex coding work that needs a Spec, Plan, coordinated d
 
 # Coding Team
 
-Use the smallest amount of coordination that improves the result. Leader owns scope, integration, verification and the final answer. Follow higher-priority instructions, project rules and the user's authorization; this skill adds no permissions.
+Use the smallest amount of coordination that improves the result. On every platform, the Leader coordinates work, integrates results, verifies evidence, owns authorized commits and pushes, and reports the outcome. Handle quick, small tasks directly. Delegate substantial investigation, implementation, testing, review and repairs unless the user selects SOLO. Follow higher-priority instructions, project rules and the user's authorization. This skill adds no permissions.
 
 When complex work needs a formal Spec or Plan, or adopts one, apply [adaptive planning](references/adaptive-planning.md) before drafting or presenting it. Leader personally writes and revises both. For each artifact, require current agreement from at least two distinct independent subagents selected for its actual review questions. Eligible external CLI workers can review. Leader approves each artifact and proceeds when it fits authorized scope and architecture. Ask for user approval for a new scope expansion or major architecture change, or when the user explicitly requires it. Approve the Spec before drafting the Plan and the Plan before implementation. Small, clear work can use direct work or a checklist. Adaptive planning uses flexible reviewer roles. Runtime enforcement is ADVISORY.
 
@@ -29,7 +29,7 @@ File count alone is never the criterion. Without Superpowers in the session, row
 | Level | Meaning | Action |
 | --- | --- | --- |
 | **L0** | Routine explanation, obvious reversible local edit | Leader works directly; no team, plan or ledger. |
-| **L1** | Bounded bug or feature | Delegate implementation to an enabled Agy worker, otherwise to a native `ct-developer` subagent, with a checklist; keep coordination and acceptance. Leader implements only in SOLO mode. Claim coding-team on user request or when the routing table selects coding-team (for example, a plan exists -> SDD/coding-team per rows 4-5); row 6 covers unmatched L1 without a claim. |
+| **L1** | Bounded bug or feature | Delegate implementation with a checklist via the [executor priorities](references/cli-workers.md#executor-priorities). Leader coordinates and verifies acceptance, and implements only in SOLO mode. Claim coding-team on user request or when the routing table selects coding-team (for example, a plan exists -> SDD/coding-team per rows 4-5). Row 6 covers unmatched L1 without a claim. |
 | **L2** | Cross-module work, unclear root cause, interface risk | Concise plan; delegate useful investigation, implementation or review. Read [workflow](references/workflow.md). |
 | **L3** | Meaningful security, integrity, production or irreversible consequences | Independent review before the affected operation, a `ct-security` report, validation and recovery. Read workflow and [quality guidance](references/quality-safety.md). |
 
@@ -49,20 +49,20 @@ Do not change modes to evade a gate or stopping condition.
 
 ## Chat controls
 
-Use Coding Team when the host makes the skill available and the task calls for this workflow. The app manages skill availability. For a direct chat control, call [`scripts/coding_team.py`](scripts/coding_team.py) with `command` and the complete user command. `/coding-team status` shows the current chat and supported CLI workers. `/coding-team help` lists the available commands. Handle worker opt-in only on a direct user request. [Chat controls](references/control-policy.md)
+Use Coding Team when the host makes the skill available and the task calls for this workflow. The app manages skill availability. For a direct chat control, call [`scripts/coding_team.py`](scripts/coding_team.py) with `command` and the complete user command. For `/coding-team status`, use the [full status report](references/control-policy.md#worker-status-report) with the CLI worker settings and the capabilities of each agent role. `/coding-team help` lists the available commands. Handle worker opt-in only on a direct user request. [Chat controls](references/control-policy.md)
+
+When a direct `/coding-team dot on` or `/coding-team all on` returns Dot enabled, open the [Dot worker picker](references/control-policy.md#dot-worker-picker) before starting fresh Dot work. `/coding-team dot select agent` opens the picker while Dot is enabled. At each step, post the numbered list in chat, open the native picker as the last visible action, and wait for a picker reply or a number in chat. If either setting is missing, keep waiting without a skip option or deadline until the user chooses or turns Dot off. A complete saved pair stays active during optional changes.
 
 ## Roles and delegation
 
-Choose the role and work item first. The Leader spends its own model on coordination, Specs, Plans and acceptance; token-heavy work goes to opted-in CLI workers when their tools, model, quota and workspace fit. Follow the [executor priorities](references/cli-workers.md#executor-priorities):
+Choose the role and scope first, then follow the [executor priorities](references/cli-workers.md#executor-priorities). The Leader handles coordination, Specs, Plans and acceptance. Delegate substantial work when the worker's tools, model, quota and workspace fit. On a supported Leader with Dot enabled, use Dot first for every eligible assignment. Otherwise use the guide's priorities for implementation, verification, diagnosis and independent review, including native fallbacks. Preserve independence and any required gate when changing executors.
 
-- Implementation, from L1 up, goes to an enabled Agy worker by default.
-- Writing and running tests, diagnosis that needs reproduction and review that runs checks go to an enabled CLI worker that can run commands in its sandbox.
-- Independent review uses a different executor or model family from the author. Prefer a CLI worker that runs checks in a read-only sandbox. Otherwise follow the [review fallback](references/cli-workers.md#executor-priorities): a fresh turn on a different family, then a native subagent.
-- The Leader implements only L0 work itself (or in SOLO mode); L1+ implementation without an enabled Agy worker goes to a native `ct-developer` subagent.
+Use a [Dot batch](references/cli-workers.md#dot-worker) for one to six bounded, independent assignments. Give each item a role, objective, acceptance criteria, and exact write scope. Name the relevant read files and explicit directories, or use `read_roots: ["."]` for an audit of the entire tracked repository. Multiple independent read-only workers may share this scope. Assign writes that conflict with another item's read scope in a separate batch. Ask for file and line evidence, checks actually run, and any missing inputs that block the work. Dispatch dependent work separately. Check the current chat's setting and runtime eligibility before dispatch, then verify each result and the actual workspace changes before acknowledgment. Dot's file restrictions and coordination rules are ADVISORY. Task names and model metadata supply no approval for a gate.
 
-Before each CLI turn, inspect current models and select an eligible one. The runtime refuses a model outside an allowed vendor and family, or older than the newest version of its family ([worker model policy](references/worker-model-policy.json)). Choose the family and effort by difficulty (for example economical Sol by default, premium Astra for hard work) and raise the model or effort after a failed repair.
+For a correction within the same assignment scope, [follow up with the existing Dot worker](references/cli-workers.md#follow-up) after acknowledging the previous run and confirming its snapshot. Keep independent review requirements when choosing a reviewer. A follow-up preserves the original worker's context and needs its own verification and acknowledgment.
+For a CLI provider with per-turn model selection, inspect the current catalog and select an eligible model under the [worker model policy](references/worker-model-policy.json). Choose family and effort by difficulty and raise either after a failed repair when it would help. Fresh Dot batches use the saved model and effort selected by the user.
 
-Workers without terminal access report the checks to run; the Leader or a worker with a sandboxed shell runs them. A native subagent takes the work when no CLI worker is suitable or available and the worktree is free. Verify scope and reconcile the result before reusing the worktree. [External CLI workers](references/cli-workers.md)
+Workers without terminal access report the checks to run. The Leader or a worker with an appropriate shell runs them. Keep a managed turn's worktree reserved through verification and acknowledgment. Use independent authorized worktrees for simultaneous managed turns and sequence any dependencies or shared-file writes. [External CLI workers](references/cli-workers.md#workspace-scope-and-parallel-work)
 
 | Role | Purpose | Ledger role |
 | --- | --- | --- |
@@ -75,7 +75,7 @@ Workers without terminal access report the checks to run; the Leader or a worker
 
 Before dispatch, read [agent contracts](references/agent-contracts.md), [model routing](references/model-routing.md) and [numeric defaults](references/governance-defaults.json). Tiers: default tiers come from the installed `platforms/<platform>.json`; Leader may raise or lower them. Guarantees: report ENFORCED/ADVISORY honestly; never present ADVISORY as a guarantee.
 
-**No nested delegation.** Workers never dispatch, spawn or define agents, including through a shell. Use `max_subagents` for native runtime capacity, excluding Leader. Select external turns from independent work, authorized workspace capacity and provider availability. Give each file one writer, keep first reviews independent and route findings through Leader.
+**No nested delegation.** Workers never dispatch, spawn or define agents, including through a shell. The designated Dot coordinator is the sole exception and dispatches one layer of internal Dot workers. Dot must only coordinate. Each internal worker performs only its own item and returns its result to Dot. Use `max_subagents` for native runtime capacity, excluding Leader. Select external turns from independent work, authorized workspace capacity and provider availability. Give each file one writer, keep first reviews independent and route findings through Leader.
 
 ## Gates and disagreement
 
@@ -87,4 +87,4 @@ Keep cumulative counters and findings across workers, retries and compaction; do
 
 ## Verify and finish
 
-Preserve workspace changes. Verify the stable integrated result, including uncommitted and untracked files. Without agents, continue feasible authorized work only where required independent review or gates do not block it. Self-review is never independent QA. Never fabricate participation, consensus, model metadata or results. Report actual checks, outcomes, effective models (or `unverified`) and limits in the user's language. Skill rules are behavioral guidance, not runtime locks.
+Preserve workspace changes. Verify the stable integrated result, including uncommitted and untracked files. If no eligible worker can take a substantial assignment, report the block and continue unaffected work. In user-selected SOLO, continue feasible authorized work where review requirements and gates permit. Self-review is never independent QA. Never fabricate participation, consensus, model metadata or results. Report actual checks, outcomes, effective models (or `unverified`) and limits in the user's language. Skill rules are behavioral guidance, not runtime locks.

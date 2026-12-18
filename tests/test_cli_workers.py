@@ -41,7 +41,20 @@ class SupportedPairTests(unittest.TestCase):
         for leader in ('codex', 'claude-code'):
             with self.subTest(leader=leader):
                 self.assertIs(workers.adapter_for(leader, 'agy'), ct_agy_cli)
-        self.assertEqual(workers.providers_for('codex'), ('agy',))
+
+    def test_only_codex_on_windows_can_use_dot(self):
+        import ct_dot_worker
+
+        for platform in ('win32', 'linux', 'darwin'):
+            with self.subTest(platform=platform), mock.patch.object(workers.sys, 'platform', platform):
+                if platform == 'win32':
+                    self.assertIs(workers.adapter_for('codex', 'dot'), ct_dot_worker)
+                    self.assertEqual(workers.providers_for('codex'), ('agy', 'dot'))
+                else:
+                    self.assertEqual(self.reason('codex', 'dot'), 'PAIR_UNSUPPORTED')
+                    self.assertEqual(workers.providers_for('codex'), ('agy',))
+                self.assertEqual(self.reason('claude-code', 'dot'), 'PAIR_UNSUPPORTED')
+                self.assertEqual(self.reason('antigravity', 'dot'), 'PAIR_UNSUPPORTED')
 
     def test_claude_code_leader_can_use_codex(self):
         import ct_codex_cli
@@ -71,7 +84,8 @@ class SupportedPairTests(unittest.TestCase):
         self.assertNotIn('/coding-team codex', '\n'.join(workers.help_lines('codex')))
 
     def test_bulk_help_lists_the_current_leaders_providers_first(self):
-        for leader, providers in (('claude-code', 'agy, codex'), ('codex', 'agy')):
+        codex_providers = 'agy, dot' if sys.platform == 'win32' else 'agy'
+        for leader, providers in (('claude-code', 'agy, codex'), ('codex', codex_providers)):
             with self.subTest(leader=leader):
                 first_line = workers.help_lines(leader)[0]
                 self.assertTrue(first_line.startswith('/coding-team all on|off '), first_line)
@@ -81,26 +95,27 @@ class SupportedPairTests(unittest.TestCase):
 
 @unittest.skipIf(workers is None, 'controller not implemented yet')
 class BulkControlTests(unittest.TestCase):
-    def test_control_all_continues_after_provider_failure(self):
+    def test_control_all_rolls_back_when_second_provider_state_write_fails(self):
         cfg = ct_platform.load_platform('claude-code', ROOT)
         env = {'CLAUDE_CODE_SESSION_ID': 'leader'}
-        home = ROOT / 'test-home'
-        failure = workers.CliWorkerError('STATE_UNAVAILABLE')
-        success = {'provider': 'codex', 'enabled': True}
-        with mock.patch.object(workers, 'control', side_effect=[failure, success]) as control:
-            result = workers.control_all(cfg, env, home, 'on')
+        home = Path(self.enterContext(__import__('tempfile').TemporaryDirectory())).resolve()
+        set_activation = workers.Store.set_activation
 
-        self.assertEqual(control.call_args_list, [mock.call(cfg, env, home, 'agy', 'on'),
-                                                  mock.call(cfg, env, home, 'codex', 'on')])
+        def fail_second(store, connection, owner, enabled):
+            if owner[-1] == 'codex':
+                raise workers.StateError('STATE_UNAVAILABLE')
+            return set_activation(store, connection, owner, enabled)
+
+        with (mock.patch.object(workers, 'current_workspace', return_value=home),
+              mock.patch.object(workers.Store, 'set_activation', fail_second)):
+            result = workers.control_all(cfg, env, home, 'on')
+            status = workers.status(cfg, env, home)
+
         self.assertIs(result['ok'], False)
-        self.assertEqual(result, {
-            'provider': 'all', 'action': 'on', 'platform': 'claude-code',
-            'providers': ['agy', 'codex'], 'ok': False,
-            'results': {
-                'agy': {'status': 'ERROR', 'reason': 'STATE_UNAVAILABLE', 'requires_ack': False},
-                'codex': success,
-            },
-        })
+        self.assertEqual(result['providers'], ['agy', 'codex'])
+        self.assertEqual({name: entry['reason'] for name, entry in result['results'].items()},
+                         {'agy': 'STATE_UNAVAILABLE', 'codex': 'STATE_UNAVAILABLE'})
+        self.assertFalse(any(entry['enabled'] for entry in status.values()))
 
     def test_parse_all_command_accepts_mixed_case(self):
         self.assertEqual(workers.parse_command('/CODING-TEAM AlL oN'), ('all', 'on'))
@@ -380,6 +395,65 @@ class CliWorkerTests(unittest.TestCase):
                 self.assertEqual(self.do_run(source_root=source, run_id=run_id)['status'], 'SUCCESS')
                 self.assertEqual(self.ack(run_id)['status'], 'ACKNOWLEDGED')
                 installed_config.unlink()
+
+    def test_dot_and_claude_code_workers_exclude_each_other_until_ack(self):
+        import ct_dot_worker
+
+        self.stub_dot_catalog()
+        self.enterContext(mock.patch.object(workers, 'adapter_for',
+                                             side_effect=lambda leader, provider: ct_dot_worker
+                                             if provider == 'dot' else self.adapter))
+        self.enterContext(mock.patch.object(ct_dot_worker, 'find_executable', return_value=self.home / 'codex.exe'))
+
+        def deliver(executable, prompt, request_id, timeout, response, *, batch_id, authorize_send, **kwargs):
+            with authorize_send():
+                response['delivery'] = 'unknown'
+            return json.dumps({'batch_id': batch_id, 'status': 'ok', 'error': None, 'items': [{
+                'item_id': 'review', 'status': 'ok', 'result': 'reviewed', 'error': None,
+                'task_name': 'dot-reviewer', 'sub_agent': None,
+            }]})
+
+        transport = self.enterContext(mock.patch.object(ct_dot_worker, 'dispatch', side_effect=deliver))
+        self.dot_control('on')
+        picker = self.dot_control('agent')
+        self.dot_control('agent', (picker['selection_id'], '1', '1'))
+
+        def dot_run(run_id):
+            payload = {'run_id': run_id, 'items': [{'item_id': 'review', 'variant': 'ct-reviewer',
+                       'prompt': 'Review input', 'read_paths': ['input.txt'], 'write_paths': []}]}
+            return workers.execute(self.cfg, self.env, self.home, 'dot', 'run', payload, ROOT)
+
+        def dot_ack(run_id):
+            payload = {'run_id': run_id, 'evidence': 'Compared workspace baseline.'}
+            return workers.execute(self.cfg, self.env, self.home, 'dot', 'ack', payload, ROOT)
+
+        with self.claude_profile('shared-claude') as claude_store:
+            self.enable()
+            result = self.do_run(run_id='claude-first')
+            self.assertEqual(result['status'], 'SUCCESS')
+            self.assertTrue(result['requires_ack'])
+        self.assertEqual(self.leases(), {'claude-first': claude_store})
+        self.assertTrue(self.dot_status()['workspace_busy'])
+        self.rejected('WORKSPACE_BUSY', lambda: dot_run('dot-first'))
+        transport.assert_not_called()
+
+        with self.claude_profile('shared-claude'):
+            self.assertEqual(self.ack('claude-first')['status'], 'ACKNOWLEDGED')
+        self.assertFalse(self.dot_status()['workspace_busy'])
+        self.assertEqual(dot_run('dot-first')['status'], 'NEEDS_ACK')
+        self.assertEqual(self.leases(), {'dot-first': self.state.with_name('cli-workers.sqlite3')})
+
+        with self.claude_profile('shared-claude'):
+            self.assertTrue(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'])
+            self.start.reset_mock()
+            self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='claude-second'))
+            self.start.assert_not_called()
+        self.assertEqual(dot_ack('dot-first')['status'], 'ACKNOWLEDGED')
+        self.assertEqual(self.leases(), {})
+        with self.claude_profile('shared-claude'):
+            self.assertFalse(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'])
+            self.assertEqual(self.do_run(run_id='claude-second')['status'], 'SUCCESS')
+            self.assertEqual(self.ack('claude-second')['status'], 'ACKNOWLEDGED')
 
     def test_corrupt_other_platform_store_blocks_launch(self):
         self.env['CLAUDE_CODE_SESSION_ID'] = 'claude-chat'
@@ -1084,10 +1158,177 @@ class CliWorkerTests(unittest.TestCase):
     def test_plain_complete_command_grammar(self):
         self.assertEqual(workers.parse_command('/coding-team agy on'), ('agy', 'on'))
         self.assertEqual(workers.parse_command('$coding-team agy off'), ('agy', 'off'))
+        self.assertEqual(workers.parse_command('/coding-team dot select agent'), ('dot', 'agent'))
+        self.assertEqual(workers.parse_command('$CODING-TEAM Dot SELECT Agent'), ('dot', 'agent'))
+        self.assertEqual(workers.parse_command('/coding-team dot agent'), ('dot', 'agent'))
         self.assertIsNone(workers.parse_command('/coding-team on'))
         for text in ('"/coding-team agy on"', '/coding-team agy on\n/coding-team off',
-                     '/coding-team agy on --global', '/coding-team agy auto on'):
+                     '/coding-team agy on --global', '/coding-team agy auto on',
+                     '/coding-team agy agent', '/coding-team all agent', '/coding-team dot agent 1 2',
+                     '/coding-team dot select', '/coding-team agy select agent',
+                     '/coding-team dot select agent 1 2', '/coding-team dot\nselect agent'):
             self.assertIsNone(workers.parse_command(text))
+
+    def dot_control(self, action, selection=None, provider='dot'):
+        return workers.control(self.cfg, self.env, self.home, provider, action, dot_selection=selection)
+
+    def dot_status(self):
+        return workers.status(self.cfg, self.env, self.home)['dot']
+
+    def stub_dot_catalog(self):
+        import ct_dot_models
+
+        self.enterContext(mock.patch.object(workers.sys, 'platform', 'win32'))
+        return self.enterContext(mock.patch.object(ct_dot_models, 'list_models', return_value=[
+            {'model': 'model-a', 'display_name': 'Model A', 'reasoning_efforts': ['low', 'high']},
+            {'model': 'model-b', 'display_name': 'Model B', 'reasoning_efforts': ['medium']},
+        ]))
+
+    def test_dot_agent_stores_selected_pair_and_unlocks_fresh_dispatch(self):
+        catalog = self.stub_dot_catalog()
+        self.rejected('WORKER_OFF', lambda: self.dot_control('agent'))
+        self.assertTrue(self.dot_control('on')['enabled'])
+        self.assertFalse(self.dot_status()['ready'])
+        self.assertIsNone(self.dot_status()['model_settings'])
+        catalog.assert_not_called()
+
+        picker = self.dot_control('agent')
+        self.assertEqual(picker['status'], 'DOT_SELECTION_REQUIRED')
+        self.assertEqual(picker['models'], catalog.return_value)
+        self.assertIsNone(picker['model_settings'])
+        self.assertFalse(self.dot_status()['ready'])
+        self.assertEqual(catalog.call_args.kwargs['workspace'], self.workspace)
+        self.assertEqual(Path(catalog.call_args.kwargs['env']['CODEX_HOME']), self.home / '.codex')
+
+        updated = self.dot_control('agent', (picker['selection_id'], '1', '2'))
+        selected = {'model': 'model-a', 'reasoning_effort': 'high'}
+        self.assertTrue(updated['enabled'])
+        self.assertEqual(updated['model_settings'], selected)
+        observed = self.dot_status()
+        self.assertEqual(observed['model_settings'], selected)
+        self.assertTrue(observed['ready'])
+        self.assertEqual(observed['epoch'], updated['epoch'])
+        catalog.assert_called_once()
+
+    def test_dot_agent_checks_indices_and_consumes_only_successful_selection(self):
+        self.stub_dot_catalog()
+        self.dot_control('on')
+        token = self.dot_control('agent')['selection_id']
+        for pair in (('0', '1'), ('3', '1'), ('2', '2'), ('1', '0'), ('a', '1'), ('１', '1')):
+            with self.subTest(pair=pair):
+                self.rejected('INVALID_DOT_SELECTION', lambda: self.dot_control('agent', (token, *pair)))
+        self.assertFalse(self.dot_status()['ready'])
+        self.assertEqual(self.dot_control('agent', (token, '2', '1'))['model_settings'],
+                         {'model': 'model-b', 'reasoning_effort': 'medium'})
+        self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (token, '1', '1')))
+
+    def test_dot_agent_confirmation_cli_accepts_picker_numbers_only_for_dot_agent(self):
+        import coding_team
+
+        self.stub_dot_catalog()
+        self.dot_control('on', provider='all')
+        parser = coding_team._parser()
+
+        def command(text, *options):
+            args = parser.parse_args(['command', text, '--platform', 'codex', *options])
+            result, code = coding_team._controls(args, self.env, self.home)
+            self.assertEqual(code, 0)
+            return result
+
+        picker = command('$coding-team dot select agent')
+        selection = ('--dot-selection', picker['selection_id'], '1', '1')
+        for other in ('/coding-team dot on', '/coding-team all off', '/coding-team status'):
+            with self.subTest(command=other):
+                self.rejected('INVALID_DOT_SELECTION', lambda: command(other, *selection))
+        self.assertEqual(command('/coding-team dot select agent', *selection)['model_settings'],
+                         {'model': 'model-a', 'reasoning_effort': 'low'})
+
+    def test_dot_agent_rejects_other_owner_superseded_and_off_tokens(self):
+        self.stub_dot_catalog()
+        self.dot_control('on')
+        old_token = self.dot_control('agent')['selection_id']
+        token = self.dot_control('agent')['selection_id']
+        self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (old_token, '1', '1')))
+
+        with mock.patch.dict(self.env, CODEX_THREAD_ID='chat-two'):
+            self.dot_control('on')
+            self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (token, '1', '1')))
+        other_workspace = self.base / 'other-workspace'
+        other_workspace.mkdir()
+        with mock.patch.object(workers, 'current_workspace', return_value=other_workspace):
+            self.dot_control('on')
+            self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (token, '1', '1')))
+        with mock.patch.dict(self.env, CODEX_HOME=str(self.base / 'other-profile')):
+            self.dot_control('on')
+            self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (token, '1', '1')))
+
+        self.dot_control('off', provider='all')
+        self.dot_control('on')
+        self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (token, '1', '1')))
+        self.assertFalse(self.dot_status()['ready'])
+
+    def test_dot_agent_catalog_failure_and_race_preserve_committed_settings(self):
+        catalog = self.stub_dot_catalog()
+        enabled = self.dot_control('on')
+        token = self.dot_control('agent')['selection_id']
+        chosen = self.dot_control('agent', (token, '1', '2'))
+        self.assertGreater(chosen['epoch'], enabled['epoch'])
+
+        catalog.side_effect = workers.CliWorkerError('DOT_CATALOG_UNAVAILABLE')
+        self.rejected('DOT_CATALOG_UNAVAILABLE', lambda: self.dot_control('agent'))
+        self.assertEqual(self.dot_status()['model_settings'], chosen['model_settings'])
+        self.assertEqual(self.dot_status()['epoch'], chosen['epoch'])
+
+        def complete_after_off_on(*args, **kwargs):
+            self.dot_control('off')
+            self.dot_control('on')
+            return catalog.return_value
+
+        catalog.side_effect = complete_after_off_on
+        self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent'))
+        after = self.dot_status()
+        self.assertTrue(after['enabled'])
+        self.assertEqual(after['model_settings'], chosen['model_settings'])
+        self.assertGreater(after['epoch'], chosen['epoch'])
+
+    def test_dot_agent_updates_epoch_only_when_settings_change(self):
+        self.stub_dot_catalog()
+        self.dot_control('on')
+        token = self.dot_control('agent')['selection_id']
+        first = self.dot_control('agent', (token, '1', '2'))
+        token = self.dot_control('agent')['selection_id']
+        self.assertEqual(self.dot_control('agent', (token, '1', '2'))['epoch'], first['epoch'])
+        token = self.dot_control('agent')['selection_id']
+        change = self.dot_control('agent', (token, '2', '1'))
+        self.assertEqual(change['epoch'], first['epoch'] + 1)
+        self.assertEqual(self.dot_status()['model_settings'], change['model_settings'])
+
+    def test_dot_agent_status_reads_existing_state_before_creating_picker_table(self):
+        self.stub_dot_catalog()
+        self.dot_control('on')
+        store = workers.Store(self.state)
+        with store.transaction() as connection:
+            connection.execute('DROP TABLE dot_preferences')
+        previous = store.path.read_bytes()
+        self.assertTrue(self.dot_status()['enabled'])
+        self.assertIsNone(self.dot_status()['model_settings'])
+        self.assertEqual(store.path.read_bytes(), previous)
+
+        token = self.dot_control('agent')['selection_id']
+        self.dot_control('agent', (token, '2', '1'))
+        self.assertEqual(self.dot_status()['model_settings'], {'model': 'model-b', 'reasoning_effort': 'medium'})
+
+    def test_dot_agent_can_replace_incomplete_settings(self):
+        self.stub_dot_catalog()
+        self.dot_control('on')
+        token = self.dot_control('agent')['selection_id']
+        self.dot_control('agent', (token, '1', '1'))
+        with workers.Store(self.state).transaction() as connection:
+            connection.execute("UPDATE dot_preferences SET reasoning_effort=NULL WHERE provider='dot'")
+        self.assertFalse(self.dot_status()['ready'])
+        picker = self.dot_control('agent')
+        self.assertIsNone(picker['model_settings'])
+        self.assertTrue(self.dot_control('agent', (picker['selection_id'], '2', '1'))['ready'])
 
 
 def capture(stopped=True, reason=None):

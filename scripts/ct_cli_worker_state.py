@@ -46,11 +46,20 @@ class Store:
                     workspace TEXT NOT NULL, provider TEXT NOT NULL, work_item_id TEXT NOT NULL,
                     variant TEXT NOT NULL, state TEXT NOT NULL, stopped INTEGER NOT NULL,
                     requested_model TEXT NOT NULL, conversation_id TEXT, metadata TEXT NOT NULL)''')
+                connection.execute('''CREATE TABLE IF NOT EXISTS dot_preferences (
+                    platform TEXT NOT NULL, chat TEXT NOT NULL, workspace TEXT NOT NULL,
+                    provider TEXT NOT NULL, model TEXT, reasoning_effort TEXT, selection_id TEXT,
+                    models TEXT, PRIMARY KEY(platform,chat,workspace,provider))''')
                 connection.execute('PRAGMA user_version=1')
             else:
-                if connection.execute('PRAGMA user_version').fetchone()[0] != 1:
-                    raise StateError('STATE_SCHEMA_UNSUPPORTED')
                 connection.execute('BEGIN')
+                version = connection.execute('PRAGMA user_version').fetchone()[0]
+                # A rolled-back initial write can leave an empty database file.
+                if version == 0 and not connection.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone():
+                    yield None
+                    return
+                if version != 1:
+                    raise StateError('STATE_SCHEMA_UNSUPPORTED')
             yield connection
             connection.commit()
         except BaseException:
@@ -73,11 +82,67 @@ class Store:
                            (*owner, int(enabled), epoch))
         return {'enabled': enabled, 'epoch': epoch}
 
+    def dot_settings(self, connection, owner):
+        if connection is None or not connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='dot_preferences'").fetchone():
+            return None
+        row = connection.execute('''SELECT model,reasoning_effort FROM dot_preferences
+            WHERE platform=? AND chat=? AND workspace=? AND provider=?''', owner).fetchone()
+        if row is None or not row['model'] or not row['reasoning_effort']:
+            return None
+        return dict(row)
+
+    def begin_dot_selection(self, connection, owner, token):
+        connection.execute('''INSERT INTO dot_preferences
+            (platform,chat,workspace,provider,selection_id) VALUES (?,?,?,?,?)
+            ON CONFLICT(platform,chat,workspace,provider) DO UPDATE SET
+            selection_id=excluded.selection_id,models=NULL''', (*owner, token))
+
+    def set_dot_catalog(self, connection, owner, token, models):
+        updated = connection.execute('''UPDATE dot_preferences SET models=?
+            WHERE platform=? AND chat=? AND workspace=? AND provider=? AND selection_id=?''',
+                                     (json.dumps(models), *owner, token))
+        if updated.rowcount != 1:
+            raise StateError('DOT_SELECTION_STALE')
+
+    def dot_catalog(self, connection, owner, token):
+        row = connection.execute('''SELECT models FROM dot_preferences WHERE platform=? AND chat=?
+            AND workspace=? AND provider=? AND selection_id=?''', (*owner, token)).fetchone()
+        if row is None or row['models'] is None:
+            raise StateError('DOT_SELECTION_STALE')
+        return json.loads(row['models'])
+
+    def clear_dot_selection(self, connection, owner, token=None):
+        connection.execute('''UPDATE dot_preferences SET selection_id=NULL,models=NULL
+            WHERE platform=? AND chat=? AND workspace=? AND provider=? AND (? IS NULL OR selection_id=?)''',
+                           (*owner, token, token))
+
+    def set_dot_settings(self, connection, owner, settings):
+        if settings != self.dot_settings(connection, owner):
+            connection.execute('''UPDATE dot_preferences SET model=?,reasoning_effort=?
+                WHERE platform=? AND chat=? AND workspace=? AND provider=?''',
+                               (settings['model'], settings['reasoning_effort'], *owner))
+            connection.execute('''UPDATE activations SET epoch=epoch+1
+                WHERE platform=? AND chat=? AND workspace=? AND provider=? AND enabled=1''', owner)
+
     def active_count(self, connection, owner):
         if connection is None:
             return 0
         return connection.execute('''SELECT COUNT(*) FROM runs WHERE platform=? AND chat=?
             AND workspace=? AND provider=? AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED')''', owner).fetchone()[0]
+
+    def active_runs(self, connection, owner):
+        if connection is None:
+            return []
+        rows = connection.execute('''SELECT run_id, state FROM runs WHERE platform=? AND chat=?
+            AND workspace=? AND provider=? AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED') ORDER BY run_id''', owner)
+        return [dict(row) for row in rows]
+
+    def provider_busy(self, connection, provider):
+        if connection is None:
+            return False
+        return connection.execute('''SELECT 1 FROM runs WHERE provider=?
+            AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED') LIMIT 1''', (provider,)).fetchone() is not None
 
     def workspace_busy(self, connection, workspace):
         if connection is None:
@@ -110,18 +175,66 @@ class Store:
                             'RUNNING', 0, payload['model'], None,
                             json.dumps(metadata, sort_keys=True)))
 
-    def finish(self, connection, run_id, *, stopped, reason, conversation_id=None, not_started=False):
+    def mark_dot_submitting(self, connection, run_id):
+        row = self.run(connection, run_id)
+        if (row is None or row['provider'] != 'dot' or row['state'] != 'RUNNING'
+                or row['metadata'].get('submitted') is not False):
+            raise StateError('STATE_UNAVAILABLE')
+        metadata = row['metadata']
+        metadata['submitted'] = True
+        connection.execute('UPDATE runs SET metadata=? WHERE run_id=?',
+                           (json.dumps(metadata, sort_keys=True), run_id))
+
+    def dot_resume_used(self, connection, owner, predecessor, item_ids, *, except_run=None):
+        rows = connection.execute('''SELECT run_id,metadata FROM runs WHERE platform=? AND chat=?
+            AND workspace=? AND provider=? AND state!='NOT_STARTED' ''', owner)
+        for row in rows:
+            if row['run_id'] == except_run:
+                continue
+            metadata = json.loads(row['metadata'])
+            if not isinstance(metadata, dict):
+                raise StateError('STATE_UNAVAILABLE')
+            if metadata.get('resume_run_id') == predecessor and metadata.get('submitted') is True:
+                contracts = metadata.get('item_contracts')
+                if not isinstance(contracts, dict):
+                    raise StateError('STATE_UNAVAILABLE')
+                if item_ids.intersection(contracts):
+                    return True
+        return False
+
+    def dot_name_conflict(self, connection, task_name, root_batch_id):
+        rows = connection.execute("SELECT run_id,metadata FROM runs WHERE provider='dot'")
+        for row in rows:
+            if row['run_id'] == root_batch_id:
+                continue
+            metadata = json.loads(row['metadata'])
+            if not isinstance(metadata, dict) or not isinstance(metadata.get('reported_task_names', []), list):
+                raise StateError('STATE_UNAVAILABLE')
+            if not metadata.get('resume_run_id') and task_name in metadata.get('reported_task_names', []):
+                return True
+        return False
+
+    def finish(self, connection, run_id, *, stopped, reason, conversation_id=None, not_started=False,
+               dot_items=None, dot_names=None):
         row = self.run(connection, run_id)
         metadata = row['metadata']
         metadata['reason'] = reason
+        if dot_items is not None:
+            metadata['dot_items'] = dot_items
+        if dot_names is not None:
+            metadata['reported_task_names'] = sorted(set(metadata.get('reported_task_names', [])) | set(dot_names))
         state = 'NOT_STARTED' if not_started else 'NEEDS_ACK' if stopped else 'UNKNOWN'
         connection.execute('UPDATE runs SET state=?,stopped=?,conversation_id=?,metadata=? WHERE run_id=?',
                            (state, int(stopped), conversation_id, json.dumps(metadata, sort_keys=True), run_id))
 
-    def acknowledge(self, connection, run_id, evidence, current):
+    def acknowledge(self, connection, run_id, evidence, current, *, dot_changes=None, guard_observed=None):
         row = self.run(connection, run_id)
         metadata = row['metadata']
         metadata['ack'] = {'evidence': evidence, 'observed': current}
+        if dot_changes is not None:
+            metadata['ack']['git_changes'] = dot_changes
+        if guard_observed is not None:
+            metadata['ack']['guard_observed'] = guard_observed
         conversation_id = row['conversation_id'] if row['stopped'] else None
         connection.execute("""UPDATE runs SET state='ACKNOWLEDGED',stopped=1,
             conversation_id=?,metadata=? WHERE run_id=?""",

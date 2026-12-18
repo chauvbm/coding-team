@@ -21,7 +21,7 @@ Apply top to bottom and stop at the first match. An explicit user choice of orch
 
 An L2 task that matches no earlier condition goes to coding-team (an unmatched L0/L1 task takes row 6 without a coding-team orchestration claim). File count alone is never the criterion. Renaming one symbol across 10 files can still be row 6; fixing authentication in 2 files is still row 1.
 
-Without Superpowers available in the session, rows 4 and 5 go to coding-team AUTO. The existing modes (AUTO, SOLO, PLAN_ONLY, REVIEW_ONLY, FULL_TEAM, STRICT_MODEL, USER_APPROVAL_REQUIRED) keep their meaning when coding-team orchestrates. AUTO no longer claims unmatched L1 by itself: an L1 task claims coding-team on user request or when an earlier routing-table row selects coding-team (for example, a plan exists -> SDD with Superpowers or coding-team without it, per rows 4-5); row 6 covers unmatched L1 without a coding-team claim (`leader-direct`). That row-6 choice only omits coding-team orchestration: L1 implementation still goes to an enabled Agy worker or otherwise a native `ct-developer` subagent (the Leader implements only L0 or in SOLO mode) and may use technique skills.
+Without Superpowers available in the session, rows 4 and 5 go to coding-team AUTO. The existing modes (AUTO, SOLO, PLAN_ONLY, REVIEW_ONLY, FULL_TEAM, STRICT_MODEL, USER_APPROVAL_REQUIRED) keep their meaning when coding-team orchestrates. An L1 task claims coding-team on user request or when an earlier routing-table row selects coding-team. Row 6 covers unmatched L1 without a coding-team claim (`leader-direct`). For L1 implementation in row 6, delegate according to the [executor priorities](cli-workers.md#executor-priorities), or implement directly in SOLO.
 
 ### Deterministic `route`
 

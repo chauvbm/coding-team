@@ -1,3 +1,10 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "pywinpty==3.1.1; sys_platform == 'win32'",
+#     "pyte==0.8.2; sys_platform == 'win32'",
+# ]
+# ///
 """Unified coding-team CLI for installation, chat controls, orchestration and external workers.
 Every invocation prints exactly one JSON object.
 
@@ -383,11 +390,12 @@ def _parser():
         item = sub.add_parser(name)
         if name == 'command':
             item.add_argument('text')
+            item.add_argument('--dot-selection', nargs=3, metavar=('TOKEN', 'MODEL_NUMBER', 'EFFORT_NUMBER'))
         item.add_argument('--platform', choices=PLATFORMS)
 
     item = sub.add_parser('external')
-    item.add_argument('operation', choices=('inspect', 'run', 'ack'))
-    item.add_argument('provider', choices=('agy', 'claude', 'codex'))
+    item.add_argument('operation', choices=('inspect', 'run', 'reconcile', 'ack'))
+    item.add_argument('provider', choices=ct_cli_workers.PROVIDERS)
     item.add_argument('--platform', choices=PLATFORMS)
 
     item = sub.add_parser('doctor')
@@ -451,13 +459,16 @@ def _controls(args, env, home):
         text = args.text.strip()
         text = ct_cli_workers.normalize_command(text)
         external = ct_cli_workers.parse_command(text)
+        if args.dot_selection is not None and external != ('dot', 'agent'):
+            raise ct_cli_workers.CliWorkerError('INVALID_DOT_SELECTION')
         if external is not None:
             provider, worker_action = external
             if provider == 'all':
                 result = ct_cli_workers.control_all(cfg, env, home, worker_action)
                 code = 0 if result.get('ok') is True else (1 if result.get('reason') == 'NO_CLI_WORKERS' else 2)
                 return result, code
-            return ct_cli_workers.control(cfg, env, home, provider, worker_action), 0
+            return ct_cli_workers.control(cfg, env, home, provider, worker_action,
+                                          dot_selection=args.dot_selection), 0
         words = text.lower().split()
         action = ''
         if words and words[0] in ct_cli_workers.COMMAND_PREFIXES and '\n' not in text and '\r' not in text:
@@ -466,18 +477,26 @@ def _controls(args, env, home):
             return {'reason': 'CONTROL_REMOVED',
                     'hint': "Enable or disable Coding Team in the app's skill settings."}, 2
         if action == 'help':
-            help_lines = ['/coding-team status - show this chat and its CLI worker settings',
+            help_lines = ['/coding-team status - show worker settings and agent role capabilities for this chat',
                           '/coding-team help - show the available commands']
             help_lines.extend(ct_cli_workers.help_lines(cfg['platform']))
             return {'help': help_lines}, 0
         if action != 'status':
             return {'reason': 'UNKNOWN_COMMAND', 'hint': 'Use /coding-team help.'}, 2
+    roles = load_roles(SOURCE_ROOT / 'agents' / 'roles')
+    agent_roles = {
+        variant: {'description': role['description'], 'capabilities': capabilities}
+        for role in roles.values()
+        for variant, capabilities in role['variants'].items()
+    }
     return {'platform': cfg['platform'], 'chat_id': chat_id_from_env(cfg, env) or 'UNKNOWN',
-            'external_workers': _external_status(cfg, env, home)}, 0
+            'external_workers': _external_status(cfg, env, home), 'agent_roles': agent_roles}, 0
 
 
 def _external(args, env, home):
     cfg = _config(resolve_platform(args.platform, env))
+    if args.operation == 'reconcile' and args.provider != 'dot':
+        raise ct_cli_workers.CliWorkerError('INVALID_OPERATION')
     payload = {}
     if args.operation != 'inspect':
         limit = 256 * 1024

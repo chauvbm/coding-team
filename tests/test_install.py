@@ -197,6 +197,8 @@ class InstallTests(unittest.TestCase):
         (source / 'references/cli-workers.md').write_bytes(b'CLI worker guide\n')
         (source / 'references/antigravity-cli.md').write_bytes(b'CLI adapter guide\n')
         (source / 'scripts/ct_cli_workers.py').write_bytes(b'# controller fixture\n')
+        dot = {'scripts/ct_dot_batch.py', 'scripts/ct_dot_models.py', 'scripts/ct_dot_review.py', 'scripts/ct_dot_worker.py',
+               'references/dot-batch-prompt.md', 'references/dot-followup-prompt.md'}
         for scope in ('user', 'project'):
             for platform in ct_platform.PLATFORMS:
                 with self.subTest(scope=scope, platform=platform):
@@ -206,6 +208,8 @@ class InstallTests(unittest.TestCase):
                     self.assertEqual((skill / 'references/cli-workers.md').read_bytes(), b'CLI worker guide\n')
                     self.assertEqual((skill / 'references/antigravity-cli.md').read_bytes(), b'CLI adapter guide\n')
                     self.assertTrue((skill / 'scripts/ct_cli_workers.py').is_file())
+                    expected_dot = dot if platform == 'codex' else set()
+                    self.assertEqual({name for name in dot if (skill / name).is_file()}, expected_dot)
                     self.assertTrue((plan.paths['agents_dir'] / AGENT_REL[platform]).is_file())
                     self.uninstall(platform, scope=scope)
 

@@ -1,6 +1,6 @@
 # Delegation contracts
 
-Read before spawning. Resolve model and tier with [model routing](model-routing.md). Use the platform's actual native subagent API with the installed role agents; do not invent parameters or substitute user-visible chat creation.
+Read before spawning. Resolve model and tier with [model routing](model-routing.md). Dispatch native workers through the platform's subagent API with the installed role agents. Dispatch [external CLI workers](cli-workers.md) through their managed adapter. Use supported parameters and reserve user-visible chats for user interaction.
 
 ## Roles
 
@@ -39,7 +39,7 @@ Send a self-contained request containing:
 - Allowed technique skills, by name (for example test-driven-development, systematic-debugging, verification-before-completion, receiving-code-review), and the forbidden ones: coding-team, subagent-driven-development, dispatching-parallel-agents, executing-plans, requesting-code-review.
 - Isolation choice and its reason: current workspace (verifying the working tree including uncommitted changes), a separate worktree (verifying a committed snapshot), or a file-ownership matrix / per-Developer worktree (parallel Developers).
 - Root task mode and any explicit user constraints on delegation.
-- An explicit prohibition on nested delegation (including through a shell) and on policy changes.
+- An explicit prohibition on nested delegation (including through a shell) and on policy changes. The designated Dot coordinator's managed dispatch can start one layer of internal workers under the [Dot worker guide](cli-workers.md#dot-worker).
 
 Use supported structured model/effort fields. If the dispatch needs fresh context, supply the relevant context explicitly. Prompts alone do not configure models or enforce permissions.
 
