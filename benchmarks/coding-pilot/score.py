@@ -1,8 +1,10 @@
 """Run the published pilot acceptance in a fresh Python process for one workspace."""
 import argparse
 from collections import Counter
+from contextlib import redirect_stdout
 import importlib.util
 import json
+import locale
 from pathlib import Path
 import subprocess
 import sys
@@ -153,6 +155,11 @@ def main():
         try:
             process = subprocess.run(command, capture_output=True, text=True, timeout=60)
         except subprocess.TimeoutExpired as error:
+            diagnostics = error.stderr
+            if isinstance(diagnostics, bytes):
+                diagnostics = diagnostics.decode(locale.getpreferredencoding(False), errors='replace')
+            if diagnostics:
+                print(diagnostics, file=sys.stderr, end='')
             message = f'Acceptance worker timed out after {error.timeout} seconds'
             print(json.dumps({'acceptance_mode': mode, 'accepted': False, 'execution_error': message}))
             return 2
@@ -161,7 +168,9 @@ def main():
             print(process.stderr, file=sys.stderr, end='')
         return process.returncode
     try:
-        result = score(args.workspace, args.acceptance)
+        # Keep fixture import and test output away from the worker's JSON payload.
+        with redirect_stdout(sys.stderr):
+            result = score(args.workspace, args.acceptance)
         print(json.dumps(result, indent=2))
         return 0 if result['accepted'] else 1
     except Exception as error:

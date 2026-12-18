@@ -55,10 +55,32 @@ class ExportTests(unittest.TestCase):
     def test_default_destination_remains_a_temporary_export(self):
         with mock.patch.object(exporter.tempfile, 'tempdir', str(self.root.parent)):
             out = exporter.export_inputs(self.root, self.fixture)
-        self.assertEqual(out.parent, self.root.parent)
+        self.assertEqual(out.parent, self.root.parent.resolve())
         self.assertTrue(out.name.startswith('coding-team-eval-'))
         self.assertTrue((out / 'inputs/01.json').is_file())
         self.assertTrue((out / 'skill/SKILL.md').is_file())
+
+    def test_cli_rejects_default_temp_at_or_inside_source(self):
+        for module in (exporter, runtime_resources):
+            script = Path(module.__file__)
+            shutil.copy2(script, self.root / 'scripts' / script.name)
+        script = self.root / 'scripts/export_evaluation_inputs.py'
+        nested_temp = self.root / 'temp'
+        nested_temp.mkdir()
+        original_entries = set(self.root.rglob('*'))
+
+        for temp_root in (self.root, nested_temp):
+            with self.subTest(temp_root=temp_root):
+                env = {**os.environ, **dict.fromkeys(('TMPDIR', 'TEMP', 'TMP'), str(temp_root))}
+                result = subprocess.run(
+                    [sys.executable, '-B', str(script), '--cases', str(self.fixture)],
+                    cwd=self.root, env=env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertIn('temporary directory is inside the source skill',
+                              json.loads(result.stdout)['error'])
+                self.assertEqual(set(self.root.rglob('*')), original_entries)
 
     def test_exported_snapshot_can_export_again_without_git_or_license(self):
         for module in (exporter, runtime_resources):

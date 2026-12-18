@@ -160,6 +160,53 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(agents.read_bytes(), installed)
         self.assertFalse(self.state.exists())
 
+    def test_cli_bootstrap_round_trips_unicode_path_with_cp1252_stdout(self):
+        folder = self.root / 'fixture \u6f22'
+        folder.mkdir()
+        agents = folder / 'AGENTS.md'
+        state = folder / 'state' / 'policy.json'
+        skill = folder / 'skill'
+        default_home = self.root / 'unused codex home'
+        original = '# Existing \u6f22\r\n'.encode('utf-8')
+        agents.write_bytes(original)
+
+        result = subprocess.run(
+            [sys.executable, str(HELPER), 'install-global-instructions',
+             '--agents', str(agents), '--state', str(state), '--skill', str(skill)],
+            env=dict(os.environ, CODEX_HOME=str(default_home), PYTHONIOENCODING='cp1252'),
+            capture_output=True, timeout=15,
+        )
+
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(json.loads(result.stdout.decode('ascii')),
+                         {'installed_global_instructions': str(agents)})
+        installed = agents.read_bytes()
+        start, end = policy.START.encode(), policy.END.encode()
+        self.assertTrue(installed.startswith(original + b'\n' + start))
+        self.assertTrue(installed.endswith(end + b'\n'))
+        self.assertEqual(installed.count(start), 1)
+        self.assertEqual(installed.count(end), 1)
+        self.assertIn((skill.resolve() / 'scripts/coding_team_policy.py').as_posix().encode('utf-8'), installed)
+        self.assertIn(state.resolve().as_posix().encode('utf-8'), installed)
+        self.assertFalse(state.parent.exists())
+        self.assertFalse(default_home.exists())
+
+    def test_cli_error_round_trips_unicode_path_with_cp1252_stdout(self):
+        state = self.root / '\u6f22' / 'missing.json'
+        result = subprocess.run(
+            [sys.executable, str(HELPER), 'status', '--state', str(state)],
+            env=dict(os.environ, PYTHONIOENCODING='cp1252'),
+            capture_output=True, timeout=15,
+        )
+
+        self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+        self.assertEqual(result.stderr, b'')
+        response = json.loads(result.stdout.decode('ascii'))
+        self.assertIs(response['automatic_use_allowed'], False)
+        self.assertIn('\u6f22', response['error'])
+        self.assertFalse(state.parent.exists())
+
     def test_bootstrap_routes_adaptive_planning_before_spec_approval(self):
         agents = self.root / 'AGENTS.md'
         skill = self.root / 'custom skill'

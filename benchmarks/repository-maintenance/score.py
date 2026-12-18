@@ -1,5 +1,6 @@
 """Replay frozen maintenance acceptance in a separate process; no agent invocation."""
 import argparse
+from contextlib import redirect_stdout
 import importlib.util
 import json
 import os
@@ -15,19 +16,26 @@ def main():
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.worker:
-        run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker',
-            '--workspace', str(args.workspace.resolve())], capture_output=True, text=True, timeout=120)
+        try:
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker',
+                '--workspace', str(args.workspace.resolve())], capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired as error:
+            print(json.dumps({'accepted': False,
+                'execution_error': f'Maintenance acceptance timed out after {error.timeout} seconds'}))
+            return 2
         print(run.stdout, end='')
         if run.stderr:
             print(run.stderr, file=sys.stderr, end='')
         return run.returncode
     try:
         os.environ['MAINTENANCE_WORKSPACE'] = str(args.workspace.resolve())
-        spec = importlib.util.spec_from_file_location('maintenance_acceptance', Path(__file__).with_name('acceptance.py'))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        result = unittest.TestResult()
-        unittest.defaultTestLoader.loadTestsFromModule(module).run(result)
+        with redirect_stdout(sys.stderr):
+            spec = importlib.util.spec_from_file_location(
+                'maintenance_acceptance', Path(__file__).with_name('acceptance.py'))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            result = unittest.TestResult()
+            unittest.defaultTestLoader.loadTestsFromModule(module).run(result)
         passed = result.wasSuccessful() and result.testsRun == 15
         print(json.dumps({'tests_run': result.testsRun, 'skipped': len(result.skipped),
             'passed_available_checks': passed, 'accepted': passed and not result.skipped,

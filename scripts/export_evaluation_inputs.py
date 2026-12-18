@@ -78,7 +78,10 @@ def export_inputs(skill_root, cases_path, output=None):
         raise ValueError('explicit export publication requires Windows')
     root, files = _load_resource_selector()(skill_root)
     if output is None:
-        out = Path(tempfile.mkdtemp(prefix='coding-team-eval-'))
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        if temp_root.is_relative_to(root):
+            raise ValueError('temporary directory is inside the source skill; configure an external temporary directory')
+        out = Path(tempfile.mkdtemp(prefix='coding-team-eval-', dir=temp_root))
         try:
             _populate(out, root, files, data['instructions'], cases)
         except BaseException:

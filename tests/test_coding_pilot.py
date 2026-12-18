@@ -23,12 +23,50 @@ class CodingPilotTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def run_score(self, workspace, acceptance=None):
+    def run_score_process(self, workspace, acceptance=None):
         command = [sys.executable, str(PILOT / 'score.py'), '--workspace', str(workspace)]
         if acceptance is not None:
             command += ['--acceptance', str(acceptance)]
-        process = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        return subprocess.run(command, capture_output=True, text=True, timeout=60)
+
+    def run_score(self, workspace, acceptance=None):
+        process = self.run_score_process(workspace, acceptance)
         return process.returncode, json.loads(process.stdout)
+
+    def test_noisy_acceptance_preserves_cli_json(self):
+        source = (
+            'import logging, sys, unittest\n'
+            'logging.basicConfig(stream=sys.stdout, level=logging.WARNING)\n'
+            'print("fixture import print")\n'
+            'logging.warning("fixture import log")\n'
+            'class Task1(unittest.TestCase):\n'
+            ' def test_ok(self):\n'
+            '  print("fixture test print")\n'
+            '  logging.warning("fixture test log")\n'
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            acceptance = Path(temporary) / 'test_cases.py'
+            for import_error in (False, True):
+                with self.subTest(import_error=import_error):
+                    acceptance.write_text(
+                        source + ('raise RuntimeError("fixture failed import")\n' if import_error else ''),
+                        encoding='utf-8',
+                    )
+                    process = self.run_score_process(PILOT, acceptance)
+                    result = json.loads(process.stdout)
+                    self.assertEqual(result['acceptance_mode'], 'diagnostic')
+                    self.assertFalse(result['accepted'])
+                    diagnostics = ['fixture import print', 'WARNING:root:fixture import log']
+                    if import_error:
+                        self.assertEqual(process.returncode, 2)
+                        self.assertEqual(result['execution_error'], 'fixture failed import')
+                    else:
+                        self.assertEqual(process.returncode, 1)
+                        self.assertEqual(result['tests_run'], 1)
+                        self.assertEqual(result['tasks_passed'], 1)
+                        self.assertTrue(result['tasks']['Task1'])
+                        diagnostics += ['fixture test print', 'WARNING:root:fixture test log']
+                    self.assertEqual(process.stderr.splitlines(), diagnostics)
 
     def test_seeded_baseline_fails_every_task(self):
         code, result = self.run_score(PILOT / 'baseline')
@@ -211,4 +249,4 @@ class CodingPilotTests(unittest.TestCase):
         result = json.loads(stdout.getvalue())
         self.assertFalse(result['accepted'])
         self.assertIn('timed out', result['execution_error'].lower())
-        self.assertEqual(stderr.getvalue(), '')
+        self.assertEqual(stderr.getvalue(), 'partial error')

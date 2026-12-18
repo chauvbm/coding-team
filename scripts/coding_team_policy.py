@@ -279,11 +279,14 @@ def main():
         else:
             install_global_instructions(args.agents, args.skill, args.state)
             result = {'installed_global_instructions': str(args.agents)}
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
     except (OSError, ValueError) as error:
-        print(json.dumps({'error': str(error), 'automatic_use_allowed': False}, ensure_ascii=False))
-        return 2
+        result = {'error': str(error), 'automatic_use_allowed': False}
+        exit_code = 2
+    else:
+        exit_code = 0
+    # Piped stdout can use a legacy code page; JSON escapes preserve Unicode for callers.
+    print(json.dumps(result, ensure_ascii=True))
+    return exit_code
 
 
 if __name__ == '__main__':
