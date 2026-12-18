@@ -19,8 +19,9 @@ from ct_dot_review import ReviewError, dispatch
 
 
 _PATH_FIELDS = ('read_paths', 'write_paths', 'test_paths', 'check_outputs')
-_ITEM_FIELDS = {'item_id', 'variant', 'prompt', *_PATH_FIELDS}
+_ITEM_FIELDS = {'item_id', 'variant', 'prompt', 'read_roots', *_PATH_FIELDS}
 _REQUIRED_FIELDS = {'item_id', 'variant', 'prompt', 'read_paths', 'write_paths'}
+_MAX_READ_PATHS = 512  # Same per-field limit used when validating acknowledgment metadata.
 
 
 def find_executable(workspace, env, home):
@@ -55,7 +56,8 @@ def _assignment(payload, workspace, source_root):
     if type(timeout) is not int or not 1 <= timeout <= 600:
         raise workers.CliWorkerError('INVALID_PAYLOAD')
 
-    used_ids, prior_access, prior_writes = set(), set(), set()
+    used_ids, prior_access, prior_writes, prior_roots = set(), set(), set(), set()
+    read_roots = set()
     scope = {key: set() for key in _PATH_FIELDS}
     items, canonical = [], []
     for item in payload['items']:
@@ -65,49 +67,112 @@ def _assignment(payload, workspace, source_root):
             raise workers.CliWorkerError('INVALID_ASSIGNMENT')
         item_id = item['item_id']
         used_ids.add(item_id)
-        raw = {key: value for key, value in item.items() if key != 'item_id'}
+        roots = workers._paths(item.get('read_roots', []))
+        normalized_roots = set(map(os.path.normcase, roots))
+        if len(roots) != len(normalized_roots):
+            raise workers.CliWorkerError('INVALID_ASSIGNMENT')
+        raw = {key: value for key, value in item.items() if key not in ('item_id', 'read_roots')}
         raw.update(run_id=payload['run_id'], work_item_id=item_id, model=WORKER_MODEL)
         assignment, _, caps = workers._assignment(raw, source_root)
         access = {os.path.normcase(path) for key in _PATH_FIELDS for path in assignment[key]}
         writes = {os.path.normcase(path) for key in ('write_paths', 'check_outputs') for path in assignment[key]}
-        if writes & prior_access or access & prior_writes:
+        if (writes & prior_access or access & prior_writes
+                or _writes_in_roots(writes, prior_roots) or _writes_in_roots(prior_writes, normalized_roots)):
             raise workers.CliWorkerError('DOT_ITEM_SCOPE_OVERLAP')
         prior_access.update(access)
         prior_writes.update(writes)
+        prior_roots.update(normalized_roots)
+        read_roots.update(roots)
         for key in _PATH_FIELDS:
             scope[key].update(assignment[key])
-        contract = {'workspace': workspace.as_posix(), 'variant': assignment['variant'],
-                    **{key: assignment[key] for key in _PATH_FIELDS}}
-        canonical.append({'item_id': item_id, 'variant': assignment['variant'], 'prompt': assignment['prompt'],
-                          **{key: assignment[key] for key in _PATH_FIELDS}})
-        task = ('Follow only this assignment within the declared workspace. Read and write only the '
-                'corresponding declared files. Preserve other changes. Do not stage, commit, or push. '
-                'If the local workspace or a required tool is unavailable, report that fact. '
-                'Return a final evidence summary in at most 400 characters.\nCapabilities: '
+        paths = {key: assignment[key] for key in _PATH_FIELDS}
+        if roots:
+            paths['read_roots'] = roots
+        contract = {'workspace': workspace.as_posix(), 'variant': assignment['variant'], **paths}
+        canonical.append({'item_id': item_id, 'variant': assignment['variant'], 'prompt': assignment['prompt'], **paths})
+        task = ('Work from the absolute workspace in Scope. Follow the role capabilities and use only the declared '
+                'read and write scope.\nCapabilities: '
                 + ', '.join(caps) + '\nScope: ' + json.dumps(contract, ensure_ascii=False)
                 + '\nTask:\n' + assignment['prompt'])
         items.append({'item_id': item_id, 'prompt': task})
     payload_hash = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode('ascii')).hexdigest()
+    for key in _PATH_FIELDS:
+        if key != 'read_paths':
+            workers._paths(sorted(scope[key]))
     return ({'batch_id': payload['run_id'], 'items': items},
-            {key: sorted(paths) for key, paths in scope.items()}, payload_hash, timeout)
+            {key: sorted(paths) for key, paths in scope.items()}, sorted(read_roots), payload_hash, timeout)
 
 
-def _git_status(workspace):
+def _writes_in_roots(writes, roots):
+    for path in map(Path, writes):
+        if roots.intersection(str(parent) for parent in (path, *path.parents)):
+            return True
+        if any(path in Path(root).parents for root in roots):
+            return True
+    return False
+
+
+def _git_entries(workspace, no_git, failed, *args):
     candidate = shutil.which('git')
     if candidate is None or not Path(candidate).is_absolute():
-        raise workers.CliWorkerError('DOT_WRITES_REQUIRE_GIT')
+        raise workers.CliWorkerError(no_git)
     git = Path(candidate).resolve()
     if git.is_relative_to(workspace):
-        raise workers.CliWorkerError('DOT_WRITES_REQUIRE_GIT')
+        raise workers.CliWorkerError(no_git)
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith('GIT_')}
     env['GIT_OPTIONAL_LOCKS'] = '0'
     try:
-        result = subprocess.run([str(git), '-C', str(workspace), 'status', '--porcelain=v1',
-                                 '-z', '--untracked-files=all', '--ignored=matching', '--no-renames'], env=env,
+        result = subprocess.run([str(git), '-C', str(workspace), *args], env=env,
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True)
         return result.stdout.decode('utf-8').split('\0')[:-1]
     except (OSError, UnicodeError, subprocess.SubprocessError):
-        raise workers.CliWorkerError('DOT_GIT_STATUS_UNAVAILABLE') from None
+        raise workers.CliWorkerError(failed) from None
+
+
+def _git_status(workspace):
+    return _git_entries(workspace, 'DOT_WRITES_REQUIRE_GIT', 'DOT_GIT_STATUS_UNAVAILABLE', 'status', '--porcelain=v1', '-z',
+                        '--untracked-files=all', '--ignored=matching', '--no-renames')
+
+
+def _expand_read_scope(workspace, roots, read_paths, *, require_directories=True):
+    paths = set(read_paths)
+    if len(paths) > _MAX_READ_PATHS:
+        raise workers.CliWorkerError('DOT_READ_SCOPE_TOO_LARGE')
+    if not roots:
+        return read_paths
+    if not (workspace / '.git').exists():
+        raise workers.CliWorkerError('DOT_READ_ROOTS_REQUIRE_GIT')
+    for root in roots:
+        directory = workspace / root
+        try:
+            ct_storage.reject_links(directory, workspace)
+            if require_directories and not directory.is_dir():
+                raise workers.CliWorkerError('DOT_INVALID_READ_ROOT')
+        except (OSError, ct_storage.LinkedPathError):
+            raise workers.CliWorkerError('DOT_INVALID_READ_ROOT') from None
+    entries = _git_entries(workspace, 'DOT_READ_ROOTS_REQUIRE_GIT', 'DOT_GIT_READ_SCOPE_UNAVAILABLE',
+                           '--literal-pathspecs', 'ls-files', '--cached', '--stage', '-z', '--', *roots)
+    unmatched = set(roots)
+    for entry in entries:
+        header, _, name = entry.partition('\t')
+        fields = header.split()
+        if len(fields) != 3 or not name:
+            raise workers.CliWorkerError('DOT_GIT_READ_SCOPE_UNAVAILABLE')
+        mode, _, stage = fields
+        if stage != '0':
+            raise workers.CliWorkerError('DOT_REQUIRES_UNSTAGED_WORKSPACE')
+        if mode not in ('100644', '100755'):
+            continue
+        workers._paths([name])
+        paths.add(name)
+        unmatched.difference_update(parent.as_posix() for parent in Path(name).parents)
+        if len(paths) > _MAX_READ_PATHS:
+            raise workers.CliWorkerError('DOT_READ_SCOPE_TOO_LARGE')
+    if unmatched:
+        raise workers.CliWorkerError('DOT_INVALID_READ_ROOT')
+    if len(paths) != len({os.path.normcase(path) for path in paths}):
+        raise workers.CliWorkerError('INVALID_ASSIGNMENT')
+    return sorted(paths)
 
 
 def _unassigned_changes(workspace, entries, allowed):
@@ -164,13 +229,20 @@ def _run_lock(store, run_id):
 
 
 @contextmanager
-def _authorize_send(store, lock_base, owner, run_id, epoch):
+def _authorize_send(store, lock_base, owner, run_id, epoch, workspace):
     # Hold the activation lock across the only Enter that can submit the assignment.
     with ct_storage.locked(lock_base):
         with store.transaction() as connection:
             if store.activation(connection, owner) != {'enabled': True, 'epoch': epoch}:
                 raise workers.CliWorkerError('WORKER_ACTIVATION_CHANGED')
-            _owned_run(store, connection, run_id, owner)
+            row = _owned_run(store, connection, run_id, owner)
+            metadata = _reserved_metadata(row)
+            if metadata.get('read_roots'):
+                scope = metadata['scope']
+                _check_discovery(workspace, metadata, scope)
+                if (workers._fingerprints(workspace, scope) != metadata['baseline']
+                        or _unassigned_changes(workspace, _git_status(workspace), ()) != metadata['unassigned_changes']):
+                    raise workers.CliWorkerError('DOT_READ_SCOPE_CHANGED')
             store.mark_dot_submitting(connection, run_id)
         yield
 
@@ -184,7 +256,7 @@ def _finish(store, run_id, *, confirmed, reason):
     return submitted
 
 
-def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, digest, request_id):
+def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_roots, digest, request_id):
     reserved = False
     try:
         with ct_storage.locked(lock_base):
@@ -193,6 +265,8 @@ def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, digest,
                     raise workers.CliWorkerError('WORKER_ACTIVATION_CHANGED')
                 if store.provider_busy(connection, 'dot'):
                     raise workers.CliWorkerError('DOT_ROOM_BUSY')
+                declared_reads = scope['read_paths']
+                scope = {**scope, 'read_paths': _expand_read_scope(workspace, read_roots, declared_reads)}
                 baseline = workers._fingerprints(workspace, scope)
                 entries = _git_status(workspace) if baseline['head'] is not None else []
                 if any(entry[0] not in ' ?!' for entry in entries):
@@ -203,6 +277,8 @@ def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, digest,
                 metadata = {'scope': scope, 'baseline': baseline, 'batch_digest': digest,
                             'unassigned_changes': _unassigned_changes(workspace, entries, ()),
                             'request_id': request_id, 'submitted': False}
+                if read_roots:
+                    metadata.update(read_roots=read_roots, declared_reads=declared_reads)
                 store.reserve(connection, owner, {'run_id': run_id, 'work_item_id': run_id,
                                                   'variant': 'dot-batch', 'model': WORKER_MODEL}, metadata)
                 reserved = True
@@ -213,8 +289,15 @@ def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, digest,
     return metadata
 
 
+def _check_discovery(workspace, metadata, scope, *, require_directories=True):
+    roots = metadata.get('read_roots')
+    if roots and _expand_read_scope(workspace, roots, metadata['declared_reads'],
+                                    require_directories=require_directories) != scope['read_paths']:
+        raise workers.CliWorkerError('DOT_READ_SCOPE_CHANGED')
+
+
 def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root, reconcile):
-    batch, scope, digest, timeout = _assignment(payload, workspace, source_root)
+    batch, scope, read_roots, digest, timeout = _assignment(payload, workspace, source_root)
     run_id = batch['batch_id']
     if not reconcile:
         # Read activation before creating a run lock or touching CLI dependencies.
@@ -250,8 +333,9 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
                 raise workers.CliWorkerError(exc.reason, run_id=run_id, requires_ack=True) from None
             raise
         if not reconcile:
-            metadata = _reserve(store, lock_base, owner, run_id, initial, workspace, scope, digest, request_id)
-            authorize_send = lambda: _authorize_send(store, lock_base, owner, run_id, initial['epoch'])
+            metadata = _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_roots,
+                                digest, request_id)
+            authorize_send = lambda: _authorize_send(store, lock_base, owner, run_id, initial['epoch'], workspace)
         else:
             authorize_send = None
 
@@ -259,7 +343,7 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
                     'delivery': 'unknown' if reconcile else 'not_sent',
                     'workspace': str(workspace), 'baseline': metadata['baseline'],
                     'runtime_evidence': 'not_exposed_in_dot_terminal',
-                    'guarantees': {'write_scope': 'ADVISORY', 'coordination_only': 'ADVISORY'}}
+                    'guarantees': {'write_scope': 'ADVISORY', 'coordination_only': 'ADVISORY', 'read_scope': 'ADVISORY'}}
         try:
             try:
                 raw = dispatch(executable, prompt, request_id, timeout, response, workspace=workspace,
@@ -297,6 +381,7 @@ def _ack(payload, workspace, owner, store):
                                          requires_ack=row['state'] in ('RUNNING', 'UNKNOWN', 'NEEDS_ACK'))
         try:
             scope, baseline, _ = workers._ack_metadata(json.dumps(row['metadata']))
+            _check_discovery(workspace, row['metadata'], scope, require_directories=False)
             observed = workers._fingerprints(workspace, scope)
             allowed = scope['write_paths'] + scope['check_outputs']
             entries = _git_status(workspace) if observed['head'] is not None else []

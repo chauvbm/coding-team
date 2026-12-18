@@ -62,7 +62,7 @@ Consider Agy alongside native workers for demanding work such as architecture an
 
 The Leader or a native worker runs terminal and browser checks. A native subagent can take the work when Agy is unsuitable or unavailable and the worktree is free. Verify scope and reconcile the result before reusing the worktree. [External CLI workers](references/cli-workers.md)
 
-Consider an enabled [Dot worker](references/cli-workers.md#dot-worker) for one to six bounded, independent assignments, including code changes and reviews. Give each item a role and an exact read/write scope. Check the current chat's setting and runtime eligibility before dispatch. The Leader verifies each result and the actual workspace changes before acknowledgment. Dot's file restrictions and coordination rules are ADVISORY. Task names and model metadata supply no approval for a gate.
+Consider an enabled [Dot worker](references/cli-workers.md#dot-worker) for one to six bounded, independent assignments, including code changes and reviews. Give each item a role, objective, acceptance criteria, and exact write scope. Name the relevant read files and any explicit directories needed to discover callers, contracts, tests, or local guidance. Ask for file and line evidence, checks actually run, and any missing inputs that block the work. Dispatch dependent work separately. Check the current chat's setting and runtime eligibility before dispatch, then verify each result and the actual workspace changes before acknowledgment. Dot's file restrictions and coordination rules are ADVISORY. Task names and model metadata supply no approval for a gate.
 
 | Role | Purpose | Ledger role |
 | --- | --- | --- |

@@ -1,10 +1,15 @@
 """Managed Dot controller integration with a simulated terminal transport."""
 
 from copy import deepcopy
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
+import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -23,7 +28,7 @@ class DotWorkerTests(unittest.TestCase):
         # A directory under the checkout also works in Windows' workspace sandbox.
         self.base = ROOT / ('.dot-worker-test-' + uuid4().hex)
         self.base.mkdir()
-        self.addCleanup(shutil.rmtree, self.base)
+        self.addCleanup(self.remove_fixture)
         self.workspace = self.base / 'workspace'
         self.workspace.mkdir()
         (self.workspace / 'input.txt').write_text('baseline', encoding='utf-8')
@@ -90,6 +95,49 @@ class DotWorkerTests(unittest.TestCase):
     def row(self):
         with self.store.transaction(create=False) as connection:
             return self.store.run(connection, 'dot-run')
+
+    def remove_fixture(self):
+        def retry_readonly_file(remove, name, exc_info):
+            # Git creates its loose object files with the Windows read-only attribute.
+            path = Path(name)
+            if (not isinstance(exc_info[1], PermissionError) or not path.is_file()
+                    or not path.resolve().is_relative_to(self.base.resolve())):
+                raise exc_info[1]
+            path.chmod(stat.S_IREAD | stat.S_IWRITE)
+            remove(name)
+
+        self.assertTrue(self.base.resolve().is_relative_to(ROOT))
+        for attempt in range(5):
+            try:
+                shutil.rmtree(self.base, onerror=retry_readonly_file)
+                return
+            except PermissionError as exc:
+                if getattr(exc, 'winerror', None) != 32 or attempt == 4:
+                    raise
+                time.sleep(0.1)
+
+    def git(self, *args, stdin=None):
+        git = shutil.which('git')
+        if git is None:
+            self.skipTest('Git is required for tracked read roots')
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith('GIT_')}
+        env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+        return subprocess.run(
+            [git, '-C', str(self.workspace), '-c', 'core.autocrlf=false', '-c', 'core.symlinks=false',
+             '-c', 'user.name=Dot Test', '-c', 'user.email=dot-test@example.invalid',
+             '-c', 'commit.gpgSign=false', *args],
+            input=stdin, check=True, capture_output=True, env=env,
+        ).stdout.decode('utf-8').strip()
+
+    def put(self, name, text):
+        path = self.workspace / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def commit_fixture(self):
+        self.git('add', '--', '.')
+        self.git('commit', '-qm', 'Test fixture')
 
     def test_default_off_blocks_dot_before_executable_or_transport(self):
         self.assertFalse(self.status()['dot']['enabled'])
@@ -243,7 +291,9 @@ class DotWorkerTests(unittest.TestCase):
         self.assertEqual(self.transport.call_count, 1)
 
         self.transport.side_effect = self.deliver
-        receipt = self.execute('reconcile', self.payload)
+        with_explicit_empty_roots = deepcopy(self.payload)
+        with_explicit_empty_roots['items'][0]['read_roots'] = []
+        receipt = self.execute('reconcile', with_explicit_empty_roots)
         self.assertEqual((receipt['status'], receipt['delivery']), ('NEEDS_ACK', 'confirmed'))
         self.assertEqual(receipt['request_id'], result['request_id'])
         self.assertEqual(self.submitted, [result['request_id']])
@@ -293,6 +343,190 @@ class DotWorkerTests(unittest.TestCase):
         self.find_executable.assert_not_called()
         self.transport.assert_not_called()
         self.assertIsNone(self.row())
+
+    def test_read_roots_fingerprint_only_indexed_regular_files_plus_exact_reads(self):
+        self.git('init', '-q', '--template=')
+        self.put('.gitignore', '*.tmp\n')
+        self.put('tree/logic.py', 'committed')
+        self.put('tree/nested/test_logic.py', 'test')
+        self.put('tree_extra/sibling.py', 'outside the root')
+        self.commit_fixture()
+
+        # Write Git index modes without requiring Windows symlink privileges or a network submodule.
+        link_target = b'../input.txt'
+        blob = self.git('hash-object', '-w', '--stdin', stdin=link_target)
+        commit = self.git('rev-parse', 'HEAD')
+        self.git('update-index', '--add', '--cacheinfo', f'120000,{blob},tree/indexed-link')
+        self.git('update-index', '--add', '--cacheinfo', f'160000,{commit},tree/indexed-submodule')
+        self.put('tree/indexed-link', link_target.decode('ascii'))
+        self.git('commit', '-qm', 'Index non-regular entries')
+
+        self.put('tree/logic.py', 'current working-tree bytes')
+        self.put('tree/untracked.txt', 'excluded')
+        self.put('tree/ignored.tmp', 'excluded')
+        self.put('tree/exact.tmp', 'included by the exact assignment')
+        self.payload['items'][0].update(read_roots=['tree'], read_paths=['input.txt', 'tree/exact.tmp'])
+        self.control('dot', 'on')
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        self.assertEqual(result['baseline']['inputs'], {
+            name: hashlib.sha256((self.workspace / name).read_bytes()).hexdigest()
+            for name in ('input.txt', 'tree/exact.tmp', 'tree/logic.py', 'tree/nested/test_logic.py')
+        })
+
+        prompt = self.transport.call_args.args[1]
+        inline = prompt.split('\n<BATCH_INPUT>\n', 1)[1].lstrip()
+        batch, _ = json.JSONDecoder().raw_decode(inline)
+        scope = next(line.removeprefix('Scope: ') for line in batch['items'][0]['prompt'].splitlines()
+                     if line.startswith('Scope: '))
+        sent = json.loads(scope)
+        self.assertEqual(sent['read_roots'], ['tree'])
+        self.assertEqual(sent['read_paths'], ['input.txt', 'tree/exact.tmp'])
+
+    def test_read_roots_reject_bad_or_empty_roots_before_transport(self):
+        self.git('init', '-q', '--template=')
+        self.put('tracked/file.txt', 'committed')
+        self.commit_fixture()
+        self.put('untracked/file.txt', 'untracked')
+        (self.workspace / 'empty').mkdir()
+        self.control('dot', 'on')
+        for roots, reason in (
+            (['.'], 'INVALID_ASSIGNMENT'),
+            (['tracked/../untracked'], 'INVALID_ASSIGNMENT'),
+            ('tracked', 'INVALID_ASSIGNMENT'),
+            (['input.txt'], 'DOT_INVALID_READ_ROOT'),
+            (['missing'], 'DOT_INVALID_READ_ROOT'),
+            (['empty'], 'DOT_INVALID_READ_ROOT'),
+            (['untracked'], 'DOT_INVALID_READ_ROOT'),
+        ):
+            with self.subTest(roots=roots):
+                self.payload['items'][0]['read_roots'] = roots
+                self.rejected(reason, self.run_dot)
+        self.transport.assert_not_called()
+        self.assertIsNone(self.row())
+
+    def test_expanded_read_limit_counts_unique_paths_including_exact_reads(self):
+        self.git('init', '-q', '--template=')
+        for index in range(512):
+            self.put(f'tree/file-{index}.txt', 'tracked')
+        self.commit_fixture()
+        self.control('dot', 'on')
+        self.payload['items'][0].update(read_roots=['tree'], read_paths=['input.txt'])
+        self.rejected('DOT_READ_SCOPE_TOO_LARGE', self.run_dot)
+        self.transport.assert_not_called()
+
+        self.payload['items'][0]['read_paths'] = ['tree/file-0.txt']
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        self.assertEqual(len(result['baseline']['inputs']), 512)
+
+    def test_read_roots_reject_links_in_an_indexed_regular_paths_ancestor(self):
+        self.git('init', '-q', '--template=')
+        original = self.put('tree/nested/file.txt', 'tracked')
+        self.commit_fixture()
+        target = self.put('elsewhere/file.txt', 'would be read through the link').parent
+        original.unlink()
+        original.parent.rmdir()
+        if os.name == 'nt':
+            result = subprocess.run(['cmd.exe', '/c', 'mklink', '/J', str(original.parent), str(target)],
+                                    capture_output=True, text=True)
+            if result.returncode != 0:
+                self.skipTest(f'Junction unavailable: {result.stderr.strip()}')
+        else:
+            try:
+                original.parent.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f'Directory symlink unavailable: {exc}')
+
+        self.control('dot', 'on')
+        self.payload['items'][0]['read_roots'] = ['tree']
+        with self.assertRaises(workers.CliWorkerError):
+            self.run_dot()
+        self.transport.assert_not_called()
+        self.assertIsNone(self.row())
+
+    def test_read_root_overlaps_another_items_write_or_check_output_in_either_order(self):
+        self.git('init', '-q', '--template=')
+        self.put('tree/existing.txt', 'tracked')
+        self.commit_fixture()
+        self.control('dot', 'on')
+        reader = {**self.payload['items'][0], 'read_roots': ['tree']}
+        writer = {'item_id': 'patch', 'variant': 'ct-developer', 'prompt': 'Patch.', 'read_paths': []}
+        verifier = {'item_id': 'check', 'variant': 'ct-reviewer-verify', 'prompt': 'Check.',
+                    'read_paths': [], 'write_paths': []}
+        for other in (
+            {**writer, 'write_paths': ['tree/existing.txt']},
+            {**writer, 'write_paths': ['tree/nested/new.txt']},
+            {**verifier, 'check_outputs': ['tree/report.txt']},
+        ):
+            for items in ([reader, other], [other, reader]):
+                with self.subTest(items=items):
+                    self.rejected('DOT_ITEM_SCOPE_OVERLAP',
+                                  lambda: self.execute('run', {**self.payload, 'items': items}))
+        self.transport.assert_not_called()
+        self.assertIsNone(self.row())
+
+    def test_read_root_changes_before_submission_prevent_send(self):
+        self.git('init', '-q', '--template=')
+        self.put('tree/file.txt', 'original')
+        self.commit_fixture()
+        self.payload['items'][0]['read_roots'] = ['tree']
+        self.control('dot', 'on')
+
+        def changed_before_send(*args, **kwargs):
+            self.put('tree/file.txt', 'changed before Enter')
+            return self.deliver(*args, **kwargs)
+
+        self.transport.side_effect = changed_before_send
+        result = self.run_dot()
+        self.assertEqual((result['status'], result['delivery'], result['reason']),
+                         ('ERROR', 'not_sent', 'DOT_READ_SCOPE_CHANGED'))
+        self.assertFalse(result['requires_ack'])
+        self.assertEqual(self.submitted, [])
+        self.assertEqual(self.row()['state'], 'NOT_STARTED')
+
+    def test_ack_detects_newly_indexed_file_in_read_root(self):
+        self.git('init', '-q', '--template=')
+        self.put('tree/file.txt', 'original')
+        self.commit_fixture()
+        self.payload['items'][0]['read_roots'] = ['tree']
+        self.control('dot', 'on')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.put('tree/new.txt', 'new tracked member')
+        self.git('add', '--', 'tree/new.txt')
+        self.rejected('DOT_READ_SCOPE_CHANGED', self.ack)
+        self.assertEqual(self.row()['state'], 'NEEDS_ACK')
+
+    def test_ack_allows_assigned_deletion_of_last_file_in_own_read_root(self):
+        self.git('init', '-q', '--template=')
+        tracked = self.put('tree/file.txt', 'obsolete')
+        self.commit_fixture()
+        self.payload['items'][0].update(variant='ct-developer', read_roots=['tree'],
+                                        write_paths=['tree/file.txt'])
+        self.control('dot', 'on')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        tracked.unlink()
+        tracked.parent.rmdir()
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_reconcile_uses_original_expansion_when_read_root_no_longer_exists(self):
+        self.git('init', '-q', '--template=')
+        tracked = self.put('tree/file.txt', 'tracked')
+        self.commit_fixture()
+        self.payload['items'][0]['read_roots'] = ['tree']
+        self.control('dot', 'on')
+        sent = self.run_dot()
+        self.assertEqual(sent['status'], 'NEEDS_ACK')
+        self.assertIn('tree/file.txt', sent['baseline']['inputs'])
+
+        self.git('rm', '--', 'tree/file.txt')
+        self.assertFalse(tracked.parent.exists())
+        self.control('dot', 'off')
+        receipt = self.execute('reconcile', self.payload)
+        self.assertEqual(receipt['status'], 'NEEDS_ACK')
+        self.assertEqual(receipt['request_id'], sent['request_id'])
+        self.assertEqual(receipt['baseline'], sent['baseline'])
+        self.assertEqual(self.submitted, [sent['request_id']])
 
 
 if __name__ == '__main__':

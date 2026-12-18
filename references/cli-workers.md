@@ -62,7 +62,9 @@ python -B '<skill-dir>/scripts/coding_team.py' external inspect dot --platform c
 uv run --script '<skill-dir>/scripts/coding_team.py' external run dot --platform codex
 ```
 
-Supply one UTF-8 JSON object on standard input to `run`. Use a unique `run_id` for the batch and a unique `item_id` for each of one to six independent items. The run ID becomes the batch ID sent to Dot. Each item names a role variant, the assignment, and explicit repository-relative file allowlists. Include `test_paths` for a test engineer's assigned writes and `check_outputs` for approved outputs from a verification role, where applicable. Keep per-item output short enough for the terminal to show the complete response.
+Supply one UTF-8 JSON object on standard input to `run`. Use a unique `run_id` for the batch and a unique `item_id` for each of one to six independent items. The run ID becomes the batch ID sent to Dot. Each item names a role variant and describes its objective and acceptance criteria in `prompt`. Ask workers to follow relevant callers, contracts, tests, and local guidance within the declared read scope in the canonical Git workspace. Request file and line references, the checks actually run and their outcomes, and any missing input or capability that blocks the work. Keep the final output concise enough for the terminal to show the complete response.
+
+All paths are relative to the repository. The required `read_paths` key lists exact files and may be empty. Use optional `read_roots` to add existing directories for read-only discovery. A root must name a directory below the repository root, so `.` is excluded. Discovery adds only regular files in the Git index and skips indexed symlinks and submodules. A missing tracked file or a linked ancestor of a selected regular file blocks the snapshot. Include a needed ignored or untracked file by its exact path in `read_paths`. The union of expanded read paths is limited to 512 files per batch. The controller records their working-tree hashes at reservation and checks discovery and the baseline again before sending. The worker discovers relevant files within the declared roots; this read scope is ADVISORY. Declare exact files in `write_paths` and, where applicable, `test_paths` for a test engineer's assigned writes or `check_outputs` for approved outputs from a verification role.
 
 ```json
 {
@@ -71,8 +73,9 @@ Supply one UTF-8 JSON object on standard input to `run`. Use a unique `run_id` f
     {
       "item_id": "config-review",
       "variant": "ct-reviewer",
-      "prompt": "Review the default choices in config.json. Cite line numbers and report any behavior that differs from the contract.",
+      "prompt": "Compare the defaults in config.json with the contract in docs/config. Cite file and line references for any mismatch, or say which defaults agree.",
       "read_paths": ["config.json"],
+      "read_roots": ["docs/config"],
       "write_paths": []
     },
     {
@@ -87,17 +90,17 @@ Supply one UTF-8 JSON object on standard input to `run`. Use a unique `run_id` f
 }
 ```
 
-Give each file one writer and avoid dependencies between items in the same batch. Leave Git changes unstaged before dispatch. Assign writes in a Git workspace with no pre-existing tracked or untracked edits. If the Codex CLI asks whether it can trust the workspace, the run stops before submitting to Dot. The file allowlists and role instructions are ADVISORY for Dot's connected-computer tools. While the batch holds the workspace, keep the Leader and other workers from writing to it. Coding Team reserves the workspace and serializes Dot batches in the current Codex profile until acknowledgment. Coordinate other Codex profiles or manual use of the same Dot room separately.
+Give each file one writer and dispatch dependent work separately. An item's write or output path conflicts with another item's read root even when the path does not exist yet. Leave Git changes unstaged before dispatch. Assign writes in a Git workspace with no pre-existing tracked or untracked edits. If the Codex CLI asks whether it can trust the workspace, the run stops before submitting to Dot. The file allowlists and role instructions are ADVISORY for Dot's connected-computer tools. While the batch holds the workspace, keep the Leader and other workers from writing to it. Coding Team reserves the workspace and serializes Dot batches in the current Codex profile until acknowledgment. Coordinate other Codex profiles or manual use of the same Dot room separately.
 
 The [Dot prompt](dot-batch-prompt.md) starts a fresh turn and instructs Dot to perform coordination only. Dot forwards each item to a fresh internal worker using model `gpt-6.2-sol` and reasoning effort `ultra`. Workers neither delegate nor post to the room. Dot starts workers in parallel when slots are available and queues other items for later waves. A later wave follows the same result rules. Dot retries a launch rejected for lack of slots only after the tool confirms that it did not start. If the tool may have accepted a launch, Dot tracks the existing attempt.
 
 ### Verify, reconcile and acknowledge
 
-Dot sends exactly one final message. It starts with the matching `BEGIN_<request_id>` marker and ends with the matching `END_<request_id>` marker on its own line. The JSON envelope between the markers returns one result or error per item in input order, except for a whole-batch error. `room_observation` describes the visible terminal evidence. Check the actual work and findings before accepting any item.
+Dot sends exactly one final message. It starts with the matching `BEGIN_<request_id>` marker and ends with the matching `END_<request_id>` marker on its own line. The JSON envelope between the markers returns one result or error per item in input order, except for a whole-batch error. `room_observation` describes the visible terminal evidence. An item with status `ok` can contain a worker's report that missing context blocked the assignment. Check the actual work and findings before accepting any item.
 
 Every item includes `task_name` and `sub_agent`, which may be `null`. `task_name` is the exact nonblank name from the matched dispatch receipt. `sub_agent` records `model`, `reasoning_effort`, and `source`. Source `dot_report` represents both effective values reported by Dot's internal tool for the matched run. When either is unavailable, source `dot_dispatch_request` represents the pair actually submitted in the accepted launch. The effective settings remain unverified in that case. `execution_evidence` summarizes the task names Dot reported. The terminal has no independent trace that establishes worker identity or effective model settings. This metadata supplies no approval for a gate.
 
-If delivery or completion is uncertain, reconcile the original run through a read-only lookup of its existing response. Supply the original `run_id` and `items` in a UTF-8 JSON object on standard input. The normalized assignment must match the original digest. You may set `timeout_seconds` for the lookup. Reconciliation still works when Dot is OFF and sends no new batch.
+If delivery or completion is uncertain, reconcile the original run through a read-only lookup of its existing response. Supply the original `run_id` and `items` in a UTF-8 JSON object on standard input. The normalized declaration must match the original digest. Reconciliation uses the read scope frozen at reservation and performs no new discovery. You may set `timeout_seconds` for the lookup. Reconciliation still works when Dot is OFF and sends no new batch.
 
 ```powershell
 uv run --script '<skill-dir>/scripts/coding_team.py' external reconcile dot --platform codex
