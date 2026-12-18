@@ -6,7 +6,7 @@ On Windows, a Claude Code Leader can dispatch **Antigravity CLI (`agy`)** and **
 
 Choose the role and scope before choosing a worker. When the Leader is the Codex desktop app on Windows and Dot is ON for the current chat and workspace, use [Dot](#dot-worker) first for each eligible delegated assignment. This includes investigation, implementation, review, repair and terminal, browser or desktop UI checks when the internal worker has the required tools and authorization. Keep user-selected modes, exact model pins, role boundaries, independent reviews and gates in force.
 
-Check `/coding-team status` before [inspecting Dot](#inspect-and-dispatch). Executable discovery leaves account, room and tool access unverified. Report the concrete reason for falling back from enabled Dot. Confirm the worktree is free before reassigning its work. Keep the reservation and reconcile the original run when delivery or completion is uncertain.
+Check `/coding-team status` before [inspecting Dot](#inspect-and-dispatch). Executable discovery leaves account, room and tool access unverified. Follow [dispatch reporting](model-routing.md#dispatch-reporting) for any external assignment or fallback. Confirm the worktree is free before reassigning its work. Keep the reservation and reconcile the original run when delivery or completion is uncertain.
 
 When Dot is off, unsupported, unavailable or ineligible, apply the priorities below. Use the Leader for coordination, Specs, Plans and acceptance. These priorities are ADVISORY and depend on the provider's tools, model, quota and permissions.
 
