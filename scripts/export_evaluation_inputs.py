@@ -2,7 +2,7 @@
 import argparse
 from importlib.machinery import SourceFileLoader
 import importlib.util
-from io import TextIOWrapper
+from io import RawIOBase, TextIOWrapper
 import json
 import os
 from pathlib import Path
@@ -51,7 +51,29 @@ def _populate(out, root, files, instructions, cases):
         (inputs / f'{number:02d}.json').write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
 
 
-def _discard_output(out):
+def _warn_cleanup(path, error):
+    stderr = sys.stderr
+    if stderr is None:
+        return
+    message = f'warning: could not remove staging path {path}: {error}'
+    if isinstance(stderr, TextIOWrapper):
+        try:
+            buffer = stderr.buffer
+            raw = getattr(buffer, 'raw', buffer)
+            if isinstance(raw, RawIOBase):
+                # Leave no pending bytes for interpreter shutdown to retry on a broken pipe.
+                raw.write((message + os.linesep).encode('utf-8', 'backslashreplace'))
+        except (OSError, ValueError):
+            pass
+    else:
+        try:
+            stderr.write(message + '\n')
+        except Exception:
+            # A caller-provided diagnostic stream must not decide the result.
+            pass
+
+
+def _discard_output(out, *, empty=False):
     def retry_readonly_file(function, path, exc_info):
         error = exc_info[1]
         if os.name != 'nt' or function is not os.unlink or not isinstance(error, PermissionError):
@@ -60,7 +82,13 @@ def _discard_output(out):
         Path(path).chmod(stat.S_IWRITE)
         function(path)
 
-    shutil.rmtree(out, onerror=retry_readonly_file)
+    try:
+        if empty:
+            out.rmdir()
+        else:
+            shutil.rmtree(out, onerror=retry_readonly_file)
+    except OSError as error:
+        _warn_cleanup(out, error)
 
 
 def export_inputs(skill_root, cases_path, output=None):
@@ -99,13 +127,19 @@ def export_inputs(skill_root, cases_path, output=None):
     if os.path.lexists(out):
         raise FileExistsError(f'export destination already exists: {out}')
     out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.coding-team-eval-', dir=out.parent) as stage:
-        staging = Path(stage) / 'export'
+    stage = Path(tempfile.mkdtemp(prefix='.coding-team-eval-', dir=out.parent))
+    try:
+        staging = stage / 'export'
         staging.mkdir()
         _populate(staging, root, files, data['instructions'], cases)
         # The sibling staging tree keeps the rename on one volume. Windows
         # rename refuses existing entries, even if one appeared during staging.
         staging.rename(out)
+    except BaseException:
+        _discard_output(stage)
+        raise
+    # Once published, only the empty staging parent belongs to cleanup.
+    _discard_output(stage, empty=True)
     return out
 
 

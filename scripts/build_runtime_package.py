@@ -3,7 +3,7 @@ import argparse
 import hashlib
 from importlib.machinery import SourceFileLoader
 import importlib.util
-from io import TextIOWrapper
+from io import RawIOBase, TextIOWrapper
 import json
 import os
 from pathlib import Path
@@ -65,6 +65,28 @@ def source_revision(root):
         return None
 
 
+def _warn_cleanup(path, error):
+    stderr = sys.stderr
+    if stderr is None:
+        return
+    message = f'warning: could not remove staging path {path}: {error}'
+    if isinstance(stderr, TextIOWrapper):
+        try:
+            buffer = stderr.buffer
+            raw = getattr(buffer, 'raw', buffer)
+            if isinstance(raw, RawIOBase):
+                # Leave no pending bytes for interpreter shutdown to retry on a broken pipe.
+                raw.write((message + os.linesep).encode('utf-8', 'backslashreplace'))
+        except (OSError, ValueError):
+            pass
+    else:
+        try:
+            stderr.write(message + '\n')
+        except Exception:
+            # A caller-provided diagnostic stream must not decide the result.
+            pass
+
+
 def build_package(source_root=ROOT, output=None):
     root, files = _load_resource_selector()(source_root, include_license=True)
     payloads = {}
@@ -88,6 +110,7 @@ def build_package(source_root=ROOT, output=None):
         if destination.resolve().is_relative_to(root):
             raise ValueError('output must be outside the source project')
     temporary = None
+    published = False
     try:
         if destination.exists() or destination.is_symlink():
             raise FileExistsError('output already exists')
@@ -103,12 +126,19 @@ def build_package(source_root=ROOT, output=None):
             os.fsync(stream.fileno())
         # Same-directory hard-link publication is atomic and refuses an existing name.
         os.link(temporary, destination)
+        published = True
         return destination
     finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        if default_dir is not None and not destination.exists():
-            default_dir.rmdir()
+        # Cleanup cannot change the publication outcome or mask its error.
+        cleanup_path = temporary
+        try:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            if default_dir is not None and not published:
+                cleanup_path = default_dir
+                default_dir.rmdir()
+        except OSError as error:
+            _warn_cleanup(cleanup_path, error)
 
 
 def main():

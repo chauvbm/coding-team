@@ -5,6 +5,7 @@ import errno
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -217,7 +218,7 @@ class PolicyTests(unittest.TestCase):
         instructions = agents.read_text(encoding='utf-8')
 
         reference = (skill.resolve() / 'references/adaptive-planning.md').as_posix()
-        self.assertIn(f'`{reference}`', instructions)
+        self.assert_inline_code(instructions, 'either artifact, and follow ', reference, '.')
         self.assertIn('work directly or use a checklist', instructions)
         self.assertIn('chooses a spec and plan or adopts an existing pair', instructions)
         self.assertIn('invoke coding-team immediately, before drafting or presenting', instructions)
@@ -255,9 +256,28 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
                 self.assertEqual(base64.b64decode(result.stdout).decode('utf-8'), value)
 
+    def assert_inline_code(self, markdown, before, literal, after):
+        # An inline code span closes only at a maximal run of the same length.
+        # Decode its optional padding as CommonMark does before copying the value.
+        self.assertIn(before, markdown)
+        opening = markdown.split(before, 1)[1]
+        match = re.match(r'(`+)', opening)
+        self.assertIsNotNone(match, opening)
+        fence = match[1]
+        self.assertGreater(len(fence), max((len(run) for run in re.findall(r'`+', literal)), default=0))
+        rest = opening[len(fence):]
+        closing = re.search(r'(?<!`)' + fence + r'(?!`)', rest)
+        self.assertIsNotNone(closing, rest)
+        self.assertTrue(rest[closing.end():].startswith(after), rest)
+        copied = rest[:closing.start()]
+        if copied.startswith(' ') and copied.endswith(' ') and copied.strip(' '):
+            copied = copied[1:-1]
+        self.assertEqual(copied, literal)
+        return copied
+
     def test_generated_bootstrap_commands_execute_with_literal_special_paths(self):
         # If $() were expanded, neither literal helper nor state path would resolve.
-        special = "spaces apostrophe' $(echo SUBSTITUTED)"
+        special = "spaces apostrophe' $(echo SUBSTITUTED) `one two`` \u6f22"
         if os.name == 'nt':
             special += ' O\u2019Brien \u2018left\u201a\u201b \u201csmart\u201d'
         else:
@@ -266,33 +286,49 @@ class PolicyTests(unittest.TestCase):
         helper = skill / 'scripts' / 'coding_team_policy.py'
         helper.parent.mkdir(parents=True)
         shutil.copyfile(HELPER, helper)
-        state = self.root / special / 'state file.json'
+        state = self.root / special / 'state ``` file.json'
         policy.initialize(state)
         agents = self.root / 'AGENTS.md'
         policy.install_global_instructions(agents, skill, state)
         bootstrap = agents.read_text(encoding='utf-8')
-        status_command = bootstrap.split('by running `', 1)[1].split('`', 1)[0]
-        command_template = bootstrap.split('for every command) with `', 1)[1].split('`', 1)[0]
-        env = dict(os.environ, CODEX_THREAD_ID='fixture-shell')
+        executable = ('& ' if os.name == 'nt' else '') + policy.shell_argument(Path(sys.executable).as_posix())
+        invoke = f'{executable} {policy.shell_argument(helper.resolve().as_posix())}'
+        state_arg = policy.shell_argument(state.resolve().as_posix())
+        placeholder = policy.shell_argument('<exact command>')
+        status_command = self.assert_inline_code(
+            bootstrap, 'by running ', f'{invoke} status --state {state_arg}', '. Routine SOLO',
+        )
+        command_template = self.assert_inline_code(
+            bootstrap, 'for every command) with ', f'{invoke} command {placeholder} --state {state_arg}', '. Read ',
+        )
+        self.assert_inline_code(
+            bootstrap, '. Read ', (skill.resolve() / 'references/control-policy.md').as_posix(), ' for command handling',
+        )
+        self.assert_inline_code(
+            bootstrap, 'either artifact, and follow ', (skill.resolve() / 'references/adaptive-planning.md').as_posix(), '.',
+        )
         if os.name == 'nt':
-            shell = shutil.which('powershell') or shutil.which('pwsh')
-            self.assertIsNotNone(shell, 'PowerShell is required for Windows bootstrap verification')
-            shell_args = [shell, '-NoProfile', '-NonInteractive', '-Command']
+            shells = [shell for name in ('powershell', 'pwsh') if (shell := shutil.which(name))]
+            self.assertTrue(shells, 'PowerShell is required for Windows bootstrap verification')
+            shell_args = [[shell, '-NoProfile', '-NonInteractive', '-Command'] for shell in shells]
         else:
-            shell_args = ['/bin/sh', '-c']
-        before = state.read_bytes()
-        result = subprocess.run(shell_args + [status_command], env=env,
-                                capture_output=True, text=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual(json.loads(result.stdout)['effective_policy'], 'ON')
-        self.assertEqual(state.read_bytes(), before)
-        command = command_template.replace(policy.shell_argument('<exact command>'),
-                                           policy.shell_argument('/coding-team off'))
-        result = subprocess.run(shell_args + [command], env=env,
-                                capture_output=True, text=True, timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual(json.loads(result.stdout)['effective_policy'], 'OFF')
-        self.assertEqual(policy.status(state, 'fixture-shell')['effective_policy'], 'OFF')
+            shell_args = [['/bin/sh', '-c']]
+        for index, args in enumerate(shell_args):
+            with self.subTest(shell=args[0]):
+                chat_id = f'fixture-shell-{index}'
+                env = dict(os.environ, CODEX_THREAD_ID=chat_id)
+                before = state.read_bytes()
+                result = subprocess.run(args + [status_command], env=env,
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(json.loads(result.stdout)['effective_policy'], 'ON')
+                self.assertEqual(state.read_bytes(), before)
+                command = command_template.replace(placeholder, policy.shell_argument('/coding-team off'))
+                result = subprocess.run(args + [command], env=env,
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(json.loads(result.stdout)['effective_policy'], 'OFF')
+                self.assertEqual(policy.status(state, chat_id)['effective_policy'], 'OFF')
 
     def test_bootstrap_append_to_missing_and_unmarked_files(self):
         for original in (None, b'', b'unrelated', b'unrelated\n'):
@@ -308,21 +344,73 @@ class PolicyTests(unittest.TestCase):
                 policy.install_global_instructions(agents, self.root, self.state)
                 self.assertEqual(agents.read_bytes(), installed)
 
-    def test_bootstrap_preserves_bomless_cp1252(self):
+    def test_bootstrap_preserves_bomless_cp1252_with_ascii_policy(self):
         agents = self.root / 'AGENTS.md'
         original = '# Caf\u00e9 \u2013 existing\r\n'.encode('cp1252')
         agents.write_bytes(original)
+        # Keep the generated block ASCII even under a non-ASCII user/temp path.
+        ascii_root = Path(self.root.anchor) / 'ASCII bootstrap fixture'
+        skill = ascii_root / 'skill'
+        state = ascii_root / 'state.json'
+        with mock.patch.object(policy.sys, 'executable', str(ascii_root / 'python')):
+            policy.install_global_instructions(agents, skill, state)
+            installed = agents.read_bytes()
+            self.assertTrue(installed.startswith(original + b'\n' + policy.START.encode('ascii')))
+            block = installed[len(original):].decode('ascii')
+            self.assertIn((skill.resolve() / 'scripts/coding_team_policy.py').as_posix(), block)
+            self.assertTrue(block.endswith(policy.END + '\n'))
+            with mock.patch.object(policy, 'atomic_write', wraps=policy.atomic_write) as write:
+                policy.install_global_instructions(agents, skill, state)
+                write.assert_not_called()
+            self.assertEqual(agents.read_bytes(), installed)
+
+    def test_bootstrap_requires_utf8_conversion_before_writing_nonascii_policy(self):
+        agents = self.root / 'AGENTS.md'
+        skill = self.root / '\u6f22'
+        helper = (skill.resolve() / 'scripts/coding_team_policy.py').as_posix().encode('utf-8')
+        legacy = '# Caf\u00e9 \u2013 existing\r\n'.encode('cp1252')
+        old_block = (policy.START + 'old' + policy.END).encode('ascii')
+        fixtures = (
+            (legacy, legacy + b'\n', b'\n'),
+            (legacy + old_block + b'\r\n', legacy, b'\r\n'),
+            (b'# Before\n' + old_block + b'\r\n' + legacy, b'# Before\n', b'\r\n' + legacy),
+        )
+        def converted(data):
+            return data.decode('cp1252').encode('utf-8')
+
+        for original, prefix, suffix in fixtures:
+            with self.subTest(original=original):
+                agents.write_bytes(original)
+                with mock.patch.object(policy, 'atomic_write') as write:
+                    with self.assertRaisesRegex(ValueError, 'save AGENTS.md as UTF-8'):
+                        policy.install_global_instructions(agents, skill, self.state)
+                    write.assert_not_called()
+                result = self.cli('install-global-instructions', '--agents', str(agents), '--skill', str(skill))
+                self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+                response = json.loads(result.stdout)
+                self.assertIs(response['automatic_use_allowed'], False)
+                self.assertIn('save AGENTS.md as UTF-8', response['error'])
+                self.assertEqual(agents.read_bytes(), original)
+
+                agents.write_bytes(converted(original))
+                policy.install_global_instructions(agents, skill, self.state)
+                installed = agents.read_bytes()
+                self.assertTrue(installed.startswith(converted(prefix) + policy.START.encode('ascii')))
+                self.assertTrue(installed.endswith(policy.END.encode('ascii') + converted(suffix)))
+                self.assertIn(helper, installed)
+                installed.decode('utf-8')
+
+    def test_bootstrap_allows_nonascii_policy_when_only_removed_block_has_legacy_bytes(self):
+        agents = self.root / 'AGENTS.md'
+        prefix = '# Caf\u00e9\r\n'.encode('utf-8')
+        suffix = b'\r\n# After'
+        agents.write_bytes(prefix + policy.START.encode('ascii') + b'old \xe9' + policy.END.encode('ascii') + suffix)
         skill = self.root / '\u6f22'
         policy.install_global_instructions(agents, skill, self.state)
         installed = agents.read_bytes()
-        self.assertTrue(installed.startswith(original + b'\n' + policy.START.encode('utf-8')))
-        block = installed[len(original):].decode('utf-8')
-        self.assertIn((skill.resolve() / 'scripts/coding_team_policy.py').as_posix(), block)
-        self.assertTrue(block.endswith(policy.END + '\n'))
-        with mock.patch.object(policy, 'atomic_write', wraps=policy.atomic_write) as write:
-            policy.install_global_instructions(agents, skill, self.state)
-            write.assert_not_called()
-        self.assertEqual(agents.read_bytes(), installed)
+        self.assertTrue(installed.startswith(prefix))
+        self.assertTrue(installed.endswith(suffix))
+        self.assertIn((skill.resolve() / 'scripts/coding_team_policy.py').as_posix(), installed.decode('utf-8'))
 
     def test_bootstrap_bom_install_idempotent(self):
         agents = self.root / 'AGENTS.md'
@@ -336,15 +424,17 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(encoding=encoding):
                 original = bom + '# Existing \u6f22\U0001f680\r\n'.encode(encoding)
                 agents.write_bytes(original)
-                policy.install_global_instructions(agents, self.root, self.state)
+                skill = self.root / '\u6f22'
+                policy.install_global_instructions(agents, skill, self.state)
                 installed = agents.read_bytes()
                 self.assertTrue(installed.startswith(original + ('\n' + policy.START).encode(encoding)))
                 text = installed[len(bom):].decode(encoding)
                 self.assertEqual(text.count(policy.START), 1)
                 self.assertEqual(text.count(policy.END), 1)
                 self.assertTrue(text.endswith(policy.END + '\n'))
+                self.assertIn((skill.resolve() / 'scripts/coding_team_policy.py').as_posix(), text)
                 with mock.patch.object(policy, 'atomic_write', wraps=policy.atomic_write) as write:
-                    policy.install_global_instructions(agents, self.root, self.state)
+                    policy.install_global_instructions(agents, skill, self.state)
                     write.assert_not_called()
                 self.assertEqual(agents.read_bytes(), installed)
 

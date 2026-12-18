@@ -29,7 +29,8 @@ class CrossModuleBenchmarkTests(unittest.TestCase):
             root = Path(temporary)
             runner = root / 'score.py'
             runner.write_bytes((RECORD.parent / benchmark / 'score.py').read_bytes())
-            acceptance = root / 'acceptance.py'
+            fixture_name = 'acceptance-live.py' if benchmark == 'repository-maintenance' else 'acceptance.py'
+            acceptance = root / fixture_name
             acceptance.write_text(dedent(fixture), encoding='utf-8')
             args = [str(runner), '--workspace', str(root)]
             if benchmark == 'coding-pilot':

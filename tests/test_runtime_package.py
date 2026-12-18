@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 import zipfile
@@ -86,6 +87,101 @@ class RuntimePackageTests(unittest.TestCase):
         self.assertEqual(again.stderr, b'')
         self.assertEqual(json.loads(again.stdout.decode('utf-8')), {'error': 'output already exists'})
         self.assertEqual(output.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows')
+    def test_cli_cleanup_failure_preserves_zip_publication_outcome(self):
+        script = self.root / 'scripts/build_runtime_package.py'
+        shutil.copy2(builder.__file__, script)
+        shutil.copy2(runtime_resources.__file__, script.with_name('runtime_resources.py'))
+        launcher = textwrap.dedent("""
+            import os, runpy, sys
+            from pathlib import Path
+
+            link, unlink = os.link, os.unlink
+            phase = sys.argv.pop(1)
+            stderr_mode = sys.argv.pop(1)
+            if stderr_mode == 'missing':
+                sys.stderr = None
+            elif stderr_mode == 'closed':
+                sys.stderr.close()
+            elif stderr_mode == 'rejecting':
+                class RejectingStderr:
+                    def write(self, text):
+                        raise RuntimeError('injected custom stderr failure')
+                    def flush(self):
+                        pass
+                sys.stderr = RejectingStderr()
+
+            def publish(staging, destination):
+                if phase == 'before':
+                    raise OSError('injected publication failure')
+                if phase == 'compete':
+                    destination.write_bytes(b'competitor')
+                    try:
+                        link(staging, destination)
+                    except FileExistsError as error:
+                        raise FileExistsError('injected publication collision') from error
+                    raise AssertionError('hard link overwrote the competitor')
+                return link(staging, destination)
+
+            def fail_cleanup(path, *args, **kwargs):
+                if Path(path).name.startswith('.runtime-'):
+                    raise OSError('injected cleanup failure')
+                return unlink(path, *args, **kwargs)
+
+            os.link, os.unlink = publish, fail_cleanup
+            sys.argv = sys.argv[1:]
+            runpy.run_path(sys.argv[0], run_name='__main__')
+        """)
+        env = {**os.environ, 'PYTHONUTF8': '0', 'PYTHONIOENCODING': 'cp1252', 'PYTHONUNBUFFERED': ''}
+        cases = [(phase, 'captured') for phase in ('before', 'compete', 'after')]
+        other_modes = ('broken_pipe', 'closed', 'missing', 'rejecting', 'unbuffered')
+        cases.extend((phase, mode) for mode in other_modes
+                     for phase in ('before', 'after'))
+        for phase, mode in cases:
+            with self.subTest(phase=phase, stderr=mode):
+                directory = self.out.parent / f'{phase}-{mode}-ti\u1ebfng'
+                directory.mkdir()
+                output = directory / self.out.name
+                command = [sys.executable, '-B', '-c', launcher, phase, mode, str(script),
+                           '--output', str(output)]
+                if mode == 'broken_pipe':
+                    # Close the reader before the child can write any warning.
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    try:
+                        result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=writer,
+                                                timeout=30)
+                    finally:
+                        os.close(writer)
+                else:
+                    launch_env = {**env, 'PYTHONUNBUFFERED': '1'} if mode == 'unbuffered' else env
+                    result = subprocess.run(command, env=launch_env, capture_output=True, timeout=30)
+                stdout = result.stdout.decode('utf-8')
+                stderr = (result.stderr or b'').decode('utf-8')
+                self.assertEqual(result.returncode, 0 if phase == 'after' else 2, stdout + stderr)
+                residue, = directory.glob('.runtime-*.zip')
+                if mode in ('captured', 'unbuffered'):
+                    self.assertIn(str(residue), stderr)
+                    self.assertIn('injected cleanup failure', stderr)
+                else:
+                    self.assertFalse(stderr)
+
+                with zipfile.ZipFile(residue) as archive:
+                    self.assertIsNone(archive.testzip())
+                    self.assertEqual(archive.read('coding-team/SKILL.md'), b'SKILL.md\n')
+                    self.assertIn('coding-team/runtime-package.json', archive.namelist())
+                if phase == 'after':
+                    self.assertEqual(stdout.splitlines(), [str(output)])
+                    self.assertTrue(output.samefile(residue))
+                else:
+                    error = 'collision' if phase == 'compete' else 'failure'
+                    self.assertEqual(json.loads(stdout), {'error': f'injected publication {error}'})
+                    if phase == 'compete':
+                        self.assertEqual(output.read_bytes(), b'competitor')
+                    else:
+                        self.assertFalse(os.path.lexists(output))
+
 
     @unittest.skipUnless(os.name == 'nt', 'requires Windows')
     def test_cli_records_git_head_from_unicode_source_under_cp1252(self):

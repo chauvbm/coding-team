@@ -1,4 +1,4 @@
-"""Replay frozen maintenance acceptance in a separate process; no agent invocation."""
+"""Score repository maintenance in a separate process; no agent invocation."""
 import argparse
 import codecs
 from collections import Counter
@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,8 @@ FROZEN_TESTS = {
 FROZEN_IDS = Counter(f'maintenance_acceptance.{group}.{method}'
                      for group, methods in FROZEN_TESTS.items() for method in methods)
 SYMLINK_IDS = {f'maintenance_acceptance.SafeExport.{method}' for method in SYMLINK_TESTS}
+# The unchanged historical fixture only reports a textual reason. Never use this in live scoring.
+FROZEN_WINDOWS_SKIP = re.compile(r'symlink unavailable: \[WinError (?:50|1314)\] [^\r\n]+')
 
 
 class Results(unittest.TestResult):
@@ -94,25 +97,36 @@ def worker(args):
     try:
         os.environ['MAINTENANCE_WORKSPACE'] = str(args.workspace.resolve())
         with redirect_stdout(sys.stderr):
+            filename = 'acceptance.py' if args.frozen_replay else 'acceptance-live.py'
             spec = importlib.util.spec_from_file_location(
-                'maintenance_acceptance', Path(__file__).with_name('acceptance.py'))
+                'maintenance_acceptance', Path(__file__).with_name(filename))
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             result = Results()
             unittest.defaultTestLoader.loadTestsFromModule(module).run(result)
-        skipped_ids = Counter(test.id() for test, _ in result.skipped)
-        coverage_only = all(test.id() in SYMLINK_IDS and detail.startswith('symlink unavailable: ')
-                            for test, detail in result.skipped)
-        passed = (result.wasSuccessful() and not result.expectedFailures and coverage_only
-                  and result.started == FROZEN_IDS and result.successes + skipped_ids == FROZEN_IDS)
+        coverage_ids, coverage_limits, unexpected_skips = Counter(), [], []
+        for test, detail in result.skipped:
+            test_id = test.id()
+            confirmed = test_id in SYMLINK_IDS and (
+                os.name == 'nt' and FROZEN_WINDOWS_SKIP.fullmatch(detail)
+                if args.frozen_replay else module.confirms_symlink_skip(test, detail)
+            )
+            if confirmed:
+                coverage_ids[test_id] += 1
+                coverage_limits.append(detail)
+            else:
+                unexpected_skips.append((test, f'unexpected skip: {detail}'))
+        passed = (result.wasSuccessful() and not result.expectedFailures and not unexpected_skips
+                  and result.started == FROZEN_IDS and result.successes + coverage_ids == FROZEN_IDS)
         payload = {'tests_run': result.testsRun, 'skipped': len(result.skipped),
             'passed_available_checks': passed, 'accepted': passed and result.successes == FROZEN_IDS,
             'expected_failures': len(result.expectedFailures),
             'missing_successful_ids': sorted((FROZEN_IDS - result.successes).elements()),
             'unexpected_successful_ids': sorted((result.successes - FROZEN_IDS).elements()),
             'failures': [{'test': test.id(), 'detail': detail}
-                         for test, detail in result.failures + result.errors + result.expectedFailures],
-            'coverage_limits': [detail for _, detail in result.skipped]}
+                         for test, detail in (result.failures + result.errors + result.expectedFailures
+                                              + unexpected_skips)],
+            'coverage_limits': coverage_limits}
         return payload, 0 if passed else 1
     except Exception as error:
         return {'accepted': False, 'execution_error': str(error)}, 2
@@ -125,6 +139,8 @@ def run_worker(args):
             result_path = Path(directory) / 'result.json'
             command = [sys.executable, str(Path(__file__).resolve()),
                        '--worker', str(result_path), '--workspace', str(args.workspace.resolve())]
+            if args.frozen_replay:
+                command.append('--frozen-replay')
             # Redirecting a Windows console stream to a file changes Python's default encoding.
             console_encoding = sys.stderr.encoding if os.name == 'nt' and sys.stderr.isatty() else None
             env = dict(os.environ, PYTHONIOENCODING=console_encoding) if console_encoding else None
@@ -158,6 +174,7 @@ def run_worker(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--workspace', type=Path, required=True)
+    parser.add_argument('--frozen-replay', action='store_true', help='run the unchanged historical checks')
     parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker is not None:

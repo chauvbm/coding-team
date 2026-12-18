@@ -73,10 +73,23 @@ def baseline_key(record):
     return tuple(record.get(k) for k in ('spec', 'plan', 'snapshot'))
 
 
-def has_review_context(baseline):
-    return (isinstance(baseline, dict) and all(nonempty(value) for value in baseline_key(baseline))
-            and isinstance(baseline.get('writers'), list)
+def has_baseline_tuple(baseline):
+    return isinstance(baseline, dict) and all(nonempty(value) for value in baseline_key(baseline))
+
+
+def has_audit_baseline(baseline):
+    # Structural provenance remains readable even if policy/recovery evidence is unusable.
+    return (has_baseline_tuple(baseline) and isinstance(baseline.get('writers'), list)
             and all(nonempty(writer) for writer in baseline['writers']))
+
+
+def has_review_context(baseline):
+    if not has_audit_baseline(baseline):
+        return False
+    policy = verification_policy(baseline)
+    return (policy == 'independent_final_qa'
+            or (policy == 'self_check' and baseline.get('gated', False) is False
+                and baseline.get('required_reviews', []) == []))
 
 
 def current(record, baseline):
@@ -115,11 +128,89 @@ def owned_path(root, value, *, inspect=True):
     return relative, resolved
 
 
+def windows_location(path):
+    """Native file identity plus the uncreated suffix, if any."""
+    path = Path(os.path.abspath(path))  # Win32 pathname normalization.
+    missing = []
+    while True:
+        try:
+            metadata = path.stat()
+        except FileNotFoundError:
+            if path.parent == path:
+                raise
+            missing.append(path.name)
+            path = path.parent
+        else:
+            identity = ((metadata.st_dev, metadata.st_ino) if metadata.st_ino
+                        else str(path.resolve(strict=True)))
+            return identity, path, tuple(reversed(missing))
+
+
+def windows_future_alias(directory, left, right):
+    """Compare names that do not yet have file IDs, honoring NTFS directory lookup."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    compare = kernel.CompareStringOrdinal
+    compare.argtypes = (wintypes.LPCWSTR, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_int, wintypes.BOOL)
+    compare.restype = ctypes.c_int
+    for a, b in zip(left, right):
+        if a == b:
+            continue
+        result = compare(a, -1, b, -1, True)
+        if not result:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if result != 2:  # CSTR_EQUAL
+            return False
+
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    info = kernel.GetFileInformationByHandleEx
+    info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    info.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    # FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+    handle = create(str(directory), 0x80, 7, None, 3, 0x02000000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        flags = wintypes.ULONG()
+        if info(handle, 23, ctypes.byref(flags), ctypes.sizeof(flags)):  # FileCaseSensitiveInfo
+            return not flags.value & 1  # FILE_CS_FLAG_CASE_SENSITIVE_DIR
+        error = ctypes.get_last_error()
+        if error in (1, 50, 87):  # File system or OS does not implement the information class.
+            return True
+        raise ctypes.WinError(error)
+    finally:
+        close(handle)
+
+
 def delivery_declarations(state, ledger_path=None):
     """Validate the declared frontier without reading delivery bytes."""
     root = Path(state['project_root']).resolve()
     store_paths = (() if ledger_path is None else
-                   (Path(ledger_path).resolve(), Path(str(ledger_path) + '.lock').resolve()))
+                   (Path(ledger_path), Path(str(ledger_path) + '.lock')))
+    if os.name == 'nt':
+        stores = tuple(windows_location(path) for path in store_paths)
+
+        def is_store(path, resolved):
+            if not stores:
+                return False
+            identity, directory, missing = windows_location(path)
+            return any(identity == store_id and len(missing) == len(store_missing)
+                       and (missing == store_missing or windows_future_alias(directory, missing, store_missing))
+                       for store_id, _, store_missing in stores)
+    else:
+        stores = tuple(path.resolve() for path in store_paths)
+
+        def is_store(path, resolved):
+            return resolved in stores
+
     declared = {}
 
     def declare(value):
@@ -139,7 +230,7 @@ def delivery_declarations(state, ledger_path=None):
             else:
                 require(stat.S_ISDIR(metadata.st_mode), 'delivery ancestor must be a directory: ' + value)
         _, resolved = owned_path(root, value)
-        require(resolved not in store_paths, 'ledger and lock cannot be delivered files')
+        require(not is_store(path, resolved), 'ledger and lock cannot be delivered files')
         name = relative.as_posix()
         declared[name] = path
         return name
@@ -332,7 +423,7 @@ def validate(state, *, inspect_paths=True):
         require(isinstance(carried, list) and all(nonempty(item_id) and item_id in rejection_ids for item_id in carried)
                 and len(set(carried)) == len(carried), 'invalid audit final dissent checkpoint')
         if 'final_dissent_carried' in event:
-            require(has_review_context(event.get('baseline')), 'invalid audit final dissent baseline')
+            require(has_audit_baseline(event.get('baseline')), 'invalid audit final dissent baseline')
     require(len(state['audit']) == state['revision'] + 1, 'audit length does not match revision')
     for collection in ('reviews', 'transfers'):
         positions = {row['id']: index for index, row in enumerate(state[collection])}
@@ -342,7 +433,7 @@ def validate(state, *, inspect_paths=True):
             require(isinstance(appends, list), 'invalid audit append provenance')
             for item_id in appends:
                 require(nonempty(item_id) and positions.get(item_id, -1) > last
-                        and has_review_context(event.get('baseline')),
+                        and has_audit_baseline(event.get('baseline')),
                         'invalid audit append provenance')
                 last = positions[item_id]
     originator_role_repairs(state)
@@ -457,6 +548,31 @@ def authorized_transfer(transfer, baseline, counters, deadlines, limits):
     return current(transfer, baseline) and transfer_terms_apply(transfer, baseline, counters, deadlines, limits)
 
 
+def audited_review_context(event):
+    """Malformed historical context cannot authorize a transfer or settle dissent."""
+    if not has_review_context(event.get('baseline')):
+        return None
+    counters, deadlines = event.get('counters'), event.get('review_deadlines')
+    try:
+        require(isinstance(counters, dict) and isinstance(deadlines, dict), 'invalid recovery context')
+        recoveries = counters.get('recoveries')
+        require(isinstance(recoveries, dict), 'invalid recovery context')
+        for key, value in recoveries.items():
+            require(nonempty(key), 'invalid recovery counter ID')
+            counter(value)
+        total = counters.get('recovery_total')
+        counter(total)
+        require(all(sum(value[field] for value in recoveries.values()) <= total[field]
+                    for field in ('reserved', 'used')), 'inconsistent recovery totals')
+        for key, deadline in deadlines.items():
+            require(nonempty(key), 'invalid deadline key')
+            fields(deadline, ('reviewer', 'role', 'scope', 'at'), 'original review deadline')
+            timestamp(deadline['at'])
+    except (ValueError, OverflowError):
+        return None
+    return counters, deadlines
+
+
 def final_duty(record, person):
     return record[person], record['role'], record['scope']
 
@@ -471,14 +587,14 @@ def audited_final_transfers(state, authority):
         if transfer['role'] not in FINAL_ROLES or current(transfer, authority.baseline):
             continue
         handoff = authority.transfer_events.get(transfer['id'])
-        if handoff is None or not current(transfer, handoff['baseline']):
-            continue  # No proof this appointment was recorded for its claimed tuple.
+        if handoff is None or not authority.usable_transfer_recording(transfer):
+            continue  # No usable proof of the appointment at its own tuple.
         prior = handoff
         crossed = False
         duty = final_duty(transfer, 'from')
         for entry in audit[handoff['revision'] + 1:]:
             next_baseline = entry.get('baseline')
-            if not has_review_context(next_baseline):
+            if audited_review_context(entry) is None:
                 break
             if not current(prior['baseline'], next_baseline):
                 if not any(duties[item_id] == duty for item_id in entry.get('final_dissent_carried', [])):
@@ -507,15 +623,22 @@ class ReviewAuthority:
         self.later_baselines = later_baselines
         self.recovery_ok = within_recovery_limits(counters, limits)
         self.transfers = [t for t in transfers if self.recovery_ok
-                          and applicable_at_recording(t, transfer_events, later_baselines)
-                          and authorized_transfer(t, baseline, counters, deadlines, limits)]
+                          and authorized_transfer(t, baseline, counters, deadlines, limits)
+                          and self.usable_transfer_recording(t)]
 
     def applicable_review(self, review):
         return applicable_at_recording(review, self.review_events, self.later_baselines)
 
+    def usable_transfer_recording(self, transfer):
+        event = self.transfer_events.get(transfer['id'])
+        return (applicable_at_recording(transfer, self.transfer_events, self.later_baselines)
+                and (event is None or audited_review_context(event) is not None))
+
     def has_transfer_terms(self, transfer, event):
-        counters = event.get('counters', {})
-        deadlines = event.get('review_deadlines', {})
+        context = audited_review_context(event)
+        if context is None:
+            return False
+        counters, deadlines = context
         return (within_recovery_limits(counters, self.limits)
                 and same_json(deadlines.get(transfer['recovery_key']), self.deadlines.get(transfer['recovery_key']))
                 and transfer_terms_apply(transfer, event['baseline'], counters, deadlines, self.limits))
@@ -533,6 +656,8 @@ class ReviewAuthority:
             recorded = self.transfer_events.get(candidate['id'])
             if recorded is not None and recorded['revision'] > outgoing['revision']:
                 continue
+            # An uncertain competing appointment cannot confer authority, but
+            # may still prevent proving the outgoing appointment was unique.
             if (applicable_at_recording(candidate, self.transfer_events, self.later_baselines)
                     and self.has_transfer_terms(candidate, outgoing)):
                 applicable.append(candidate)
@@ -547,6 +672,8 @@ class ReviewAuthority:
                 return False
             inherited.append(carried_transfer)
         recorded = self.review_events.get(review['id'])
+        if recorded is not None and audited_review_context(recorded) is None:
+            return False
         for transfer in inherited:
             handoff = self.transfer_events.get(transfer['id'])
             # A managed append is necessarily after a legacy transfer. Legacy
@@ -605,25 +732,34 @@ def legacy_final_dissent(state, limits, authority, by_baseline):
     # with the evidence that was recorded, without modifying the legacy log.
     past = {}
     current_key = baseline_key(authority.baseline)
-    incomplete_history = False
+    known_tuples = {current_key}
+    missing_tuple = False
     for entry in state['audit']:
         baseline = entry.get('baseline')
-        if not has_review_context(baseline):
-            incomplete_history = True
-        elif baseline_key(baseline) != current_key:
-            past[baseline_key(baseline)] = entry
+        if not has_baseline_tuple(baseline):
+            missing_tuple = True
+            continue
+        key = baseline_key(baseline)
+        known_tuples.add(key)
+        context = audited_review_context(entry)
+        if context is not None and key != current_key:
+            past[key] = (baseline, *context)
     pending = {}
     for key, reviews in by_baseline.items():
-        if incomplete_history and key != current_key and key not in past:
-            # Without a legacy baseline record we cannot establish that the
-            # rejection was irrelevant, or that any old review settled it.
-            for index, review in reviews:
-                if review['id'] not in authority.review_events and review['verdict'] == 'REJECTED':
-                    duty = (review['reviewer'], review['role'], review['scope'])
-                    pending[duty] = max(index, pending.get(duty, -1))
-    for key, entry in past.items():
-        historical = ReviewAuthority(entry['baseline'], state['transfers'], entry.get('counters', {}),
-                                     entry.get('review_deadlines', {}), limits,
+        # Only a missing tuple can make a rejection for an unseen tuple plausible.
+        if key == current_key or (key not in known_tuples and not missing_tuple):
+            continue
+        for index, review in reviews:
+            if review['verdict'] != 'REJECTED':
+                continue
+            recorded = authority.review_events.get(review['id'])
+            if key not in past or (recorded is not None and audited_review_context(recorded) is None):
+                # Tuple applicability was checked before grouping; a matching
+                # append can prove it was not stale without proving it was settled.
+                duty = (review['reviewer'], review['role'], review['scope'])
+                pending[duty] = max(index, pending.get(duty, -1))
+    for key, (baseline, counters, deadlines) in past.items():
+        historical = ReviewAuthority(baseline, state['transfers'], counters, deadlines, limits,
                                      authority.review_events, authority.transfer_events, authority.later_baselines)
         pending = outstanding_final_dissent(by_baseline.get(key, ()), pending, historical,
                                             lambda review: 'freshness' in review)
@@ -828,10 +964,6 @@ def audited_cancellation(previous, work, criteria):
         matches = [row for row in rows if row.get('id') == work['id']]
         return len(matches) <= 1, matches[0] if matches else None
 
-    def has_tuple(baseline):
-        return isinstance(baseline, dict) and all(nonempty(baseline.get(k))
-                                                  for k in ('spec', 'plan', 'snapshot'))
-
     audit = previous['audit']
     if not same_json(audited_work(audit[-1]), (True, work)):
         return False
@@ -843,12 +975,12 @@ def audited_cancellation(previous, work, criteria):
             return False
         baseline = event.get('baseline')
         if not same_json(cancellation_decision(recorded), decision):
-            return (original is not None and has_tuple(baseline)
+            return (original is not None and has_baseline_tuple(baseline)
                     and original['action'] == 'update'
                     and current(original['work']['cancellation'], original['baseline'])
                     and not current(original['baseline'], baseline)
                     and acceptance_criteria(baseline) not in (None, criteria))
-        if not has_tuple(baseline) or acceptance_criteria(baseline) != criteria:
+        if not has_baseline_tuple(baseline) or acceptance_criteria(baseline) != criteria:
             return False
         # If the binding changed, that transaction must have bound it to its
         # own tuple. Unchanged entries may be stale after a rollover.
@@ -919,8 +1051,9 @@ def transition(old, new, *, repair_responsibilities=False, resuming=False):
     old_pair, new_pair = baseline_key(old['baseline']), baseline_key(new['baseline'])
     if old['baseline'] != new['baseline']:
         require(old_pair != new_pair, 'changed baseline requires a fresh version/snapshot')
-        historical = [tuple(e['baseline'][key] for key in ('spec', 'plan', 'snapshot'))
-                      for e in old['audit'] if isinstance(e.get('baseline'), dict)]
+        # A complete tuple stays reserved even when the rest of its review context is unusable.
+        historical = {baseline_key(entry['baseline']) for entry in old['audit']
+                      if has_baseline_tuple(entry.get('baseline'))}
         require(new_pair not in historical, 'historical version/snapshot cannot be reused')
     for key in ('reviews', 'transfers'):
         require(same_json(new[key][:len(old[key])], old[key]), key + ' history cannot be rewritten')
@@ -976,14 +1109,16 @@ def save(path, state, *, inspect_paths=True):
 
 
 def initialize(path, candidate, reason='initial baseline'):
+    state = copy.deepcopy(candidate)
+    require(distinct_core(state['baseline']), 'gated core representatives must have distinct identities')
+    require('audit' not in state and 'revision' not in state, 'init revision/audit are helper-managed')
+    state.update(revision=0, audit=[])
+    event(state, 'init', reason)
+    # Reject reserved declarations before the storage helper can create the lock.
+    validate_review_write(state, path)
     with locked(path):
         require(not Path(path).exists(), 'ledger already exists; never reset it')
-        state = copy.deepcopy(candidate)
-        require(distinct_core(state['baseline']), 'gated core representatives must have distinct identities')
-        require('audit' not in state and 'revision' not in state, 'init revision/audit are helper-managed')
-        state.update(revision=0, audit=[])
-        event(state, 'init', reason)
-        validate_review_write(state, path)
+        delivery_declarations(state, path)
         validate_new_cancellations(state)
         validate_new_originator_roles(state)
         bind_new_reviews(state, ledger_path=path)
@@ -993,6 +1128,17 @@ def initialize(path, candidate, reason='initial baseline'):
 
 
 def update(path, candidate, expected_revision, reason):
+    # A missing/empty lock is initialized by locked(); reject a candidate
+    # that declares it before that persistent change, then recheck under CAS.
+    try:
+        initializes_lock = Path(str(path) + '.lock').stat().st_size == 0
+    except FileNotFoundError:
+        initializes_lock = True
+    if initializes_lock:
+        previous = validate(read_json(path), inspect_paths=False)
+        require(type(expected_revision) is int and previous['revision'] == expected_revision,
+                'stale expected revision')
+        validate_review_write(candidate, path, previous)
     with locked(path):
         old = validate(read_json(path), inspect_paths=False)
         require(type(expected_revision) is int and old['revision'] == expected_revision, 'stale expected revision')

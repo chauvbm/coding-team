@@ -698,6 +698,213 @@ class LedgerTests(unittest.TestCase):
                 result = ledger.mutate(self.path, 'record-review', 1, 'originator checks the new baseline', fresh)
                 self.assertEqual(result['delivery'], 'PASS')
 
+    def test_legacy_partial_context_rollover_preserves_dissent_and_reserves_complete_tuples(self):
+        initial = self.initial()
+        rejection = self.review(initial, person='originator', verdict='REJECTED')
+        self.review(initial, person='originator')
+        ledger.initialize(self.path, initial)
+        state = ledger.read_json(self.path)
+        state['baseline']['snapshot'] = 'tree2'
+        self.review(state, person='other')
+        ledger.update(self.path, state, 0, 'previous rollover')
+        saved = ledger.read_json(self.path)
+        for bad in ('spec', 'plan', 'snapshot', 'tuple type', 'baseline type', 'writers',
+                    'writer type', 'verification', 'gated self-check', 'counters', 'review_deadlines'):
+            with self.subTest(bad=bad):
+                legacy = copy.deepcopy(saved)
+                for entry in legacy['audit']:
+                    for key in ('reviews_appended', 'transfers_appended', 'final_dissent_carried'):
+                        entry.pop(key, None)
+                first = legacy['audit'][0]
+                if bad in ('spec', 'plan', 'snapshot', 'writers'):
+                    del first['baseline'][bad]
+                elif bad == 'tuple type':
+                    first['baseline']['plan'] = ['p1']
+                elif bad == 'baseline type':
+                    first['baseline'] = ['s1', 'p1', 'tree1']
+                elif bad == 'writer type':
+                    first['baseline']['writers'] = 'not a writer list'
+                elif bad == 'verification':
+                    first['baseline']['verification'] = 'unknown'
+                elif bad == 'gated self-check':
+                    first['baseline'].update(verification='self_check', gated=True)
+                elif bad == 'counters':
+                    first['counters']['recoveries'] = []
+                else:
+                    first['review_deadlines'] = {'FinalQA/all': None}
+                self.path.write_text(json.dumps(legacy), encoding='utf-8')
+                original = self.path.read_bytes()
+                blocked = ['unresolved final verification rejection: originator/all']
+                self.assertEqual(ledger.readiness(legacy, self.path)['blockers'], blocked)
+
+                candidate = copy.deepcopy(legacy)
+                if bad not in ('spec', 'plan', 'snapshot', 'tuple type', 'baseline type'):
+                    candidate['baseline']['snapshot'] = 'tree1'
+                    with self.assertRaisesRegex(ValueError, 'historical version/snapshot cannot be reused'):
+                        ledger.update(self.path, candidate, 1, 'cannot restore old version')
+                    self.assertEqual(self.path.read_bytes(), original)
+
+                candidate['baseline']['snapshot'] = 'tree3'
+                self.review(candidate, person='other')
+                self.assertEqual(ledger.update(self.path, candidate, 1, 'fresh rollover')['blockers'], blocked)
+                rolled = ledger.read_json(self.path)
+                self.assertEqual(rolled['audit'][:2], legacy['audit'])
+                self.assertEqual(rolled['audit'][-1]['final_dissent_carried'], [rejection['id']])
+                self.assertEqual(rolled['reviews'][:3], legacy['reviews'])
+                approval = self.review(rolled, person='originator')
+                self.assertEqual(ledger.mutate(self.path, 'record-review', 2, 'direct reassessment',
+                                               approval)['delivery'], 'PASS')
+
+    def test_legacy_append_provenance_carries_only_applicable_dissent_with_bad_context(self):
+        blocker = 'unresolved final verification rejection: originator/all'
+        for role in ('FinalQA', 'SelfCheck'):
+            initial = self.initial()
+            if role == 'SelfCheck':
+                initial['baseline']['verification'] = 'self_check'
+            rejection = self.review(initial, role, 'originator', verdict='REJECTED')
+            self.review(initial, role, 'originator')  # A binding alone does not prove historical authority.
+            stale = self.review(initial, role, 'stale', verdict='REJECTED', snapshot='tree3')
+            path = self.root / (role + '.json')
+            self.assertEqual(ledger.initialize(path, initial)['delivery'], 'PASS')
+            state = ledger.read_json(path)
+            state['baseline']['snapshot'] = 'tree2'
+            self.review(state, role, 'other')
+            self.assertEqual(ledger.update(path, state, 0, 'historic rollover')['delivery'], 'PASS')
+            saved = ledger.read_json(path)
+            for flaw in ('verification', 'counter type', 'missing total', 'incoherent used',
+                         'missing deadlines'):
+                with self.subTest(role=role, flaw=flaw):
+                    legacy = copy.deepcopy(saved)
+                    del legacy['audit'][1]['final_dissent_carried']
+                    old_event = legacy['audit'][0]
+                    self.assertIn(rejection['id'], old_event['reviews_appended'])
+                    self.assertIn(stale['id'], old_event['reviews_appended'])
+                    if flaw == 'verification':
+                        old_event['baseline']['verification'] = []
+                    elif flaw == 'counter type':
+                        old_event['counters']['recoveries'] = []
+                    elif flaw == 'missing deadlines':
+                        del old_event['review_deadlines']
+                    else:
+                        old_event['counters']['recoveries']['old'] = {'reserved': 1, 'used': 1}
+                        if flaw == 'missing total':
+                            del old_event['counters']['recovery_total']
+                        else:
+                            old_event['counters']['recovery_total']['reserved'] = 1
+                    path.write_text(json.dumps(legacy), encoding='utf-8')
+                    result = ledger.readiness(ledger.read_json(path), path)
+                    self.assertEqual((result['valid'], result['delivery'], result['blockers']),
+                                     (True, 'HOLD', [blocker]))
+
+                    candidate = copy.deepcopy(legacy)
+                    candidate['baseline']['snapshot'] = 'tree3'
+                    self.review(candidate, role, 'other')
+                    self.assertEqual(ledger.update(path, candidate, 1, 'roll with uncertain dissent')
+                                     ['blockers'], [blocker])
+                    rolled = ledger.read_json(path)
+                    self.assertEqual(rolled['audit'][:2], legacy['audit'])
+                    self.assertEqual(rolled['audit'][-1]['final_dissent_carried'], [rejection['id']])
+                    approval = self.review(rolled, role, 'originator')
+                    self.assertEqual(ledger.mutate(path, 'record-review', 2, 'direct reassessment', approval)
+                                     ['delivery'], 'PASS')
+
+    def test_later_usable_legacy_context_does_not_validate_an_older_approval(self):
+        initial = self.initial()
+        self.review(initial, 'FinalQA', 'original', verdict='REJECTED')
+        self.review(initial, 'FinalQA', 'original')
+        self.assertEqual(ledger.initialize(self.path, initial)['delivery'], 'PASS')
+        state = ledger.read_json(self.path)
+        ledger.update(self.path, state, 0, 'same tuple with complete audit context')
+        state = ledger.read_json(self.path)
+        state['baseline']['snapshot'] = 'tree2'
+        self.review(state, 'FinalQA', 'independent')
+        ledger.update(self.path, state, 1, 'historic rollover')
+        legacy = ledger.read_json(self.path)
+        del legacy['audit'][2]['final_dissent_carried']
+        del legacy['audit'][0]['review_deadlines']
+        self.path.write_text(json.dumps(legacy), encoding='utf-8')
+        self.assertEqual(ledger.readiness(legacy, self.path)['blockers'],
+                         ['unresolved final verification rejection: original/all'])
+        fresh = self.review(legacy, 'FinalQA', 'original')
+        self.assertEqual(ledger.mutate(self.path, 'record-review', 2, 'direct reassessment', fresh)
+                         ['delivery'], 'PASS')
+
+    def test_unusable_legacy_review_context_does_not_imply_an_unknown_tuple(self):
+        self.start()
+        for revision, snapshot in enumerate(('tree2', 'tree3')):
+            state = ledger.read_json(self.path)
+            state['baseline']['snapshot'] = snapshot
+            self.review(state, person='independent')
+            ledger.update(self.path, state, revision, 'historic rollover with fresh QA')
+        archived = ledger.read_json(self.path)
+        for entry in archived['audit']:
+            entry.pop('final_dissent_carried', None)
+        del archived['audit'][1]['review_deadlines']
+        imported = self.review(archived, person='imported', verdict='REJECTED', snapshot='never-audited')
+
+        for missing_tuple in (False, True):
+            with self.subTest(missing_tuple=missing_tuple):
+                state = copy.deepcopy(archived)
+                if missing_tuple:
+                    del state['audit'][0]['baseline']['snapshot']
+                self.path.write_text(json.dumps(state), encoding='utf-8')
+                expected_blockers = (['unresolved final verification rejection: imported/all']
+                                     if missing_tuple else [])
+                expected_delivery = 'HOLD' if missing_tuple else 'PASS'
+                result = ledger.readiness(ledger.read_json(self.path), self.path)
+                self.assertEqual((result['valid'], result['delivery'], result['blockers']),
+                                 (True, expected_delivery, expected_blockers))
+
+                state['baseline']['snapshot'] = 'tree4'
+                self.review(state, person='independent')
+                result = ledger.update(self.path, state, 2, 'first managed rollover')
+                self.assertEqual((result['delivery'], result['blockers']),
+                                 (expected_delivery, expected_blockers))
+                saved = ledger.read_json(self.path)
+                self.assertEqual(saved['audit'][-1]['final_dissent_carried'],
+                                 [imported['id']] if missing_tuple else [])
+                self.assertIn(imported, saved['reviews'])
+
+    def test_malformed_checkpoint_context_is_readable_but_cannot_carry_a_handoff(self):
+        state = self.initial()
+        rejected = self.review(state, 'FinalQA', 'original', verdict='REJECTED')
+        self.transfer(state)
+        state['review_deadlines']['QA/all']['role'] = state['transfers'][0]['role'] = 'FinalQA'
+        ledger.initialize(self.path, state)
+        for revision, snapshot in enumerate(('tree2', 'tree3')):
+            state = ledger.read_json(self.path)
+            state['baseline']['snapshot'] = snapshot
+            self.review(state, 'FinalQA', 'independent')
+            ledger.update(self.path, state, revision, 'roll an unsettled handoff')
+        saved = ledger.read_json(self.path)
+        blocker = 'unresolved final verification rejection: original/all'
+        for revision, flaw in ((0, 'verification'), (0, 'missing total'), (1, 'verification'),
+                               (1, 'incoherent reserved'), (1, 'missing deadlines')):
+            with self.subTest(revision=revision, flaw=flaw):
+                legacy = copy.deepcopy(saved)
+                event = legacy['audit'][revision]
+                if flaw == 'verification':
+                    event['baseline']['verification'] = 'unknown'
+                elif flaw == 'missing total':
+                    del event['counters']['recovery_total']
+                elif flaw == 'missing deadlines':
+                    del event['review_deadlines']
+                else:
+                    event['counters']['recovery_total'] = {'reserved': 0, 'used': 0}
+                self.assertEqual(legacy['audit'][1]['final_dissent_carried'], [rejected['id']])
+                self.path.write_text(json.dumps(legacy), encoding='utf-8')
+                checked = ledger.readiness(ledger.read_json(self.path), self.path)
+                self.assertEqual((checked['valid'], checked['delivery'], checked['blockers']),
+                                 (True, 'HOLD', [blocker]))
+
+                successor = self.review(legacy, 'FinalQA', 'successor')
+                self.assertEqual(ledger.mutate(self.path, 'record-review', 2, 'not a proven successor', successor)
+                                 ['blockers'], [blocker])
+                current = ledger.read_json(self.path)
+                original = self.review(current, 'FinalQA', 'original')
+                self.assertEqual(ledger.mutate(self.path, 'record-review', 3, 'direct reassessment', original)
+                                 ['delivery'], 'PASS')
+
     def test_self_check_rejection_must_clear_even_after_upgrade_to_final_qa(self):
         state = self.initial()
         state['baseline']['verification'] = 'self_check'
@@ -1776,8 +1983,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(result['delivery'], 'HOLD')
         self.assertEqual(ledger.read_json(self.path), saved)
 
-    @unittest.skipUnless(sys.platform == 'win32', 'native Windows case-sensitive names')
-    def test_windows_distinct_case_sensitive_files_count_separately(self):
+    def windows_case_sensitive_directory(self):
         directory = self.root / 'case-sensitive'
         directory.mkdir()
         try:
@@ -1787,6 +1993,11 @@ class LedgerTests(unittest.TestCase):
             self.skipTest('fsutil unavailable')
         if enabled.returncode:
             self.skipTest('fixture case sensitivity unavailable: ' + (enabled.stderr or enabled.stdout).strip())
+        return directory
+
+    @unittest.skipUnless(sys.platform == 'win32', 'native Windows case-sensitive names')
+    def test_windows_distinct_case_sensitive_files_count_separately(self):
+        directory = self.windows_case_sensitive_directory()
         first, second = directory / 'Report.txt', directory / 'report.txt'
         first.write_bytes(b'identical bytes')
         with second.open('xb') as stream:
@@ -1799,6 +2010,123 @@ class LedgerTests(unittest.TestCase):
         result = ledger.initialize(self.path, state)
         self.assertEqual(result['delivery'], 'PASS')
         self.assertEqual(result['file_coverage']['declared_file_count'], 2)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'native Windows case-sensitive names')
+    def test_windows_case_sensitive_deliverables_distinct_from_store_on_init_and_update(self):
+        directory = self.windows_case_sensitive_directory()
+        path = directory / 'ledger.json'
+        lock = directory / 'ledger.json.lock'
+        distinct = (directory / 'Ledger.json', directory / 'Ledger.json.lock')
+        names = [f'case-sensitive/{entry.name}' for entry in distinct]
+        message = 'ledger and lock cannot be delivered files'
+        for forbidden in (path, lock):
+            state = self.initial()
+            state['delivery_files'] = [f'case-sensitive/{forbidden.name}']
+            with self.assertRaisesRegex(ValueError, message):
+                ledger.initialize(path, state)
+            self.assertFalse(path.exists())
+            self.assertFalse(lock.exists())
+
+        with distinct[0].open('xb') as stream:
+            stream.write(b'a deliverable, not the ledger')
+        state = self.initial()
+        state['delivery_files'] = names
+        self.review(state)
+        result = ledger.initialize(path, state)
+        self.assertEqual(result['delivery'], 'PASS')
+        self.assertEqual(result['file_coverage']['declared_file_count'], 2)
+        self.assertFalse(distinct[0].samefile(path))
+        self.assertFalse(distinct[1].exists())
+        saved = ledger.read_json(path)
+        entries = saved['reviews'][-1]['freshness']['files']
+        self.assertEqual([(entry['path'], entry['type']) for entry in entries],
+                         [(names[0], 'regular'), (names[1], 'missing')])
+
+        with distinct[1].open('xb') as stream:
+            stream.write(b'a deliverable, not the lock')
+        self.assertFalse(distinct[1].samefile(lock))
+        distinct[0].unlink()
+        self.review(saved)
+        result = ledger.update(path, saved, 0, 'verify independent names after creation and deletion')
+        self.assertEqual(result['delivery'], 'PASS')
+        self.assertEqual(result['file_coverage']['declared_file_count'], 2)
+        entries = ledger.read_json(path)['reviews'][-1]['freshness']['files']
+        self.assertEqual([(entry['path'], entry['type']) for entry in entries],
+                         [(names[0], 'missing'), (names[1], 'regular')])
+
+    @unittest.skipUnless(sys.platform == 'win32', 'native Windows missing-path aliases')
+    def test_windows_absent_case_aliases_reserve_store_names_before_creation(self):
+        (self.root / 'CaseProbe').touch()
+        if not (self.root / 'caseprobe').exists():
+            self.skipTest('fixture default lookup is case-sensitive')
+
+        lock = self.path.with_suffix('.json.lock')
+        message = 'ledger and lock cannot be delivered files'
+        for filename in ('LEDGER.JSON', 'LEDGER.JSON.LOCK', 'ledger.json.'):
+            with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, message):
+                ledger.initialize(self.path, {**self.initial(), 'delivery_files': [filename]})
+            self.assertFalse(self.path.exists())
+            self.assertFalse(lock.exists())
+
+        candidate = self.start()
+        lock.unlink()
+        candidate['delivery_files'] = ['LEDGER.JSON.LOCK']
+        with self.assertRaisesRegex(ValueError, message):
+            ledger.update(self.path, candidate, 0, 'reject case alias of missing lock')
+        self.assertFalse(lock.exists())
+
+    @unittest.skipUnless(sys.platform == 'win32', 'native Windows hard links')
+    def test_windows_store_hardlinks_hold_legacy_and_reject_init_update(self):
+        def link(source, alias):
+            try:
+                os.link(source, alias)
+            except OSError as error:
+                self.skipTest(f'fixture cannot create a hard link: {error}')
+            self.assertTrue(source.samefile(alias))
+
+        lock = self.path.with_suffix('.json.lock')
+        alias = self.root / 'store-link.txt'
+        message = 'ledger and lock cannot be delivered files'
+        lock.touch()
+        link(lock, alias)
+        with self.assertRaisesRegex(ValueError, message):
+            ledger.initialize(self.path, {**self.initial(), 'delivery_files': [alias.name]})
+        self.assertEqual(alias.read_bytes(), b'')  # Never initialized the lock through its other name.
+        self.assertFalse(self.path.exists())
+        alias.unlink()
+        self.start()
+
+        valid_target = self.root / 'report.txt'
+        valid_alias = self.root / 'report-link.txt'
+        valid_target.write_bytes(b'deliverable')
+        link(valid_target, valid_alias)
+        for store in (self.path, lock):
+            with self.subTest(store=store.name):
+                link(store, alias)
+                before = self.path.read_bytes()
+                saved = ledger.read_json(self.path)
+                legacy = {**saved, 'delivery_files': [alias.name]}
+                with self.assertRaisesRegex(ValueError, message):
+                    ledger.update(self.path, legacy, saved['revision'], 'reject hard link')
+                self.assertEqual(self.path.read_bytes(), before)
+
+                self.path.write_text(json.dumps(legacy), encoding='utf-8')
+                checked = ledger.readiness(ledger.read_json(self.path), self.path)
+                self.assertTrue(checked['valid'])
+                self.assertEqual(checked['delivery'], 'HOLD')
+                self.assertEqual(checked['file_coverage']['status'], 'UNAVAILABLE')
+                self.assertTrue(any(message in item for item in checked['blockers']))
+
+                repaired = {**legacy, 'delivery_files': [valid_target.name, valid_alias.name]}
+                self.review(repaired)
+                result = ledger.update(self.path, repaired, saved['revision'], 'repair legacy declaration')
+                self.assertEqual(result['delivery'], 'PASS')
+                self.assertEqual(result['file_coverage']['declared_file_count'], 1)
+                after = ledger.read_json(self.path)
+                self.assertEqual(after['audit'][:-1], saved['audit'])
+                self.assertEqual([row['path'] for row in after['reviews'][-1]['freshness']['files']],
+                                 sorted([valid_target.name, valid_alias.name]))
+                alias.unlink()
 
     def test_metadata_binding_requires_reverification_of_older_byte_only_review(self):
         state, _ = self.declared_review(status='DONE')
@@ -2059,13 +2387,17 @@ class LedgerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     ledger.initialize(path, {**self.initial(), **declarations})
                 self.assertFalse(path.exists())
+                lock = path.with_suffix('.json.lock')
+                self.assertFalse(lock.exists())
 
                 ledger.initialize(path, self.initial())
+                lock.unlink()
                 before = path.read_bytes()
                 legacy = {**ledger.read_json(path), **declarations}
                 with self.assertRaisesRegex(ValueError, message):
                     ledger.update(path, legacy, 0, 'reject invalid declarations without reviews')
                 self.assertEqual(path.read_bytes(), before)
+                self.assertFalse(lock.exists())
 
                 path.write_text(json.dumps(legacy), encoding='utf-8')
                 checked = subprocess.run([sys.executable, str(HELPER), 'check', '--ledger', str(path)],

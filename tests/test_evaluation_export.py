@@ -79,6 +79,101 @@ class ExportTests(unittest.TestCase):
                          {'error': f'export destination already exists: {output}'})
         self.assertEqual(input_file.read_bytes(), original)
 
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows')
+    def test_cli_cleanup_failure_preserves_export_publication_outcome(self):
+        script = self.root / 'scripts/export_evaluation_inputs.py'
+        shutil.copy2(exporter.__file__, script)
+        shutil.copy2(runtime_resources.__file__, script.with_name('runtime_resources.py'))
+        launcher = textwrap.dedent("""
+            import os, runpy, sys
+            from pathlib import Path
+
+            rename, rmdir = Path.rename, os.rmdir
+            phase = sys.argv.pop(1)
+            stderr_mode = sys.argv.pop(1)
+            if stderr_mode == 'missing':
+                sys.stderr = None
+            elif stderr_mode == 'closed':
+                sys.stderr.close()
+            elif stderr_mode == 'rejecting':
+                class RejectingStderr:
+                    def write(self, text):
+                        raise RuntimeError('injected custom stderr failure')
+                    def flush(self):
+                        pass
+                sys.stderr = RejectingStderr()
+
+            def publish(staging, destination):
+                if phase == 'before':
+                    raise OSError('injected publication failure')
+                if phase == 'compete':
+                    destination.mkdir()
+                    (destination / 'keep').write_bytes(b'competitor')
+                    try:
+                        rename(staging, destination)
+                    except FileExistsError as error:
+                        raise FileExistsError('injected publication collision') from error
+                    raise AssertionError('rename overwrote the competitor')
+                return rename(staging, destination)
+
+            def fail_cleanup(path, *args, **kwargs):
+                if Path(path).name.startswith('.coding-team-eval-'):
+                    raise OSError('injected cleanup failure')
+                return rmdir(path, *args, **kwargs)
+
+            Path.rename, os.rmdir = publish, fail_cleanup
+            sys.argv = sys.argv[1:]
+            runpy.run_path(sys.argv[0], run_name='__main__')
+        """)
+        env = {**os.environ, 'PYTHONUTF8': '0', 'PYTHONIOENCODING': 'cp1252', 'PYTHONUNBUFFERED': ''}
+        cases = [(phase, 'captured') for phase in ('before', 'compete', 'after')]
+        other_modes = ('broken_pipe', 'closed', 'missing', 'rejecting', 'unbuffered')
+        cases.extend((phase, mode) for mode in other_modes
+                     for phase in ('before', 'after'))
+        for phase, mode in cases:
+            with self.subTest(phase=phase, stderr=mode):
+                directory = self.output.parent.resolve() / f'{phase}-{mode}-ti\u1ebfng'
+                directory.mkdir()
+                output = directory / self.output.name
+                command = [sys.executable, '-B', '-c', launcher, phase, mode, str(script),
+                           '--cases', str(self.fixture), '--output', str(output)]
+                if mode == 'broken_pipe':
+                    # Close the reader before the child can write any warning.
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    try:
+                        result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=writer,
+                                                timeout=30)
+                    finally:
+                        os.close(writer)
+                else:
+                    launch_env = {**env, 'PYTHONUNBUFFERED': '1'} if mode == 'unbuffered' else env
+                    result = subprocess.run(command, env=launch_env, capture_output=True, timeout=30)
+                stdout = result.stdout.decode('utf-8')
+                stderr = (result.stderr or b'').decode('utf-8')
+                self.assertEqual(result.returncode, 0 if phase == 'after' else 2, stdout + stderr)
+                residue, = directory.glob('.coding-team-eval-*')
+                if mode in ('captured', 'unbuffered'):
+                    self.assertIn(str(residue), stderr)
+                    self.assertIn('injected cleanup failure', stderr)
+                else:
+                    self.assertFalse(stderr)
+                self.assertEqual(list(residue.iterdir()), [])
+
+                if phase == 'after':
+                    self.assertEqual(stdout.splitlines(), [str(output)])
+                    self.assertEqual((output / 'skill/SKILL.md').read_bytes(), b'SKILL.md\r\n')
+                    self.assertEqual(json.loads((output / 'inputs/01.json').read_text(encoding='utf-8')),
+                                     {'instructions': 'decide', 'case': {'id': 'a', 'input': 'request'}})
+                else:
+                    error = 'collision' if phase == 'compete' else 'failure'
+                    self.assertEqual(json.loads(stdout), {'error': f'injected publication {error}'})
+                    if phase == 'compete':
+                        self.assertEqual({path.name for path in output.iterdir()}, {'keep'})
+                        self.assertEqual((output / 'keep').read_bytes(), b'competitor')
+                    else:
+                        self.assertFalse(os.path.lexists(output))
+
     def test_default_destination_remains_a_temporary_export(self):
         with mock.patch.object(exporter.tempfile, 'tempdir', str(self.root.parent)):
             out = exporter.export_inputs(self.root, self.fixture)

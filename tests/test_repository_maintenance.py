@@ -1,5 +1,6 @@
-"""Replay the frozen repository pilot; this never dispatches model workers."""
+"""Score the repository pilot; this never dispatches model workers."""
 import ast
+import errno
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
@@ -17,26 +18,44 @@ from unittest import mock
 PILOT = Path(__file__).resolve().parents[1] / 'benchmarks/repository-maintenance'
 
 
-def score_with_published_ids(changes=''):
-    # Generate inert bodies under the IDs from the fixture, not from the scorer's inventory.
-    published = ast.parse((PILOT / 'acceptance.py').read_text(encoding='utf-8'))
-    source = ['import unittest']
-    for group in published.body:
-        if isinstance(group, ast.ClassDef):
-            source.append(f'class {group.name}(unittest.TestCase):')
-            for method in group.body:
-                if isinstance(method, ast.FunctionDef) and method.name.startswith('test_'):
+def score_with_published_ids(changes='', *, live_changes='', frozen_replay=False):
+    # Keep IDs from the fixture, not the scorer. Stub only the OS operation behind
+    # symlink_to so the score subprocess exercises the real live/frozen setup.
+    frozen = (PILOT / 'acceptance.py').read_text(encoding='utf-8')
+    source = ['import unittest', 'from unittest import mock', 'symlink_error = None']
+    for group in ast.parse(frozen).body:
+        if not isinstance(group, ast.ClassDef):
+            continue
+        source.append(f'class {group.name}(unittest.TestCase):')
+        for method in group.body:
+            if not isinstance(method, ast.FunctionDef):
+                continue
+            if group.name == 'SafeExport' and method.name == 'link':
+                source.append('    ' + ast.get_source_segment(frozen, method))
+            elif method.name.startswith('test_'):
+                if group.name == 'SafeExport' and method.name != 'test_normal_export_omits_oracle':
+                    source.extend([
+                        f'    def {method.name}(self):',
+                        '        path = mock.Mock()',
+                        '        path.symlink_to.side_effect = symlink_error',
+                        '        self.link(path, "target")',
+                        '        path.symlink_to.assert_called_once_with("target", target_is_directory=False)',
+                    ])
+                else:
                     source.append(f'    def {method.name}(self): pass')
 
-    # Replay against a disposable synthetic suite, through the public CLI.
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         runner = root / 'score.py'
         runner.write_bytes((PILOT / 'score.py').read_bytes())
         (root / 'acceptance.py').write_text('\n'.join(source) + '\n' + dedent(changes),
                                            encoding='utf-8')
-        run = subprocess.run([sys.executable, '-B', str(runner), '--workspace', str(root)],
-                             capture_output=True, timeout=30)
+        live = (PILOT / 'acceptance-live.py').read_text(encoding='utf-8')
+        (root / 'acceptance-live.py').write_text(live + '\n' + dedent(live_changes), encoding='utf-8')
+        command = [sys.executable, '-B', str(runner), '--workspace', str(root)]
+        if frozen_replay:
+            command.append('--frozen-replay')
+        run = subprocess.run(command, capture_output=True, timeout=30)
         return run.returncode, json.loads(run.stdout)
 
 
@@ -50,7 +69,7 @@ class RepositoryMaintenanceTests(unittest.TestCase):
             child = ("import os; "
                      "os.write(1, 'maintenance child stdout: \\u1ec7\\n'.encode()); "
                      "os.write(2, 'maintenance child stderr: \\u1ec7\\n'.encode())")
-            (root / 'acceptance.py').write_text(
+            (root / 'acceptance-live.py').write_text(
                 "import os, subprocess, sys, unittest\n"
                 "print('maintenance fixture import log: \u00c1')\n"
                 "os.write(1, 'maintenance native stdout: \\u1ec7\\n'.encode())\n"
@@ -106,36 +125,66 @@ class RepositoryMaintenanceTests(unittest.TestCase):
         self.assertIsNot(run.call_args.kwargs['stdout'], run.call_args.kwargs['stderr'])
         self.assertEqual(stderr.getvalue(), '')
 
-    def test_all_frozen_ids_must_succeed_for_acceptance(self):
-        permission_error = 'symlink unavailable: [WinError 1314] A required privilege is not held by the client'
-        denied_links = {
-            'test_broken_link_rejected': r'C:\fixture\skill\scripts\broken',
-            'test_in_root_link_also_rejected': r'C:\fixture\skill\scripts\copy',
-            'test_linked_directory_rejected': r'C:\fixture\skill\references',
-            'test_linked_entry_rejected_before_destination': r'C:\fixture\skill\SKILL.md',
-            'test_nested_outside_link_rejected': r'C:\fixture\skill\scripts\secret.json',
-        }
-        for symlinks_available in (True, False):
-            with self.subTest(symlinks_available=symlinks_available):
-                skip_details = {} if symlinks_available else {
-                    method: f'{permission_error}: {link!r}' for method, link in denied_links.items()
-                }
-                changes = '\n'.join(
-                    f'SafeExport.{method} = unittest.skip({detail!r})(SafeExport.{method})'
-                    for method, detail in skip_details.items()
-                )
-                code, result = score_with_published_ids(changes)
+    def test_all_frozen_ids_succeed_when_symlinks_work(self):
+        code, result = score_with_published_ids()
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result['tests_run'], 15)
+        self.assertIs(result['passed_available_checks'], True)
+        self.assertIs(result['accepted'], True)
+        self.assertEqual(result['skipped'], 0)
+        self.assertEqual(result['coverage_limits'], [])
+        self.assertEqual(result['missing_successful_ids'], [])
+
+    @unittest.skipUnless(os.name == 'nt', 'tests WinError behavior')
+    def test_windows_privilege_and_unsupported_operation_limit_coverage(self):
+        for winerror in (1314, 50):
+            with self.subTest(winerror=winerror):
+                code, result = score_with_published_ids(
+                    f'symlink_error = OSError(0, "fixture message", "fixture link", {winerror})')
                 self.assertEqual(code, 0, result)
                 self.assertEqual(result['tests_run'], 15)
+                self.assertEqual(result['skipped'], 5)
                 self.assertIs(result['passed_available_checks'], True)
-                self.assertIs(result['accepted'], symlinks_available)
-                self.assertEqual(result['skipped'], 0 if symlinks_available else 5)
-                self.assertEqual(result['coverage_limits'], [
-                    skip_details[method] for method in sorted(skip_details)
-                ])
-                self.assertEqual(result['missing_successful_ids'], [
-                    f'maintenance_acceptance.SafeExport.{method}' for method in sorted(skip_details)
-                ])
+                self.assertIs(result['accepted'], False)
+                self.assertEqual(result['failures'], [])
+                self.assertEqual(len(result['missing_successful_ids']), 5)
+                self.assertEqual(len(result['coverage_limits']), 5)
+                for detail in result['coverage_limits']:
+                    self.assertIn(f'[WinError {winerror}]', detail)
+
+    def test_symlink_io_errors_fail_instead_of_limiting_coverage(self):
+        for err, winerror in ((errno.EINVAL, None), (0, 87), (errno.EACCES, None),
+                              (0, 5), (errno.ENOSPC, None), (0, 112)):
+            with self.subTest(errno=err, winerror=winerror):
+                code, result = score_with_published_ids(
+                    f'symlink_error = OSError({err}, "fixture I/O failure", "fixture link", {winerror!r})')
+                self.assertEqual(code, 1, result)
+                self.assertEqual(result['tests_run'], 15)
+                self.assertEqual(result['skipped'], 0)
+                self.assertIs(result['passed_available_checks'], False)
+                self.assertIs(result['accepted'], False)
+                self.assertEqual(result['coverage_limits'], [])
+                self.assertEqual(len(result['failures']), 5)
+                for failure in result['failures']:
+                    self.assertIn('fixture I/O failure', failure['detail'])
+
+    @unittest.skipUnless(os.name == 'nt', 'tests WinError behavior')
+    def test_frozen_replay_is_explicit_and_preserves_historical_privilege_skips(self):
+        code, result = score_with_published_ids(
+            'symlink_error = OSError(0, "fixture privilege error", "fixture link", 1314)',
+            frozen_replay=True)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result['tests_run'], 15)
+        self.assertEqual(result['skipped'], 5)
+        self.assertTrue(result['passed_available_checks'])
+        self.assertFalse(result['accepted'])
+        code, result = score_with_published_ids(
+            f'symlink_error = OSError({errno.EINVAL}, "fixture invalid argument")',
+            frozen_replay=True)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result['skipped'], 5)  # Frozen fixture still skips all OSErrors.
+        self.assertEqual(result['coverage_limits'], [])
+        self.assertEqual(len(result['failures']), 5)
 
     def test_fourteen_published_passes_and_one_expected_failure_are_rejected(self):
         code, result = score_with_published_ids('''
@@ -159,7 +208,8 @@ class RepositoryMaintenanceTests(unittest.TestCase):
     def test_wrong_and_duplicate_ids_are_rejected_even_at_frozen_count(self):
         for replacement, duplicate in (('test_not_published', False), ('test_broken_link_rejected', True)):
             with self.subTest(duplicate=duplicate):
-                code, result = score_with_published_ids(f'''
+                code, result = score_with_published_ids(live_changes=f'''
+                    import unittest
                     SafeExport.test_not_published = lambda self: None
 
                     def load_tests(loader, suite, pattern):
@@ -196,20 +246,36 @@ class RepositoryMaintenanceTests(unittest.TestCase):
             'maintenance_acceptance.SafeExport.test_normal_export_omits_oracle',
         ])
 
-    def test_unavailable_windows_symlink_is_a_coverage_limit_only_for_symlink_ids(self):
+    def test_fabricated_symlink_skip_reason_is_rejected_even_for_a_symlink_id(self):
         reason = 'symlink unavailable: [WinError 1314] A required privilege is not held by the client'
-        for method, available in (('test_broken_link_rejected', True), ('test_normal_export_omits_oracle', False)):
-            with self.subTest(method=method):
-                code, result = score_with_published_ids(f'''
-                    SafeExport.{method} = unittest.skip({reason!r})(SafeExport.{method})
-                    ''')
-                self.assertEqual(code, 0 if available else 1, result)
-                self.assertEqual(result['tests_run'], 15)
-                self.assertEqual(result['skipped'], 1)
-                self.assertEqual(result['coverage_limits'], [reason])
-                self.assertEqual(result['passed_available_checks'], available)
-                self.assertFalse(result['accepted'])
-                self.assertEqual(result['missing_successful_ids'], [f'maintenance_acceptance.SafeExport.{method}'])
+        code, result = score_with_published_ids(f'''
+            SafeExport.test_broken_link_rejected = unittest.skip({reason!r})(SafeExport.test_broken_link_rejected)
+            ''')
+        test_id = 'maintenance_acceptance.SafeExport.test_broken_link_rejected'
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result['tests_run'], 15)
+        self.assertEqual(result['skipped'], 1)
+        self.assertEqual(result['coverage_limits'], [])
+        self.assertFalse(result['passed_available_checks'])
+        self.assertFalse(result['accepted'])
+        self.assertEqual(result['missing_successful_ids'], [test_id])
+        self.assertEqual(result['failures'], [{'test': test_id, 'detail': f'unexpected skip: {reason}'}])
+
+    @unittest.skipUnless(os.name == 'nt', 'tests WinError behavior')
+    def test_confirmed_symlink_error_can_only_waive_the_exact_symlink_test_ids(self):
+        code, result = score_with_published_ids('''
+            symlink_error = OSError(0, "fixture message", "fixture link", 1314)
+            SafeExport.test_normal_export_omits_oracle = SafeExport.test_broken_link_rejected
+            ''')
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result['tests_run'], 15)
+        self.assertEqual(result['skipped'], 6)
+        self.assertEqual(len(result['coverage_limits']), 5)
+        self.assertFalse(result['passed_available_checks'])
+        self.assertFalse(result['accepted'])
+        self.assertEqual(len(result['failures']), 1)
+        self.assertEqual(result['failures'][0]['test'], 'maintenance_acceptance.SafeExport.test_normal_export_omits_oracle')
+        self.assertIn('unexpected skip:', result['failures'][0]['detail'])
 
     def test_unmodified_repository_baseline_is_rejected(self):
         code, result = self.score(PILOT / 'baseline')
