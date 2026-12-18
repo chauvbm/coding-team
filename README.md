@@ -53,6 +53,10 @@ On Codex the commands also accept the `$coding-team` prefix. The installed metad
 
 On Windows, open your project in Codex and send `/coding-team agy on` in the Leader chat with the official `agy` CLI installed and authenticated. This opt-in is OFF by default and belongs to that chat and workspace. When useful, the Leader checks the available models and quota, chooses a model, starts a headless turn in the workspace, and reviews the result. A follow-up can resume the exact CLI conversation. Use `/coding-team agy off` to stop new turns and `/coding-team status` to inspect your settings. [CLI worker guide](references/cli-workers.md)
 
+#### Dot worker
+
+In a Windows Codex Leader chat, send `/coding-team dot on` to enable Dot for that chat and workspace. Dot only coordinates. Its internal workers can carry out batches of up to six independent coding, testing, or review assignments. Coding Team uses the official Codex CLI's `/dot` interface through `uv`. The Leader checks the results against the assigned files and verifies changes before releasing the workspace. Use `/coding-team dot off` to stop new Dot batches. [Dot worker guide](references/cli-workers.md#dot-worker)
+
 ### Antigravity
 
 Installs the skill in `config/skills/coding-team` and role agents in `config/agents` under `~/.gemini`.
@@ -111,8 +115,12 @@ Send these commands in a chat where the app makes Coding Team available. The Lea
 | `/coding-team help` | List the commands |
 | `/coding-team agy on` | Allow this Codex chat to use Agy in the current worktree |
 | `/coding-team agy off` | Stop new Agy turns for this chat and worktree |
+| `/coding-team dot on` | Allow this Codex chat to use Dot in the current worktree |
+| `/coding-team dot off` | Stop new Dot batches for this chat and worktree |
+| `/coding-team all on` | Enable Agy and Dot together for this chat and worktree |
+| `/coding-team all off` | Disable Agy and Dot together for this chat and worktree |
 
-Agy starts OFF for each chat and worktree. The Leader checks that the current runtime provides a chat ID before handling an Agy change.
+Both workers start OFF for each chat and worktree. The controls use the actual Codex chat ID and canonical workspace path on Windows. The `all` commands update both settings atomically. Turning workers off stops new assignments. The Leader can still reconcile work already started.
 
 Then ask, for example:
 

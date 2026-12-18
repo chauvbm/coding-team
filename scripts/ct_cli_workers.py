@@ -15,14 +15,15 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 
 import ct_roles
 import ct_storage
 from ct_cli_process import job_is_stopped, new_job_identity, start as process_start
-from ct_platform import chat_id_from_env, target_paths
+from ct_platform import chat_id_from_env, resolve_config_root, target_paths
 from ct_cli_worker_state import StateError, Store
 
-PROVIDERS = ('agy', 'claude', 'codex')
+PROVIDERS = ('agy', 'claude', 'codex', 'dot')
 COMMAND_PREFIXES = ('/coding-team', '$coding-team')
 _IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', re.ASCII)
 _MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}', re.ASCII)
@@ -68,6 +69,11 @@ def adapter_for(leader, provider):
         raise CliWorkerError('UNKNOWN_PROVIDER')
     if leader == provider:
         raise CliWorkerError('SELF_PAIR_UNSUPPORTED')
+    if (leader, provider) == ('codex', 'dot'):
+        if sys.platform != 'win32':
+            raise CliWorkerError('PAIR_UNSUPPORTED')
+        import ct_dot_worker
+        return ct_dot_worker
     if (leader, provider) != ('codex', 'agy'):
         raise CliWorkerError('PAIR_UNSUPPORTED')
     import ct_agy_cli
@@ -78,15 +84,19 @@ def parse_command(text):
     if not isinstance(text, str) or '\n' in text.strip() or '\r' in text.strip():
         return None
     words = text.strip().lower().split()
-    if len(words) == 3 and words[0] in COMMAND_PREFIXES and words[1] in PROVIDERS and words[2] in ('on', 'off'):
+    if (len(words) == 3 and words[0] in COMMAND_PREFIXES
+            and words[1] in (*PROVIDERS, 'all') and words[2] in ('on', 'off')):
         return words[1], words[2]
     return None
 
 
 def help_lines():
     return ['/coding-team agy on|off - allow or disable Agy CLI in this chat/workspace (default OFF)',
-            'Supported external pair on Windows: Codex Leader -> Agy CLI.',
-            'Leader: external inspect agy, choose a current model, external run agy, verify workspace diff, external ack agy.']
+            '/coding-team dot on|off - allow or disable Dot via the Codex CLI on Windows (default OFF)',
+            '/coding-team all on|off - allow or disable all supported CLI workers in this chat/workspace',
+            'Agy: external inspect agy, choose a current model, external run agy, verify the workspace diff, external ack agy.',
+            'Dot: external inspect dot, external run dot, external reconcile dot if delivery is uncertain, '
+            'verify the workspace diff, external ack dot. Use uv run --script for Dot run and reconcile.']
 
 
 def current_workspace():
@@ -138,43 +148,75 @@ def _workspace_key(path):
     return os.path.normcase(str(path.resolve())).replace('\\', '/')
 
 
+def _dot_environment(cfg, env, home, workspace):
+    root = resolve_config_root(cfg, env, Path(home))
+    if not root.is_absolute():
+        raise CliWorkerError('DOT_ABSOLUTE_CODEX_HOME_REQUIRED')
+    ct_storage.reject_links(root, Path(root.anchor))
+    root = root.resolve()
+    if root.is_relative_to(workspace):
+        raise CliWorkerError('DOT_CODEX_HOME_INSIDE_WORKSPACE')
+    return dict(env, CODEX_HOME=str(root))
+
+
 def _context(cfg, env, home, provider):
     adapter = adapter_for(cfg['platform'], provider)
     trusted = chat_id_from_env(cfg, env)
     if trusted is None or len(trusted) > 256 or any(ord(char) < 32 for char in trusted):
         raise CliWorkerError('TRUSTED_CHAT_REQUIRED')
+    workspace = current_workspace()
+    if provider == 'dot':
+        env = _dot_environment(cfg, env, home, workspace)
     # Preserve the installed lock name and SQLite location used by older workers.
     lock_base = target_paths(cfg, 'user', env, home, None)['state_file'].absolute()
     ct_storage.reject_links(lock_base.with_name(lock_base.name + '.lock'), Path(lock_base.anchor))
-    workspace = current_workspace()
     owner = (cfg['platform'], trusted, _workspace_key(workspace), provider)
     return adapter, lock_base, workspace, owner, Store(lock_base)
+
+
+def _codex_providers():
+    return ('agy', 'dot') if sys.platform == 'win32' else ('agy',)
 
 
 @_boundary
 def control(cfg, env, home, provider, action):
     if action not in ('on', 'off'):
         raise CliWorkerError('INVALID_ACTION')
-    _, lock_base, workspace, owner, store = _context(cfg, env, home, provider)
+    providers = _codex_providers() if provider == 'all' else (provider,)
+    _, lock_base, workspace, owner, store = _context(cfg, env, home, providers[-1])
     with ct_storage.locked(lock_base):
         with store.transaction() as connection:
-            result = store.set_activation(connection, owner, action == 'on')
-    return dict(result, provider=provider, workspace=str(workspace), platform=owner[0], chat_id=owner[1])
+            activations = {name: store.set_activation(connection, (*owner[:3], name), action == 'on')
+                           for name in providers}
+    context = {'workspace': str(workspace), 'platform': owner[0], 'chat_id': owner[1]}
+    if provider == 'all':
+        return dict(context, external_workers=activations)
+    return dict(context, **activations[provider], provider=provider)
 
 
 @_boundary
 def status(cfg, env, home):
-    adapter, _, workspace, owner, store = _context(cfg, env, home, 'agy')
+    agy, _, workspace, owner, store = _context(cfg, env, home, 'agy')
+    providers = _codex_providers()
+    results = {}
     with store.transaction(create=False) as connection:
-        result = dict(store.activation(connection, owner), active_runs=store.active_count(connection, owner),
-                      workspace_busy=store.workspace_busy(connection, owner[2]),
-                      supported=True, workspace=str(workspace))
-    try:
-        adapter.find_executable(workspace, env, home)
-        result['executable_found'] = True
-    except Exception:
-        result['executable_found'] = False
-    return {'agy': result}
+        workspace_busy = store.workspace_busy(connection, owner[2])
+        for provider in providers:
+            worker_owner = (*owner[:3], provider)
+            results[provider] = dict(store.activation(connection, worker_owner),
+                                     active_runs=store.active_count(connection, worker_owner),
+                                     workspace_busy=workspace_busy, supported=True, workspace=str(workspace))
+            if provider == 'dot':
+                results[provider]['room_busy'] = store.provider_busy(connection, provider)
+                results[provider]['pending_runs'] = store.active_runs(connection, worker_owner)
+    for provider, result in results.items():
+        adapter = agy if provider == 'agy' else adapter_for(owner[0], provider)
+        try:
+            adapter.find_executable(workspace, env, home)
+            result['executable_found'] = True
+        except Exception:
+            result['executable_found'] = False
+    return results
 
 
 def _identifier(value):
@@ -503,6 +545,10 @@ def _ack(store, workspace, owner, payload):
 @_boundary
 def execute(cfg, env, home, provider, operation, payload, source_root):
     adapter, lock_base, workspace, owner, store = _context(cfg, env, home, provider)
+    if provider == 'dot':
+        return adapter.execute(operation, payload, workspace=workspace, owner=owner, store=store,
+                               lock_base=lock_base, env=_dot_environment(cfg, env, home, workspace),
+                               home=home, source_root=source_root)
     if operation == 'ack':
         return _ack(store, workspace, owner, payload)
     if operation == 'run':

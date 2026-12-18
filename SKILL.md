@@ -62,6 +62,8 @@ Consider Agy alongside native workers for demanding work such as architecture an
 
 The Leader or a native worker runs terminal and browser checks. A native subagent can take the work when Agy is unsuitable or unavailable and the worktree is free. Verify scope and reconcile the result before reusing the worktree. [External CLI workers](references/cli-workers.md)
 
+Consider an enabled [Dot worker](references/cli-workers.md#dot-worker) for one to six bounded, independent assignments, including code changes and reviews. Give each item a role and an exact read/write scope. Check the current chat's setting and runtime eligibility before dispatch. The Leader verifies each result and the actual workspace changes before acknowledgment. Dot's file restrictions and coordination rules are ADVISORY. Task names and model metadata supply no approval for a gate.
+
 | Role | Purpose | Ledger role |
 | --- | --- | --- |
 | `ct-architect` | Read-only design, interfaces, file-ownership matrix | Architect |
@@ -73,7 +75,7 @@ The Leader or a native worker runs terminal and browser checks. A native subagen
 
 Before dispatch, read [agent contracts](references/agent-contracts.md), [model routing](references/model-routing.md) and [numeric defaults](references/governance-defaults.json). Tiers: default tiers come from the installed `platforms/<platform>.json`; Leader may raise or lower them. Guarantees: report ENFORCED/ADVISORY honestly; never present ADVISORY as a guarantee.
 
-**No nested delegation.** Workers never dispatch, spawn or define agents, including through a shell. Use `max_subagents` for native runtime capacity, excluding Leader. Select external turns from independent work, authorized workspace capacity and provider availability. Give each file one writer, keep first reviews independent and route findings through Leader.
+**No nested delegation.** Workers never dispatch, spawn or define agents, including through a shell. The designated Dot coordinator is the sole exception and dispatches one layer of internal Dot workers. Dot must only coordinate. Each internal worker performs only its own item and returns its result to Dot. Use `max_subagents` for native runtime capacity, excluding Leader. Select external turns from independent work, authorized workspace capacity and provider availability. Give each file one writer, keep first reviews independent and route findings through Leader.
 
 ## Gates and disagreement
 

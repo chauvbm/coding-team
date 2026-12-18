@@ -7,10 +7,17 @@ import re
 from pathlib import Path
 import subprocess
 import stat
+import sys
 import tempfile
 import zipfile
 
-ROOT = Path(__file__).resolve().parents[1]
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from ct_runtime_resources import includes_resource  # noqa: E402
+
+ROOT = SCRIPT_DIR.parent
 TEXT = {'.py', '.md', '.json', '.yaml', '.yml', '.txt'}
 PLATFORM_NAME = re.compile(r'^[a-z0-9][a-z0-9-]*$')
 EXCLUDED = {'__pycache__', '.git', 'backups', 'tests', 'benchmarks', 'evaluations', 'graphify-out', 'vendor'}
@@ -55,6 +62,8 @@ def resources(source_root, platform=None):
                 rel = entry.relative_to(root)
                 if keep_platform is not None and rel.parts[0] == 'platforms' and rel != keep_platform:
                     continue
+                if not includes_resource(platform, rel.as_posix()):
+                    continue
                 if not EXCLUDED.intersection(rel.parts) and entry.suffix not in ('.pyc', '.pyo'):
                     selected.append(entry)
             else:
@@ -76,7 +85,7 @@ def source_revision(root):
 
 
 def build_package(source_root=ROOT, output=None, platform=None):
-    """Package runtime resources; with ``platform``, keep only platforms/<platform>.json."""
+    """Package runtime resources for all platforms or one specified platform."""
     root, files = resources(source_root, platform)  # Complete preflight before allocating output.
     payloads = {}
     for path in files:
@@ -125,7 +134,7 @@ def build_package(source_root=ROOT, output=None, platform=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path)
-    parser.add_argument('--platform', help='keep only platforms/PLATFORM.json (default: all platforms)')
+    parser.add_argument('--platform', help='limit platform-specific files (default: all platforms)')
     args = parser.parse_args()
     try:
         print(build_package(output=args.output, platform=args.platform))

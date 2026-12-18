@@ -1,16 +1,20 @@
 # External CLI workers
 
-The supported pair is **Codex Leader → Antigravity CLI (`agy`) on Windows**. Coding Team runs the installed official executable using its current sign-in and permissions. Each turn launches from the workspace selected by the Leader and exits when the turn ends. The Leader owns the assignment, integration and verification. See [Antigravity headless mode](https://antigravity.google/docs/cli/headless/).
+On Windows, a Codex Leader can use two managed worker routes, Antigravity CLI (`agy`) and Dot (`dot`). Coding Team runs the installed official CLI using its current sign-in and permissions. The Leader owns the assignment, integration and verification.
 
 ## Activate in the Leader chat
 
-1. Open the project in Codex with Coding Team installed. The official `agy` CLI needs to be available and authenticated on the same machine.
-2. Send `/coding-team agy on` to give the Leader the option to use Agy. The preference defaults to OFF for each chat and worktree.
-3. Send `/coding-team agy off` to stop new starts for that chat and worktree. Existing turns can finish and be acknowledged. Use `/coding-team status` to inspect the setting and `/coding-team help` to list controls.
+1. Open the project in Codex with Coding Team installed. Use the prerequisites for [Agy](#agy-worker) or [Dot](#dot-worker).
+2. Send `/coding-team agy on` or `/coding-team dot on` to give the Leader the option to use that provider. Each setting defaults to OFF for the actual Codex chat and canonical workspace. Use `/coding-team all on` to opt into both in one operation.
+3. Send `/coding-team agy off` or `/coding-team dot off` to stop new starts for that provider, or `/coding-team all off` to stop both in one operation. Existing turns can finish and be acknowledged. Use `/coding-team status` to inspect settings and `/coding-team help` to list controls.
 
 The Leader runs the installed `command` entry for these controls using the current runtime chat identity. Only a direct user request authorizes an opt-in change. Turning a provider on gives the Leader a choice of executor for future assignments.
 
-## Select and dispatch
+## Agy worker
+
+The official `agy` CLI must be available and authenticated on the same machine. Its turns launch in the workspace selected by the Leader and the CLI exits when the turn ends. [Antigravity headless mode](https://antigravity.google/docs/cli/headless/)
+
+### Select and dispatch
 
 Use the installed `coding_team.py` with the workspace selected as the tool's working directory. The examples use `python` as shorthand for the interpreter needed by your installation.
 
@@ -35,7 +39,7 @@ Give writing roles explicit relative file paths. For `ct-test-engineer`, provide
 
 Agy turns use file tools for reading and editing. Give the worker the relevant files, documentation or excerpts, and any captured output it needs to reason from. The Leader or a native worker runs required terminal and browser checks. The job holds ownership until the actor checks the actual file changes and the runner confirms process quiescence.
 
-## Acknowledge and continue
+### Acknowledge and continue
 
 When the result requires acknowledgment, verify that the whole CLI process tree has stopped and compare the workspace against the baseline. Use `python <skill-dir>/scripts/coding_team.py external ack agy --platform codex` with JSON input such as `{"run_id":"config-review-1","evidence":"Runtime confirmed the process tree stopped. Observed no staged, unstaged or untracked changes against the baseline."}`. Use evidence from your actual verification. The same runtime chat, provider and workspace must own the turn. In case of uncertainty, preserve the held ownership and work on unaffected scopes.
 
@@ -44,3 +48,70 @@ If the runner stops before returning a result, use the original run ID and compa
 For a correction, send a new `run_id` and add `"resume_run_id": "<previous acknowledged run ID>"` to the next `run` request. Keep the same workspace, work item and role. The adapter uses the conversation ID recorded for that turn.
 
 For a prelaunch failure such as an unavailable CLI or exhausted quota, choose another eligible model or use a native subagent after confirming the workspace is free. In `/coding-team status`, `external_workers.agy.active_runs` counts this chat's turns and `workspace_busy` covers held turns in the same scope across chats. Treat `WORKSPACE_BUSY`, an unknown outcome or unavailable state as a hold until you can verify and reconcile the affected scope.
+
+## Dot worker
+
+Use Dot from an opted-in Windows Codex Leader chat with the selected Git workspace as the command's working directory. Dot's signed-in account needs access to its personal Dot room and the connected computer. Coding Team uses the official Codex CLI's `/dot` interface with automated terminal input. It requires no browser, `cli2api`, or manual terminal interaction.
+
+### Inspect and dispatch
+
+Run the inspection entry point with ordinary Python. It checks whether the official executable can be discovered without launching it. The automatic search uses the Codex app's bundled executable under `%LOCALAPPDATA%\OpenAI\Codex`. For a trusted official installation at a different path, set `CODING_TEAM_DOT_CODEX_EXE` to its absolute executable path. Keep a custom `CODEX_HOME` at an absolute path outside the assigned workspace. Discovery reports the executable and leaves account, room, computer permissions and model entitlements unverified. The run and reconcile commands use `uv` to load the actual script dependencies.
+
+```powershell
+python -B '<skill-dir>/scripts/coding_team.py' external inspect dot --platform codex
+uv run --script '<skill-dir>/scripts/coding_team.py' external run dot --platform codex
+```
+
+Supply one UTF-8 JSON object on standard input to `run`. Use a unique `run_id` for the batch and a unique `item_id` for each of one to six independent items. The run ID becomes the batch ID sent to Dot. Each item names a role variant, the assignment, and explicit repository-relative file allowlists. Include `test_paths` for a test engineer's assigned writes and `check_outputs` for approved outputs from a verification role, where applicable. Keep per-item output short enough for the terminal to show the complete response.
+
+```json
+{
+  "run_id": "config-work-1",
+  "items": [
+    {
+      "item_id": "config-review",
+      "variant": "ct-reviewer",
+      "prompt": "Review the default choices in config.json. Cite line numbers and report any behavior that differs from the contract.",
+      "read_paths": ["config.json"],
+      "write_paths": []
+    },
+    {
+      "item_id": "normalize-units",
+      "variant": "ct-developer",
+      "prompt": "Update src/units.py so normalize_units returns the original value for a blank unit. Leave edits unstaged and report the changes.",
+      "read_paths": ["src/units.py"],
+      "write_paths": ["src/units.py"]
+    }
+  ],
+  "timeout_seconds": 180
+}
+```
+
+Give each file one writer and avoid dependencies between items in the same batch. Leave Git changes unstaged before dispatch. Assign writes in a Git workspace with no pre-existing tracked or untracked edits. If the Codex CLI asks whether it can trust the workspace, the run stops before submitting to Dot. The file allowlists and role instructions are ADVISORY for Dot's connected-computer tools. While the batch holds the workspace, keep the Leader and other workers from writing to it. Coding Team reserves the workspace and serializes Dot batches in the current Codex profile until acknowledgment. Coordinate other Codex profiles or manual use of the same Dot room separately.
+
+The [Dot prompt](dot-batch-prompt.md) starts a fresh turn and instructs Dot to perform coordination only. Dot forwards each item to a fresh internal worker using model `gpt-6.2-sol` and reasoning effort `ultra`. Workers neither delegate nor post to the room. Dot starts workers in parallel when slots are available and queues other items for later waves. A later wave follows the same result rules. Dot retries a launch rejected for lack of slots only after the tool confirms that it did not start. If the tool may have accepted a launch, Dot tracks the existing attempt.
+
+### Verify, reconcile and acknowledge
+
+Dot sends exactly one final message. It starts with the matching `BEGIN_<request_id>` marker and ends with the matching `END_<request_id>` marker on its own line. The JSON envelope between the markers returns one result or error per item in input order, except for a whole-batch error. `room_observation` describes the visible terminal evidence. Check the actual work and findings before accepting any item.
+
+Every item includes `task_name` and `sub_agent`, which may be `null`. `task_name` is the exact nonblank name from the matched dispatch receipt. `sub_agent` records `model`, `reasoning_effort`, and `source`. Source `dot_report` represents both effective values reported by Dot's internal tool for the matched run. When either is unavailable, source `dot_dispatch_request` represents the pair actually submitted in the accepted launch. The effective settings remain unverified in that case. `execution_evidence` summarizes the task names Dot reported. The terminal has no independent trace that establishes worker identity or effective model settings. This metadata supplies no approval for a gate.
+
+If delivery or completion is uncertain, reconcile the original run through a read-only lookup of its existing response. Supply the original `run_id` and `items` in a UTF-8 JSON object on standard input. The normalized assignment must match the original digest. You may set `timeout_seconds` for the lookup. Reconciliation still works when Dot is OFF and sends no new batch.
+
+```powershell
+uv run --script '<skill-dir>/scripts/coding_team.py' external reconcile dot --platform codex
+```
+
+Acknowledge only after a terminal batch with no `task_state_unknown` items. Compare the actual Git status and diff against the recorded baseline, verify that every changed file is in the assigned scope, and perform the necessary tests or checks. Review generated artifacts separately if they are inside existing ignored directories. Supply the original `run_id` and your observed verification `evidence` in a UTF-8 JSON object on standard input. Acknowledgment returns a workspace fingerprint. Keep the reservation while the outcome is uncertain and use read-only reconciliation to check the original run.
+
+```powershell
+python -B '<skill-dir>/scripts/coding_team.py' external ack dot --platform codex
+```
+
+```json
+{
+  "run_id": "config-work-1",
+  "evidence": "Compared the workspace to the recorded baseline. Only src/units.py changed, the diff matches the assignment, and the unit tests passed."
+}
+```

@@ -48,9 +48,14 @@ class Store:
                     requested_model TEXT NOT NULL, conversation_id TEXT, metadata TEXT NOT NULL)''')
                 connection.execute('PRAGMA user_version=1')
             else:
-                if connection.execute('PRAGMA user_version').fetchone()[0] != 1:
-                    raise StateError('STATE_SCHEMA_UNSUPPORTED')
                 connection.execute('BEGIN')
+                version = connection.execute('PRAGMA user_version').fetchone()[0]
+                # A rolled-back initial write can leave an empty database file.
+                if version == 0 and not connection.execute('SELECT 1 FROM sqlite_schema LIMIT 1').fetchone():
+                    yield None
+                    return
+                if version != 1:
+                    raise StateError('STATE_SCHEMA_UNSUPPORTED')
             yield connection
             connection.commit()
         except BaseException:
@@ -78,6 +83,19 @@ class Store:
             return 0
         return connection.execute('''SELECT COUNT(*) FROM runs WHERE platform=? AND chat=?
             AND workspace=? AND provider=? AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED')''', owner).fetchone()[0]
+
+    def active_runs(self, connection, owner):
+        if connection is None:
+            return []
+        rows = connection.execute('''SELECT run_id, state FROM runs WHERE platform=? AND chat=?
+            AND workspace=? AND provider=? AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED') ORDER BY run_id''', owner)
+        return [dict(row) for row in rows]
+
+    def provider_busy(self, connection, provider):
+        if connection is None:
+            return False
+        return connection.execute('''SELECT 1 FROM runs WHERE provider=?
+            AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED') LIMIT 1''', (provider,)).fetchone() is not None
 
     def workspace_busy(self, connection, workspace):
         if connection is None:
@@ -109,6 +127,16 @@ class Store:
                            (payload['run_id'], *owner, payload['work_item_id'], payload['variant'],
                             'RUNNING', 0, payload['model'], None,
                             json.dumps(metadata, sort_keys=True)))
+
+    def mark_dot_submitting(self, connection, run_id):
+        row = self.run(connection, run_id)
+        if (row is None or row['provider'] != 'dot' or row['state'] != 'RUNNING'
+                or row['metadata'].get('submitted') is not False):
+            raise StateError('STATE_UNAVAILABLE')
+        metadata = row['metadata']
+        metadata['submitted'] = True
+        connection.execute('UPDATE runs SET metadata=? WHERE run_id=?',
+                           (json.dumps(metadata, sort_keys=True), run_id))
 
     def finish(self, connection, run_id, *, stopped, reason, conversation_id=None, not_started=False):
         row = self.run(connection, run_id)

@@ -1,3 +1,10 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "pywinpty==3.1.1; sys_platform == 'win32'",
+#     "pyte==0.8.2; sys_platform == 'win32'",
+# ]
+# ///
 """Unified coding-team CLI for installation, chat controls, orchestration and external workers.
 Every invocation prints exactly one JSON object.
 
@@ -341,8 +348,8 @@ def _parser():
         item.add_argument('--platform', choices=PLATFORMS)
 
     item = sub.add_parser('external')
-    item.add_argument('operation', choices=('inspect', 'run', 'ack'))
-    item.add_argument('provider', choices=('agy', 'claude', 'codex'))
+    item.add_argument('operation', choices=('inspect', 'run', 'reconcile', 'ack'))
+    item.add_argument('provider', choices=ct_cli_workers.PROVIDERS)
     item.add_argument('--platform', choices=PLATFORMS)
 
     item = sub.add_parser('doctor')
@@ -428,6 +435,8 @@ def _controls(args, env, home):
 
 def _external(args, env, home):
     cfg = _config(resolve_platform(args.platform, env))
+    if args.operation == 'reconcile' and args.provider != 'dot':
+        raise ct_cli_workers.CliWorkerError('INVALID_OPERATION')
     payload = {}
     if args.operation != 'inspect':
         limit = 256 * 1024
