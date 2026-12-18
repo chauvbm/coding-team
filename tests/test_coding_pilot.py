@@ -1,5 +1,6 @@
 """Replay pilot snapshots and verify that acceptance requires passing tests."""
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 import importlib.util
 import io
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import ModuleType
 import unittest
 from unittest import mock
 
@@ -33,6 +35,7 @@ class CodingPilotTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(result['tasks_passed'], 0)
         self.assertEqual(result['tests_run'], 36)
+        self.assertEqual(result['acceptance_mode'], 'frozen')
 
     def test_published_snapshots_pass_with_matching_hashes(self):
         import hashlib
@@ -46,6 +49,10 @@ class CodingPilotTests(unittest.TestCase):
                 self.assertEqual(code, 0, result)
                 self.assertEqual(result['tasks_passed'], 6)
                 self.assertEqual(result['tests_run'], 36)
+                self.assertEqual(result['acceptance_mode'], 'frozen')
+                self.assertEqual(result['missing_published_ids'], [])
+                self.assertEqual(result['missing_published_success_ids'], [])
+                self.assertEqual(result['unexpected_success_ids'], [])
 
     def test_skipped_acceptance_and_import_error_cannot_pass(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -61,6 +68,8 @@ class CodingPilotTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertFalse(result['accepted'])
             self.assertEqual(result['skipped'], 6)
+            self.assertEqual(result['tasks_passed'], 0)
+            self.assertEqual(result['acceptance_mode'], 'diagnostic')
             acceptance.write_text('raise RuntimeError("fixture failed import")', encoding='utf-8')
             code, result = self.run_score(PILOT / 'baseline', acceptance)
             self.assertEqual(code, 2)
@@ -99,6 +108,91 @@ class CodingPilotTests(unittest.TestCase):
                 self.assertEqual(len(result['failures']), 1)
                 self.assertEqual(result['failures'][0]['task'], case_name)
                 self.assertIn('fixture expected failure', result['failures'][0]['detail'])
+
+    def run_stubbed_worker(self, *, diagnostic=False, omit=None, skip=None, no_outcome=None):
+        scorer = self.load_score_module()
+        utilities = ModuleType('utilities')
+        for name in ('ExpiringCache', 'apply_transfers', 'deep_merge', 'paginate',
+                     'parse_csv_rows', 'topological_order'):
+            setattr(utilities, name, None)
+        load_suite = unittest.TestLoader().loadTestsFromModule
+
+        def success():
+            pass
+
+        def stop_without_outcome(test, result):
+            result.startTest(test)
+            result.stopTest(test)
+            return result
+
+        def synthetic_suite(module):
+            tests = []
+            for group in load_suite(module):
+                for case in group:
+                    if case.id() == omit:
+                        continue
+                    method = case.id().rsplit('.', 1)[-1]
+                    setattr(case, method, unittest.skip('not executed')(lambda: None)
+                            if case.id() == skip else success)
+                    if case.id() == no_outcome:
+                        case.run = partial(stop_without_outcome, case)
+                    tests.append(case)
+            return unittest.TestSuite(tests)
+
+        argv = ['score.py', '--worker', '--workspace', str(PILOT)]
+        if diagnostic:
+            argv += ['--acceptance', str(PILOT / 'acceptance/test_contract.py')]
+        output = io.StringIO()
+        with (
+            mock.patch.object(sys, 'argv', argv),
+            mock.patch.object(sys, 'path', sys.path.copy()),
+            mock.patch.dict(sys.modules, {'utilities': utilities}),
+            mock.patch.object(unittest.defaultTestLoader, 'loadTestsFromModule',
+                              side_effect=synthetic_suite),
+            redirect_stdout(output),
+        ):
+            code = scorer.main()
+        return code, json.loads(output.getvalue())
+
+    def test_missing_published_test_rejects_otherwise_passing_frozen_groups(self):
+        missing = 'pilot_acceptance.Task1.test_generator'
+        code, result = self.run_stubbed_worker(omit=missing)
+        self.assertEqual(code, 1, result)
+        self.assertFalse(result['accepted'])
+        self.assertEqual(result['acceptance_mode'], 'frozen')
+        self.assertEqual(result['tests_run'], 35)
+        self.assertEqual(result['missing_published_ids'], [missing])
+        self.assertEqual(result['tasks_passed'], 5)
+        self.assertFalse(result['tasks']['Task1'])
+
+    def test_explicit_acceptance_is_diagnostic_even_when_all_groups_pass(self):
+        code, result = self.run_stubbed_worker(diagnostic=True)
+        self.assertEqual(code, 1, result)
+        self.assertFalse(result['accepted'])
+        self.assertEqual(result['acceptance_mode'], 'diagnostic')
+        self.assertEqual(result['tasks_passed'], 6)
+
+    def test_started_test_without_success_rejects_frozen_acceptance(self):
+        incomplete = 'pilot_acceptance.Task1.test_generator'
+        code, result = self.run_stubbed_worker(no_outcome=incomplete)
+        self.assertEqual(code, 1, result)
+        self.assertFalse(result['accepted'])
+        self.assertEqual(result['tests_run'], 36)
+        self.assertEqual(result['missing_published_ids'], [])
+        self.assertEqual(result['unexpected_test_ids'], [])
+        self.assertEqual(result['missing_published_success_ids'], [incomplete])
+        self.assertEqual(result['tasks_passed'], 5)
+        self.assertFalse(result['tasks']['Task1'])
+
+    def test_one_skipped_test_marks_only_its_own_group_not_passed(self):
+        skip = 'pilot_acceptance.Task3.test_empty_and_single'
+        code, result = self.run_stubbed_worker(skip=skip)
+        self.assertEqual(code, 1, result)
+        self.assertFalse(result['accepted'])
+        self.assertEqual(result['skipped'], 1)
+        self.assertEqual(result['tasks_passed'], 5)
+        self.assertFalse(result['tasks']['Task3'])
+        self.assertEqual(result['missing_published_ids'], [])
 
     def test_parent_timeout_emits_execution_error_json(self):
         scorer = self.load_score_module()

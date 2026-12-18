@@ -196,6 +196,76 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual((result['gate'], result['delivery']), ('PASS', 'PASS'))
         self.assertEqual(ledger.read_json(self.path)['reviews'][:4], state['reviews'])
 
+    def start_acceptance_changing_cancellation(self):
+        state = self.initial(gated=True)
+        state['work_items'] = [{'id': 'job', 'owner': 'writer', 'files': [], 'status': 'ACTIVE'}]
+        ledger.initialize(self.path, state)
+        state = ledger.read_json(self.path)
+        state['baseline'].update(plan='revised-plan', acceptance=['retain export', 'retain help'])
+        state['work_items'][0].update(status='CANCELLED', cancellation={
+            'reason': 'remove optional report from acceptance', 'authority': 'scope approval U1',
+            'acceptance_unchanged': False, 'spec': 's1', 'plan': 'revised-plan', 'snapshot': 'tree1'})
+        ledger.update(self.path, state, 0, 'record revised acceptance decision')
+        return ledger.read_json(self.path)
+
+    def test_cancellation_reattestation_during_and_after_snapshot_rollover(self):
+        original = self.start_acceptance_changing_cancellation()
+        for later, snapshot in ((False, 'tree2'), (True, 'tree3')):
+            with self.subTest(later=later):
+                state = ledger.read_json(self.path)
+                for role in ('Architect', 'Developer', 'QA', 'FinalQA'):
+                    self.review(state, role, role.lower())
+                result = ledger.update(self.path, state, state['revision'], 'verify recorded acceptance')
+                self.assertEqual((result['gate'], result['delivery']), ('PASS', 'PASS'))
+
+                state = ledger.read_json(self.path)
+                state['baseline'].update(snapshot=snapshot,
+                                         acceptance=[' retain  help ', 'retain export', 'retain export'])
+                if later:
+                    result = ledger.update(self.path, state, state['revision'], 'roll snapshot first')
+                    self.assertIn('unfinished required work: job', result['blockers'])
+                    state = ledger.read_json(self.path)
+                reviews = copy.deepcopy(state['reviews'])
+                audit = copy.deepcopy(state['audit'])
+                state['work_items'][0]['cancellation']['snapshot'] = snapshot
+                result = ledger.update(self.path, state, state['revision'], 're-attest unchanged cancellation')
+                self.assertEqual((result['gate'], result['delivery']), ('HOLD', 'HOLD'))
+                self.assertNotIn('unfinished required work: job', result['blockers'])
+                saved = ledger.read_json(self.path)
+                self.assertEqual(saved['audit'][:-1], audit)
+                self.assertEqual(saved['audit'][:len(original['audit'])], original['audit'])
+                self.assertEqual(saved['reviews'], reviews)
+                self.assertEqual(saved['audit'][-1]['work_states'], saved['work_items'])
+
+        for role in ('Architect', 'Developer', 'QA', 'FinalQA'):
+            self.review(saved, role, role.lower())
+        result = ledger.update(self.path, saved, saved['revision'], 'verify current version only')
+        self.assertEqual((result['gate'], result['delivery']), ('PASS', 'PASS'))
+
+    def test_cancellation_reattestation_rejects_changed_or_unproven_decision(self):
+        original = self.start_acceptance_changing_cancellation()
+        for change in ('criteria', 'reason', 'authority', 'flag', 'missing proof', 'invalid original criteria'):
+            state = copy.deepcopy(original)
+            if change == 'missing proof':
+                del state['audit'][-1]['work_states']
+            elif change == 'invalid original criteria':
+                state['audit'][0]['baseline']['acceptance'] = state['baseline']['acceptance']
+            # Legacy or hand-authored audit evidence cannot prove the decision.
+            self.path.write_text(json.dumps(state), encoding='utf-8')
+            before = self.path.read_bytes()
+            state['baseline']['snapshot'] = 'tree2'
+            cancellation = state['work_items'][0]['cancellation']
+            cancellation['snapshot'] = 'tree2'
+            if change == 'criteria':
+                state['baseline']['acceptance'] = ['different meaningful behavior']
+            elif change in ('reason', 'authority'):
+                cancellation[change] = 'rewritten'
+            elif change == 'flag':
+                cancellation['acceptance_unchanged'] = True
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'cancellation'):
+                ledger.update(self.path, state, state['revision'], 'invalid re-attestation')
+            self.assertEqual(self.path.read_bytes(), before)
+
     def test_new_cancellation_evidence_is_required_without_rejecting_legacy_reads(self):
         state = self.initial()
         work = {'id': 'job', 'owner': 'writer', 'files': [], 'status': 'CANCELLED'}
@@ -1261,6 +1331,77 @@ class LedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'junctions/reparse points'):
             ledger.initialize(self.path, state)
         self.assertFalse(self.path.exists())
+
+    def assert_delivery_rejection_survives_native_directory_drift(self, *, self_check, full_update):
+        original, delivered = self.declared_review(status='DONE', self_check=self_check, no_work=self_check)
+        delivered.unlink()
+        delivered.mkdir()
+        role, person = ('SelfCheck', 'writer') if self_check else ('FinalQA', 'qa')
+        before = self.path.read_bytes()
+
+        def record(verdict, direct=True, **extra):
+            state = ledger.read_json(self.path)
+            review = self.review(state, role, person, verdict=verdict, directly_verified=direct, **extra)
+            if full_update:
+                return ledger.update(self.path, state, state['revision'], 'record verification')
+            return ledger.mutate(self.path, 'record-review', state['revision'], 'record verification', review)
+
+        for verdict, direct in (('APPROVED', True), ('REJECTED', False)):
+            with self.subTest(verdict=verdict, direct=direct), self.assertRaisesRegex(ValueError, 'regular file'):
+                record(verdict, direct)
+            self.assertEqual(self.path.read_bytes(), before)
+
+        invalid = ledger.read_json(self.path)
+        invalid['delivery_files'] = ['ledger.json']
+        self.review(invalid, role, person, verdict='REJECTED')
+        with self.assertRaises(ValueError):
+            ledger.update(self.path, invalid, invalid['revision'], 'reject but change to unsafe declaration')
+        self.assertEqual(self.path.read_bytes(), before)
+
+        changed_audit = ledger.read_json(self.path)
+        changed_audit['audit'][0]['baseline']['gated'] = 0
+        self.review(changed_audit, role, person, verdict='REJECTED')
+        with self.assertRaises(ValueError):
+            ledger.update(self.path, changed_audit, changed_audit['revision'], 'reject but change audit')
+        self.assertEqual(self.path.read_bytes(), before)
+
+        result = record('REJECTED', evidence='declared file is now a directory')
+        self.assertEqual(result['file_coverage']['status'], 'UNAVAILABLE')
+        self.assertEqual(result['delivery'], 'HOLD')
+        self.assertIn('unresolved final verification rejection: ' + person + '/all', result['blockers'])
+        saved = ledger.read_json(self.path)
+        self.assertEqual(saved['audit'][:-1], original['audit'])
+        self.assertEqual(saved['reviews'][:-1], original['reviews'])
+        self.assertNotIn('freshness', saved['reviews'][-1])
+
+        (self.root / 'replacement.py').write_bytes(b'review the replacement')
+        if self_check:
+            saved['delivery_files'] = ['replacement.py']
+        else:
+            saved['work_items'][0]['files'] = ['replacement.py']
+        result = ledger.update(self.path, saved, saved['revision'], 'replace drifted declaration')
+        self.assertEqual(result['file_coverage']['status'], 'OBSERVED')
+        self.assertEqual(result['delivery'], 'HOLD')
+        self.assertEqual(record('APPROVED')['delivery'], 'PASS')
+        repaired = ledger.read_json(self.path)
+        self.assertEqual(repaired['reviews'][:-1], saved['reviews'])
+        self.assertEqual(repaired['audit'][:len(saved['audit'])], saved['audit'])
+
+    @unittest.skipUnless(sys.platform == 'win32', 'native Windows directory drift')
+    def test_windows_finalqa_rejection_and_work_file_repair_after_directory_drift(self):
+        self.assert_delivery_rejection_survives_native_directory_drift(self_check=False, full_update=False)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'native Windows directory drift')
+    def test_windows_selfcheck_rejection_and_standalone_file_repair_after_directory_drift(self):
+        self.assert_delivery_rejection_survives_native_directory_drift(self_check=True, full_update=True)
+
+    def test_update_preserves_json_types_in_preexisting_audit(self):
+        original = self.start()
+        before = self.path.read_bytes()
+        original['audit'][0]['baseline']['gated'] = 0
+        with self.assertRaisesRegex(ValueError, 'audit is helper-managed or immutable'):
+            ledger.update(self.path, original, 0, 'update a task')
+        self.assertEqual(self.path.read_bytes(), before)
 
     def stopped(self, operating_state='STOP_HOLD'):
         state = self.start()

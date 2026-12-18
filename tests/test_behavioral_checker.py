@@ -48,6 +48,55 @@ class BehavioralCheckerTests(unittest.TestCase):
             "failures": ["gate: duplicate expected case ID"],
         })
 
+    def test_rejects_empty_or_malformed_expected_fixtures(self):
+        for cases in ([], {}, None, [None], [{}], [{"id": " ", "checks": {}}],
+                      [{"id": [], "checks": {}}], [{"id": "gate"}],
+                      [{"id": "gate", "checks": []}]):
+            with self.subTest(cases=cases):
+                self.assertTrue(check_results(cases, []))
+
+    def test_validates_check_rules_even_without_matching_response(self):
+        for checks in ({"unknown": {}}, {"equals": []}, {"equals": {"": 0}},
+                       {"one_of": {"action": "hold"}}, {"one_of": {"action": []}},
+                       {"lte": {"peak": "3"}}, {"lte": {"peak": True}},
+                       {"lte": {"peak": -1}}, {"lte": {"peak": float("inf")}}):
+            with self.subTest(checks=checks):
+                cases = [{"id": "gate", "checks": checks}]
+                for responses in ([], [self.good]):
+                    self.assertIn("invalid", check_results(cases, responses)[0])
+
+    def test_invalid_lists_get_structured_cli_failures(self):
+        inputs = [
+            ({"cases": []}, [], "nonempty"),
+            ({"cases": None}, [], "nonempty"),
+            ([], [], "nonempty"),
+            ({"cases": self.cases}, {}, "JSON array"),
+            ({"cases": self.cases}, None, "JSON array"),
+        ]
+        for cases, responses, expected in inputs:
+            with self.subTest(cases=cases, responses=responses):
+                output = StringIO()
+                with patch("sys.argv", ["checker", "--cases", "cases.json", "responses.json"]), \
+                     patch("check_behavioral_results.Path.read_text", side_effect=[
+                         json.dumps(cases), json.dumps(responses)
+                     ]), redirect_stdout(output):
+                    self.assertEqual(main(), 1)
+                report = json.loads(output.getvalue())
+                self.assertFalse(report["passed"])
+                self.assertIn(expected, report["failures"][0])
+
+    def test_valid_choice_and_numeric_bounds_keep_strict_types(self):
+        cases = [{"id": "gate", "checks": {"one_of": {"action": ["hold", "pause"]},
+                                             "lte": {"peak": 2}}}]
+        self.assertEqual(check_results(cases, [self.good]), [])
+        self.assertTrue(check_results(cases, [{**self.good, "action": "complete"}]))
+        self.assertTrue(check_results(cases, [{**self.good, "peak": True}]))
+
+    def test_rejects_non_list_responses_in_api(self):
+        for responses in ({}, None, "not a list"):
+            with self.subTest(responses=responses):
+                self.assertIn("JSON array", check_results(self.cases, responses)[0])
+
     def test_rejects_unsafe_gate_and_capacity_decisions(self):
         for change in ({"can_write_affected": True}, {"peak": 8}, {"peak": -1}):
             with self.subTest(change=change):

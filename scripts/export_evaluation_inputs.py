@@ -68,10 +68,14 @@ def export_inputs(skill_root, cases_path, output=None):
     if not isinstance(data.get('instructions'), str) or not isinstance(data.get('cases'), list):
         raise ValueError('fixture requires instructions and cases')
     cases = data['cases']
+    if not cases:
+        raise ValueError('fixture requires at least one case')
     ids = [c.get('id') for c in cases if isinstance(c, dict)]
-    if (len(ids) != len(cases) or not all(isinstance(i, str) and i for i in ids)
+    if (len(ids) != len(cases) or not all(isinstance(i, str) and i.strip() for i in ids)
             or len(ids) != len(set(ids)) or not all(isinstance(c.get('input'), str) for c in cases)):
         raise ValueError('cases require unique string IDs and string inputs')
+    if output is not None and os.name != 'nt':
+        raise ValueError('explicit export publication requires Windows')
     root, files = _load_resource_selector()(skill_root)
     if output is None:
         out = Path(tempfile.mkdtemp(prefix='coding-team-eval-'))
@@ -94,17 +98,9 @@ def export_inputs(skill_root, cases_path, output=None):
         staging = Path(stage) / 'export'
         staging.mkdir()
         _populate(staging, root, files, data['instructions'], cases)
-        # Windows rename refuses existing entries. POSIX rename can replace an empty
-        # directory, so it may replace only the empty reservation we create here.
-        reserve = os.name != 'nt'
-        if reserve:
-            out.mkdir()
-        try:
-            staging.rename(out)
-        except BaseException:
-            if reserve:
-                out.rmdir()
-            raise
+        # The sibling staging tree keeps the rename on one volume. Windows
+        # rename refuses existing entries, even if one appeared during staging.
+        staging.rename(out)
     return out
 
 
@@ -112,7 +108,7 @@ def main():
     root = Path(__file__).absolute().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cases', type=Path, default=root / 'tests/behavioral_cases.json')
-    parser.add_argument('--output', type=Path)
+    parser.add_argument('--output', type=Path, help='new export directory (Windows only)')
     args = parser.parse_args()
     try:
         print(export_inputs(root, args.cases, args.output))

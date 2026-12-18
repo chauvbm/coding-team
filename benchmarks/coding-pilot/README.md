@@ -23,6 +23,8 @@ python benchmarks/coding-pilot/score.py --workspace benchmarks/coding-pilot/resu
 python benchmarks/coding-pilot/score.py --workspace benchmarks/coding-pilot/baseline
 ```
 
-The first three should return exit 0. The baseline should return exit 1. Exit 2 denotes an execution/import error. The runner starts a fresh process and rejects skipped acceptance tests; it is not a security sandbox for untrusted code.
+The first three should return exit 0. The baseline should return exit 1. The current runner starts a fresh process and reports `acceptance_mode: frozen` for the default suite. Exit 0 requires a successful outcome for each of the 36 published tests across all six task groups. Skips and expected failures make their task groups fail. Exit 2 denotes an execution or import error. Only run the scorer against code you trust.
+
+Use `--acceptance path/to/fixture.py` to inspect a spare or custom suite. Any explicit override is reported as `acceptance_mode: diagnostic` and returns exit 1 with `accepted: false`, even if every diagnostic test passes (exit 2 still denotes an execution error). Omit the override to reproduce frozen acceptance.
 
 The equal scores show that all three runs met these particular contracts. They establish neither a quality advantage nor cost efficiency. A stronger study needs unseen production tasks, repeated randomized runs, a consistent execution schedule, independent defect adjudication and complete token/latency accounting.

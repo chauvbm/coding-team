@@ -1,10 +1,14 @@
 """Replay external-source artifacts and verify provenance, never dispatch agents."""
+from contextlib import redirect_stdout
 import hashlib
+import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 PILOT = Path(__file__).resolve().parents[1] / 'benchmarks/external-sources'
 
@@ -25,6 +29,66 @@ class ExternalSourceTests(unittest.TestCase):
                 self.assertEqual(result['accepted'], mode != 'baseline')
                 self.assertEqual(result['tests_run'], 18)
                 self.assertEqual(result['skipped'], 0)
+                self.assertEqual(result['expected_failures'], 0)
+
+    def run_stubbed_worker(self, *, wrong_id=False):
+        spec = importlib.util.spec_from_file_location('external_score', PILOT / 'score.py')
+        scorer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scorer)
+        load_suite = unittest.defaultTestLoader.loadTestsFromModule
+
+        def success():
+            pass
+
+        @unittest.expectedFailure
+        def unsuccessful():
+            raise AssertionError('known failed check')
+
+        def synthetic_suite(module):
+            suite = load_suite(module)
+            for group in suite:
+                for case in group:
+                    case.setUp = success
+                    method = case.id().rsplit('.', 1)[-1]
+                    setattr(case, method, success)
+                    if case.id() == 'external_acceptance.Clamp.test_boundaries':
+                        if wrong_id:
+                            case.id = lambda: 'external_acceptance.Clamp.test_replacement'
+                        else:
+                            setattr(case, method, unsuccessful)
+            return suite
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(sys, 'argv', ['score.py', '--worker', '--workspace', str(PILOT)]),
+            mock.patch.dict(scorer.os.environ),
+            mock.patch.object(unittest.defaultTestLoader, 'loadTestsFromModule',
+                              side_effect=synthetic_suite),
+            redirect_stdout(output),
+        ):
+            code = scorer.main()
+        return code, json.loads(output.getvalue())
+
+    def test_seventeen_passes_and_one_expected_failure_are_rejected(self):
+        code, result = self.run_stubbed_worker()
+        self.assertEqual(code, 1, result)
+        self.assertFalse(result['accepted'])
+        self.assertEqual(result['tests_run'], 18)
+        self.assertEqual(result['skipped'], 0)
+        self.assertEqual(result['expected_failures'], 1)
+        self.assertEqual(result['missing_successful_ids'],
+                         ['external_acceptance.Clamp.test_boundaries'])
+
+    def test_equal_count_with_wrong_test_id_is_rejected(self):
+        code, result = self.run_stubbed_worker(wrong_id=True)
+        self.assertEqual(code, 1, result)
+        self.assertFalse(result['accepted'])
+        self.assertEqual(result['tests_run'], 18)
+        self.assertEqual(result['expected_failures'], 0)
+        self.assertEqual(result['missing_successful_ids'],
+                         ['external_acceptance.Clamp.test_boundaries'])
+        self.assertEqual(result['unexpected_successful_ids'],
+                         ['external_acceptance.Clamp.test_replacement'])
 
     def test_source_license_contract_acceptance_and_result_hashes(self):
         sources = json.loads((PILOT / 'sources.json').read_text(encoding='utf-8'))

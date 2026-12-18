@@ -143,7 +143,7 @@ class RuntimePackageTests(unittest.TestCase):
 
     def test_delivery_cli_reports_missing_local_inventory(self):
         (self.root / 'tests/behavioral_cases.json').write_text(
-            '{"instructions":"test", "cases":[]}', encoding='utf-8',
+            '{"instructions":"test", "cases":[{"id":"probe","input":"request"}]}', encoding='utf-8',
         )
         (self.root / 'scripts/runtime_resources.py').unlink()
         for name in ('build_runtime_package.py', 'export_evaluation_inputs.py'):
@@ -161,7 +161,7 @@ class RuntimePackageTests(unittest.TestCase):
 
     def test_delivery_cli_checks_inventory_file_and_directory_before_loading(self):
         (self.root / 'tests/behavioral_cases.json').write_text(
-            '{"instructions":"test", "cases":[]}', encoding='utf-8',
+            '{"instructions":"test", "cases":[{"id":"probe","input":"request"}]}', encoding='utf-8',
         )
         directory = (self.root / 'scripts').absolute()
         helper = directory / 'runtime_resources.py'

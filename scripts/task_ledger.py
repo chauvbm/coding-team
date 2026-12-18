@@ -105,26 +105,31 @@ def owned_path(root, value, *, inspect=True):
     return relative, resolved
 
 
-def freshness(state, ledger_path=None):
-    """Observe only declared deliverables; no Git, repository or drive-wide scan."""
+def delivery_declarations(state, ledger_path=None):
+    """Validate the declared frontier without reading delivery bytes."""
     root = Path(state['project_root']).resolve()
+    store_paths = (() if ledger_path is None else
+                   (Path(ledger_path).resolve(), Path(str(ledger_path) + '.lock').resolve()))
     declared = {}
+
     def declare(value):
-        relative, _ = owned_path(root, value)
-        path = root / relative
-        for part in (path, *path.parents):
-            if part == root:
-                break
+        relative, path = owned_path(root, value, inspect=False)
+        part = root
+        for component in relative.parts:
+            part /= component
             require(not part.is_symlink(), 'delivery file symlinks are unsupported: ' + value)
             try:
-                attributes = getattr(part.lstat(), 'st_file_attributes', 0)
+                metadata = part.lstat()
             except FileNotFoundError:
-                continue  # Missing declared files remain valid deletion states.
-            require(not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                break  # Missing declared files remain valid deletion states.
+            require(not getattr(metadata, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
                     'delivery file junctions/reparse points are unsupported: ' + value)
-        if ledger_path is not None:
-            require(path.resolve() not in (Path(ledger_path).resolve(), Path(str(ledger_path) + '.lock').resolve()),
-                    'ledger and lock cannot be delivered files')
+            if part == path:
+                require(stat.S_ISREG(metadata.st_mode), 'delivery path must be a regular file: ' + value)
+            else:
+                require(stat.S_ISDIR(metadata.st_mode), 'delivery ancestor must be a directory: ' + value)
+        _, resolved = owned_path(root, value)
+        require(resolved not in store_paths, 'ledger and lock cannot be delivered files')
         name = relative.as_posix()
         declared[name] = path
         return name
@@ -134,6 +139,12 @@ def freshness(state, ledger_path=None):
     for item in state['work_items']:
         work.append({'id': item['id'], 'owner': item['owner'], 'required': item.get('required', True),
                      'files': sorted({declare(value) for value in item['files']})})
+    return declared, work
+
+
+def freshness(state, ledger_path=None):
+    """Observe only declared deliverables; no Git, repository or drive-wide scan."""
+    declared, work = delivery_declarations(state, ledger_path)
     files = []
     for name, path in sorted(declared.items()):
         try:
@@ -152,7 +163,7 @@ def freshness(state, ledger_path=None):
     return {'files': files, 'work': sorted(work, key=lambda item: item['id'])}
 
 
-def bind_new_reviews(state, start=0, ledger_path=None):
+def bind_new_reviews(state, start=0, ledger_path=None, *, allow_unbound_rejection=False):
     """Bind final or material-issue evidence without touching historical reviews."""
     baseline = state['baseline']
     material = {(issue['scope'], issue['id']) for issue in state['issues']
@@ -174,7 +185,7 @@ def bind_new_reviews(state, start=0, ledger_path=None):
         # A plan approval can be recorded before its delivery content is readable.
         if binding_error is None:
             review['freshness'] = copy.deepcopy(binding)
-        elif final_review:
+        elif final_review and not (allow_unbound_rejection and direct_final_rejection(review, baseline)):
             raise binding_error
 
 
@@ -292,6 +303,30 @@ def validate(state, *, inspect_paths=True):
         require(event.get('revision') == index, 'audit revision sequence invalid')
     require(len(state['audit']) == state['revision'] + 1, 'audit length does not match revision')
     return state
+
+
+def direct_final_rejection(review, baseline):
+    return (review['role'] in FINAL_ROLES and current(review, baseline)
+            and review['verdict'] == 'REJECTED' and review['directly_verified'])
+
+
+def same_json(left, right):
+    """Compare JSON data without conflating booleans with numbers."""
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def validate_review_write(state, ledger_path, previous):
+    """Only a pure append of direct current rejections may retain unsafe paths."""
+    validate(state, inspect_paths=False)
+    start = len(previous['reviews'])
+    appended = state['reviews'][start:]
+    rejection_only = (bool(appended)
+                      and all(direct_final_rejection(r, state['baseline']) for r in appended)
+                      and same_json({**state, 'reviews': state['reviews'][:start]}, previous))
+    if not rejection_only:
+        delivery_declarations(state, ledger_path)
+        validate(state)
+    return rejection_only
 
 
 def approved(review, baseline):
@@ -434,28 +469,95 @@ def monotonic(old, new):
             require(new[key] >= value, 'cumulative counters cannot decrease')
 
 
+def acceptance_criteria(baseline):
+    # Ordering, duplicates and whitespace do not substantively revise acceptance.
+    criteria = baseline.get('acceptance') if isinstance(baseline, dict) else None
+    if not isinstance(criteria, list) or not criteria or not all(nonempty(x) for x in criteria):
+        return None
+    return {' '.join(criterion.split()) for criterion in criteria}
+
+
+def cancellation_decision(work):
+    if work is None or work.get('status') != 'CANCELLED':
+        return None
+    cancellation = work.get('cancellation')
+    if not isinstance(cancellation, dict) or cancellation.get('acceptance_unchanged') is not False:
+        return None
+    return {**work, 'cancellation': {k: v for k, v in cancellation.items()
+                                     if k not in ('spec', 'plan', 'snapshot')}}
+
+
+def audited_cancellation(previous, work, criteria):
+    """Prove the original decision within an unbroken, unchanged work history."""
+    def audited_work(event):
+        rows = event.get('work_states')
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return False, None
+        matches = [row for row in rows if row.get('id') == work['id']]
+        return len(matches) <= 1, matches[0] if matches else None
+
+    def has_tuple(baseline):
+        return isinstance(baseline, dict) and all(nonempty(baseline.get(k))
+                                                  for k in ('spec', 'plan', 'snapshot'))
+
+    audit = previous['audit']
+    if not same_json(audited_work(audit[-1]), (True, work)):
+        return False
+    decision = cancellation_decision(work)
+    original = None
+    for event in reversed(audit):
+        known, recorded = audited_work(event)
+        if not known:
+            return False
+        baseline = event.get('baseline')
+        if not same_json(cancellation_decision(recorded), decision):
+            return (original is not None and has_tuple(baseline)
+                    and original['action'] == 'update'
+                    and current(original['work']['cancellation'], original['baseline'])
+                    and not current(original['baseline'], baseline)
+                    and acceptance_criteria(baseline) not in (None, criteria))
+        if not has_tuple(baseline) or acceptance_criteria(baseline) != criteria:
+            return False
+        # If the binding changed, that transaction must have bound it to its
+        # own tuple. Unchanged entries may be stale after a rollover.
+        if original is not None and not same_json(original['work']['cancellation'], recorded['cancellation']):
+            if original['action'] != 'update' or not current(original['work']['cancellation'],
+                                                            original['baseline']):
+                return False
+        original = {'baseline': baseline, 'work': recorded, 'action': event['action']}
+    return False
+
+
 def validate_new_cancellations(state, previous=None):
     baseline = state['baseline']
     previous_work = {work['id']: work for work in previous['work_items']} if previous is not None else {}
-
-    def criteria(b):
-        # Ordering, duplicates and whitespace do not substantively revise acceptance.
-        return {' '.join(criterion.split()) for criterion in b['acceptance']}
     for work in state['work_items']:
-        if work['status'] != 'CANCELLED' or work == previous_work.get(work['id']):
+        prior = previous_work.get(work['id'])
+        if work['status'] != 'CANCELLED' or work == prior:
             continue
         cancellation = work.get('cancellation') or {}
         require(bool(cancellation) and current(cancellation, baseline),
                 'cancelling work requires current cancellation evidence and authority claim')
+        decision = cancellation_decision(prior)
+        if decision is not None:
+            require(not cancellation['acceptance_unchanged'],
+                    're-attestation cannot change the original acceptance-changing cancellation decision')
+            if same_json(cancellation_decision(work), decision):
+                criteria = acceptance_criteria(baseline)
+                require(acceptance_criteria(previous['baseline']) == criteria
+                        and audited_cancellation(previous, prior, criteria),
+                        'cancellation re-attestation requires unchanged acceptance criteria and a valid audited decision')
+                continue
         if not cancellation['acceptance_unchanged']:
             require(previous is not None and not current(previous['baseline'], baseline)
-                    and criteria(previous['baseline']) != criteria(baseline),
+                    and acceptance_criteria(previous['baseline']) != acceptance_criteria(baseline),
                     'changed cancellation acceptance requires a fresh baseline and revised acceptance criteria')
 
 
 def transition(old, new, *, repair_responsibilities=False, resuming=False):
-    for key in ('task_id', 'project_root', 'schema_version', 'revision', 'audit'):
+    for key in ('task_id', 'project_root', 'schema_version', 'revision'):
         require(new.get(key) == old[key], key + ' is helper-managed or immutable')
+    require(same_json(new['audit'], old['audit']), 'audit is helper-managed or immutable')
     require(resuming or old['operating_state'] not in ('STOP_HOLD', 'PAUSED')
             or new['operating_state'] == old['operating_state'],
             'stopped state requires dedicated resume with changed condition and authority claim')
@@ -490,7 +592,7 @@ def transition(old, new, *, repair_responsibilities=False, resuming=False):
                       for e in old['audit'] if isinstance(e.get('baseline'), dict)]
         require(new_pair not in historical, 'historical version/snapshot cannot be reused')
     for key in ('reviews', 'transfers'):
-        require(new[key][:len(old[key])] == old[key], key + ' history cannot be rewritten')
+        require(same_json(new[key][:len(old[key])], old[key]), key + ' history cannot be rewritten')
     for work in old['work_items']:
         updated = next((w for w in new['work_items'] if w['id'] == work['id']), None)
         require(updated is not None, 'work history cannot be deleted')
@@ -520,8 +622,8 @@ def event(state, action, reason):
                            'issue_states': [{k: i[k] for k in ('id', 'status', 'closed_by') if k in i} for i in state['issues']]})
 
 
-def save(path, state):
-    validate(state)
+def save(path, state, *, inspect_paths=True):
+    validate(state, inspect_paths=inspect_paths)
     atomic_write(path, (json.dumps(state, indent=2, ensure_ascii=False) + '\n').encode('utf-8'))
 
 
@@ -543,16 +645,16 @@ def initialize(path, candidate, reason='initial baseline'):
 
 def update(path, candidate, expected_revision, reason):
     with locked(path):
-        old = validate(read_json(path))
+        old = validate(read_json(path), inspect_paths=False)
         require(type(expected_revision) is int and old['revision'] == expected_revision, 'stale expected revision')
         new = copy.deepcopy(candidate)
-        validate(new)
+        rejection_only = validate_review_write(new, path, old)
         transition(old, new)
-        bind_new_reviews(new, len(old['reviews']), path)
+        bind_new_reviews(new, len(old['reviews']), path, allow_unbound_rejection=rejection_only)
         new['revision'] += 1
         event(new, 'update', reason)
         result = readiness(new, path)
-        save(path, new)
+        save(path, new, inspect_paths=not rejection_only)
         return result
 
 
@@ -633,7 +735,7 @@ def mutate(path, action, expected_revision, reason, payload=None, *, counter_nam
            key=None, amount=1, phase='both'):
     """Apply a narrow change to the current document in one locked transaction."""
     with locked(path):
-        old = validate(read_json(path))
+        old = validate(read_json(path), inspect_paths=action != 'record-review')
         require(type(expected_revision) is int and old['revision'] == expected_revision,
                 'stale expected revision')
         new = copy.deepcopy(old)
@@ -681,13 +783,15 @@ def mutate(path, action, expected_revision, reason, payload=None, *, counter_nam
                         target[field] += amount
         else:
             raise ValueError('unknown mutation action')
-        validate(new)
+        rejection_only = validate_review_write(new, path, old) if action == 'record-review' else False
+        if action != 'record-review':
+            validate(new)
         transition(old, new)
-        bind_new_reviews(new, len(old['reviews']), path)
+        bind_new_reviews(new, len(old['reviews']), path, allow_unbound_rejection=rejection_only)
         new['revision'] += 1
         event(new, action, reason)
         result = readiness(new, path)
-        save(path, new)
+        save(path, new, inspect_paths=not rejection_only)
         return result
 
 

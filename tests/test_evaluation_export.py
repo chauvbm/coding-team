@@ -6,6 +6,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -108,6 +111,28 @@ class ExportTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout), {'error': 'fixture must be a JSON object'})
                 self.assertFalse(self.output.exists())
 
+    def test_cli_rejects_empty_or_malformed_cases_before_output_creation(self):
+        script = Path(exporter.__file__).resolve()
+        output = self.output / 'nested'
+        original_entries = set(self.output.parent.iterdir())
+        for cases in ([], [None], [{}], [{'id': '', 'input': 'one'}], [{'id': ' ', 'input': 'one'}],
+                      [{'id': ['a'], 'input': 'one'}], [{'id': 'a', 'input': 1}],
+                      [{'id': 'a', 'input': 'one'}, {'id': 'a', 'input': 'two'}]):
+            with self.subTest(cases=cases):
+                self.fixture.write_text(json.dumps({'instructions': 'decide', 'cases': cases}),
+                                        encoding='utf-8')
+                result = subprocess.run(
+                    [sys.executable, '-B', str(script), '--cases', str(self.fixture),
+                     '--output', str(output)],
+                    cwd=self.root.parent, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, '')
+                error = ('fixture requires at least one case' if not cases else
+                         'cases require unique string IDs and string inputs')
+                self.assertEqual(json.loads(result.stdout), {'error': error})
+                self.assertEqual(set(self.output.parent.iterdir()), original_entries)
+
     def test_missing_selected_file_precedes_explicit_and_temporary_destinations(self):
         name = 'scripts/check_model_profiles.py'
         (self.root / name).unlink()
@@ -143,7 +168,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(json.loads((self.output / 'inputs/02.json').read_text())['case']['id'], 'b')
         self.assertEqual(set(self.output.parent.iterdir()), original_entries | {self.output})
 
-    def test_publish_failure_cleans_staging_and_reservation_and_allows_retry(self):
+    def test_publish_failure_cleans_staging_and_allows_retry(self):
         (self.root / 'SKILL.md').chmod(stat.S_IREAD)
         original_entries = set(self.output.parent.iterdir())
 
@@ -152,10 +177,7 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(staging.parent.parent, destination.parent)
             self.assertTrue((staging / 'skill/SKILL.md').is_file())
             self.assertTrue((staging / 'inputs/01.json').is_file())
-            if os.name == 'nt':
-                self.assertFalse(destination.exists())
-            else:
-                self.assertEqual(list(destination.iterdir()), [])
+            self.assertFalse(os.path.lexists(destination))
             raise OSError('simulated publish failure')
 
         with mock.patch.object(Path, 'rename', fail_rename):
@@ -172,22 +194,74 @@ class ExportTests(unittest.TestCase):
         mkdir, rename = Path.mkdir, Path.rename
         destination = self.output.resolve()
 
-        def compete_before_mkdir(path, *args, **kwargs):
-            if os.name != 'nt' and path == destination:
-                mkdir(destination)
-            return mkdir(path, *args, **kwargs)
-
         def compete_before_rename(path, target):
-            if os.name == 'nt' and target == destination:
-                mkdir(destination)
+            self.assertEqual(target, destination)
+            self.assertFalse(os.path.lexists(destination))
+            mkdir(destination)
             return rename(path, target)
 
-        with mock.patch.object(Path, 'mkdir', compete_before_mkdir), \
-                mock.patch.object(Path, 'rename', compete_before_rename):
+        with mock.patch.object(Path, 'rename', compete_before_rename):
             with self.assertRaises(FileExistsError):
                 exporter.export_inputs(self.root, self.fixture, self.output)
         self.assertEqual(list(self.output.iterdir()), [])
         self.assertEqual(set(self.output.parent.iterdir()), original_entries | {self.output})
+
+    def test_explicit_export_refuses_unsupported_publication_without_reserving_target(self):
+        original_entries = set(self.output.parent.iterdir())
+        with mock.patch.object(exporter, 'os', SimpleNamespace(name='posix', path=os.path)):
+            with self.assertRaisesRegex(ValueError, 'explicit export publication requires Windows'):
+                exporter.export_inputs(self.root, self.fixture, self.output)
+        self.assertEqual(set(self.output.parent.iterdir()), original_entries)
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows publication')
+    def test_terminated_export_leaves_no_destination_and_retry_ignores_orphan(self):
+        ready = self.root / 'ready-to-publish'
+        child_code = textwrap.dedent('''
+            from pathlib import Path
+            import sys
+            import time
+
+            from scripts import export_evaluation_inputs as exporter
+
+            def pause_before_rename(staging, destination):
+                Path(sys.argv[4]).touch()
+                time.sleep(60)
+                raise RuntimeError('expected the test to terminate this process')
+
+            Path.rename = pause_before_rename
+            exporter.export_inputs(*sys.argv[1:4])
+        ''')
+        child = subprocess.Popen(
+            [sys.executable, '-B', '-c', child_code, str(self.root), str(self.fixture),
+             str(self.output), str(ready)],
+            cwd=Path(exporter.__file__).resolve().parents[1],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            stdout, stderr = child.communicate(timeout=30)
+        self.assertTrue(ready.is_file(), stdout + stderr)
+        self.assertNotEqual(child.returncode, 0)
+        self.assertFalse(os.path.lexists(self.output))
+        orphans = list(self.output.parent.glob('.coding-team-eval-*'))
+        self.assertEqual(len(orphans), 1)
+        orphan = orphans[0] / 'export'
+        staged_files = {path.relative_to(orphan): path.read_bytes()
+                        for path in orphan.rglob('*') if path.is_file()}
+        self.assertEqual(set(staged_files), {Path('inputs/01.json'),
+                                           *(Path('skill') / p for p in runtime_resources.RESOURCE_PATHS)})
+
+        self.assertEqual(exporter.export_inputs(self.root, self.fixture, self.output),
+                         self.output.resolve())
+        for relative, original in staged_files.items():
+            self.assertEqual((self.output / relative).read_bytes(), original)
+            self.assertEqual((orphan / relative).read_bytes(), original)
+        self.assertEqual(list(self.output.parent.glob('.coding-team-eval-*')), orphans)
 
     def test_link_preflight_precedes_explicit_and_temporary_destinations(self):
         original = Path.lstat
