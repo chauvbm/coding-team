@@ -7,6 +7,7 @@ from io import TextIOWrapper
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import subprocess
@@ -45,13 +46,22 @@ def _load_resource_selector():
 def source_revision(root):
     try:
         top = subprocess.run(['git', '-C', str(root), 'rev-parse', '--show-toplevel'],
-                             capture_output=True, text=True, timeout=5)
-        if top.returncode or Path(top.stdout.strip()).resolve() != root:
+                             capture_output=True, timeout=5)
+        if top.returncode:
             return None
-        run = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'],
-                             capture_output=True, text=True, timeout=5)
-        return run.stdout.strip() if run.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired):
+        # Git for Windows emits UTF-8 paths even on a different Windows code page.
+        checkout = Path(top.stdout.rstrip(b'\r\n').decode('utf-8'))
+        if not checkout.is_absolute() or not checkout.samefile(root):
+            return None
+        run = subprocess.run(['git', '-C', str(root), 'rev-parse', '--verify', 'HEAD'],
+                             capture_output=True, timeout=5)
+        if run.returncode:
+            return None
+        oid = run.stdout.rstrip(b'\r\n')
+        if len(oid) not in (40, 64) or not re.fullmatch(rb'[0-9a-fA-F]+', oid):
+            return None
+        return oid.decode('ascii')
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
 

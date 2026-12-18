@@ -28,29 +28,16 @@ def score_with_published_ids(changes=''):
                 if isinstance(method, ast.FunctionDef) and method.name.startswith('test_'):
                     source.append(f'    def {method.name}(self): pass')
 
-    # Run the real worker in a fresh process without changing the published fixture on disk.
-    bootstrap = dedent('''\
-        import importlib.machinery
-        import runpy
-        import sys
-
-        fixture = sys.stdin.read()
-        get_code = importlib.machinery.SourceFileLoader.get_code
-
-        def fixture_code(loader, name):
-            if name == 'maintenance_acceptance':
-                return compile(fixture, loader.path, 'exec')
-            return get_code(loader, name)
-
-        importlib.machinery.SourceFileLoader.get_code = fixture_code
-        scorer, workspace = sys.argv[1:]
-        sys.argv = [scorer, '--worker', '--workspace', workspace]
-        runpy.run_path(scorer, run_name='__main__')
-        ''')
-    run = subprocess.run([sys.executable, '-B', '-c', bootstrap, str(PILOT / 'score.py'), str(PILOT)],
-                         input='\n'.join(source) + '\n' + dedent(changes),
-                         capture_output=True, text=True, timeout=30)
-    return run.returncode, json.loads(run.stdout)
+    # Replay against a disposable synthetic suite, through the public CLI.
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        runner = root / 'score.py'
+        runner.write_bytes((PILOT / 'score.py').read_bytes())
+        (root / 'acceptance.py').write_text('\n'.join(source) + '\n' + dedent(changes),
+                                           encoding='utf-8')
+        run = subprocess.run([sys.executable, '-B', str(runner), '--workspace', str(root)],
+                             capture_output=True, timeout=30)
+        return run.returncode, json.loads(run.stdout)
 
 
 class RepositoryMaintenanceTests(unittest.TestCase):
@@ -60,9 +47,15 @@ class RepositoryMaintenanceTests(unittest.TestCase):
             root = Path(temporary)
             runner = root / 'score.py'
             runner.write_bytes((PILOT / 'score.py').read_bytes())
+            child = ("import os; "
+                     "os.write(1, 'maintenance child stdout: \\u1ec7\\n'.encode()); "
+                     "os.write(2, 'maintenance child stderr: \\u1ec7\\n'.encode())")
             (root / 'acceptance.py').write_text(
-                "import sys, unittest\n"
+                "import os, subprocess, sys, unittest\n"
                 "print('maintenance fixture import log: \u00c1')\n"
+                "os.write(1, 'maintenance native stdout: \\u1ec7\\n'.encode())\n"
+                "os.write(2, 'maintenance native stderr: \\u1ec7\\n'.encode())\n"
+                f"subprocess.run([sys.executable, '-c', {child!r}], check=True)\n"
                 "class AcceptanceTest(unittest.TestCase):\n"
                 "    def test_case(self):\n"
                 "        print('maintenance fixture test log: \u00dd')\n"
@@ -77,10 +70,12 @@ class RepositoryMaintenanceTests(unittest.TestCase):
         self.assertEqual(result['tests_run'], 1)
         self.assertFalse(result['accepted'])
         self.assertFalse(result['passed_available_checks'])
-        self.assertEqual(run.stderr.decode('utf-8').splitlines(), [
+        self.assertCountEqual(run.stderr.decode('utf-8').splitlines(), [
             'maintenance fixture import log: \u00c1',
             'maintenance fixture test log: \u00dd',
             'maintenance fixture stderr: \u1ec7',
+            'maintenance native stdout: \u1ec7', 'maintenance native stderr: \u1ec7',
+            'maintenance child stdout: \u1ec7', 'maintenance child stderr: \u1ec7',
         ])
 
     def score(self, workspace):
@@ -107,7 +102,8 @@ class RepositoryMaintenanceTests(unittest.TestCase):
             'accepted': False,
             'execution_error': 'Maintenance acceptance timed out after 120 seconds',
         })
-        self.assertEqual(run.call_args.kwargs, {'stdout': subprocess.PIPE, 'timeout': 120})
+        self.assertEqual(run.call_args.kwargs['timeout'], 120)
+        self.assertIsNot(run.call_args.kwargs['stdout'], run.call_args.kwargs['stderr'])
         self.assertEqual(stderr.getvalue(), '')
 
     def test_all_frozen_ids_must_succeed_for_acceptance(self):

@@ -36,10 +36,15 @@ class CodingPilotTests(unittest.TestCase):
 
     def test_noisy_acceptance_preserves_cli_json(self):
         source = (
-            'import logging, sys, unittest\n'
+            'import logging, os, subprocess, sys, unittest\n'
             'logging.basicConfig(stream=sys.stdout, level=logging.WARNING)\n'
             'print("fixture import print: \u00c1")\n'
             'logging.warning("fixture import log: \u00dd")\n'
+            'os.write(1, "fixture native stdout: \\u1ec7\\n".encode())\n'
+            'os.write(2, "fixture native stderr: \\u1ec7\\n".encode())\n'
+            'subprocess.run([sys.executable, "-c", "import os; "'
+            '"os.write(1, \\"child stdout: \\\\u1ec7\\\\n\\".encode()); "'
+            '"os.write(2, \\"child stderr: \\\\u1ec7\\\\n\\".encode())"], check=True)\n'
             'class Task1(unittest.TestCase):\n'
             ' def test_ok(self):\n'
             '  print("fixture test print: \u00dd")\n'
@@ -69,7 +74,10 @@ class CodingPilotTests(unittest.TestCase):
                         self.assertEqual(result['tasks_passed'], 1)
                         self.assertTrue(result['tasks']['Task1'])
                         diagnostics += ['fixture test print: \u00dd', 'WARNING:root:fixture test log: \u00c1']
-                    self.assertEqual(process.stderr.decode('utf-8').splitlines(), diagnostics)
+                    self.assertCountEqual(process.stderr.decode('utf-8').splitlines(), diagnostics + [
+                        'fixture native stdout: \u1ec7', 'fixture native stderr: \u1ec7',
+                        'child stdout: \u1ec7', 'child stderr: \u1ec7',
+                    ])
 
     def test_seeded_baseline_fails_every_task(self):
         code, result = self.run_score(PILOT / 'baseline')
@@ -180,20 +188,23 @@ class CodingPilotTests(unittest.TestCase):
                     tests.append(case)
             return unittest.TestSuite(tests)
 
-        argv = ['score.py', '--worker', '--workspace', str(PILOT)]
+        argv = ['score.py', '--workspace', str(PILOT)]
         if diagnostic:
             argv += ['--acceptance', str(PILOT / 'acceptance/test_contract.py')]
         output = io.StringIO()
-        with (
-            mock.patch.object(sys, 'argv', argv),
-            mock.patch.object(sys, 'path', sys.path.copy()),
-            mock.patch.dict(sys.modules, {'utilities': utilities}),
-            mock.patch.object(unittest.defaultTestLoader, 'loadTestsFromModule',
-                              side_effect=synthetic_suite),
-            redirect_stdout(output),
-        ):
-            code = scorer.main()
-        return code, json.loads(output.getvalue())
+        with tempfile.TemporaryDirectory() as temporary:
+            result_path = Path(temporary) / 'result.json'
+            with (
+                mock.patch.object(sys, 'argv', [*argv, '--worker', str(result_path)]),
+                mock.patch.object(sys, 'path', sys.path.copy()),
+                mock.patch.dict(sys.modules, {'utilities': utilities}),
+                mock.patch.object(unittest.defaultTestLoader, 'loadTestsFromModule',
+                                  side_effect=synthetic_suite),
+                redirect_stdout(output),
+            ):
+                code = scorer.main()
+            self.assertEqual(output.getvalue(), '')
+            return code, json.loads(result_path.read_text(encoding='utf-8'))
 
     def test_missing_published_test_rejects_otherwise_passing_frozen_groups(self):
         missing = 'pilot_acceptance.Task1.test_generator'
@@ -251,5 +262,6 @@ class CodingPilotTests(unittest.TestCase):
         result = json.loads(stdout.getvalue())
         self.assertFalse(result['accepted'])
         self.assertIn('timed out', result['execution_error'].lower())
-        self.assertEqual(run.call_args.kwargs, {'stdout': subprocess.PIPE, 'timeout': 60})
+        self.assertEqual(run.call_args.kwargs['timeout'], 60)
+        self.assertIsNot(run.call_args.kwargs['stdout'], run.call_args.kwargs['stderr'])
         self.assertEqual(stderr.getvalue(), '')

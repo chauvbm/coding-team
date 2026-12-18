@@ -26,9 +26,15 @@ class ExternalSourceTests(unittest.TestCase):
             root = Path(temporary)
             runner = root / 'score.py'
             runner.write_bytes((PILOT / 'score.py').read_bytes())
+            child = ("import os; "
+                     "os.write(1, 'external child stdout: \\u1ec7\\n'.encode()); "
+                     "os.write(2, 'external child stderr: \\u1ec7\\n'.encode())")
             (root / 'acceptance.py').write_text(
-                "import unittest\n"
+                "import os, subprocess, sys, unittest\n"
                 "print('external fixture import log: \u00c1')\n"
+                "os.write(1, 'external native stdout: \\u1ec7\\n'.encode())\n"
+                "os.write(2, 'external native stderr: \\u1ec7\\n'.encode())\n"
+                f"subprocess.run([sys.executable, '-c', {child!r}], check=True)\n"
                 "class AcceptanceTest(unittest.TestCase):\n"
                 "    def test_case(self):\n"
                 "        print('external fixture test log: \u00dd')\n"
@@ -44,9 +50,11 @@ class ExternalSourceTests(unittest.TestCase):
         self.assertFalse(result['accepted'])
         self.assertEqual(result['failures'][0]['test'], 'external_acceptance.AcceptanceTest.test_case')
         self.assertIn('fixture failure', result['failures'][0]['detail'])
-        self.assertEqual(run.stderr.decode('utf-8').splitlines(), [
+        self.assertCountEqual(run.stderr.decode('utf-8').splitlines(), [
             'external fixture import log: \u00c1',
             'external fixture test log: \u00dd',
+            'external native stdout: \u1ec7', 'external native stderr: \u1ec7',
+            'external child stdout: \u1ec7', 'external child stderr: \u1ec7',
         ])
 
     def test_baseline_rejected_and_four_frozen_conditions_pass(self):
@@ -90,15 +98,19 @@ class ExternalSourceTests(unittest.TestCase):
             return suite
 
         output = io.StringIO()
-        with (
-            mock.patch.object(sys, 'argv', ['score.py', '--worker', '--workspace', str(PILOT)]),
-            mock.patch.dict(scorer.os.environ),
-            mock.patch.object(unittest.defaultTestLoader, 'loadTestsFromModule',
-                              side_effect=synthetic_suite),
-            redirect_stdout(output),
-        ):
-            code = scorer.main()
-        return code, json.loads(output.getvalue())
+        with tempfile.TemporaryDirectory() as temporary:
+            result_path = Path(temporary) / 'result.json'
+            with (
+                mock.patch.object(sys, 'argv',
+                                  ['score.py', '--worker', str(result_path), '--workspace', str(PILOT)]),
+                mock.patch.dict(scorer.os.environ),
+                mock.patch.object(unittest.defaultTestLoader, 'loadTestsFromModule',
+                                  side_effect=synthetic_suite),
+                redirect_stdout(output),
+            ):
+                code = scorer.main()
+            self.assertEqual(output.getvalue(), '')
+            return code, json.loads(result_path.read_text(encoding='utf-8'))
 
     def test_seventeen_passes_and_one_expected_failure_are_rejected(self):
         code, result = self.run_stubbed_worker()

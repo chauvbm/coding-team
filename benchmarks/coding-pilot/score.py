@@ -1,12 +1,15 @@
 """Run the published pilot acceptance in a fresh Python process for one workspace."""
 import argparse
+import codecs
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -138,37 +141,110 @@ def score(workspace, acceptance=None):
             'expected_failures': len(result.expectedFailures)}
 
 
+@contextmanager
+def diagnostic_log():
+    # Reopening gives the reader its own offset while descendants may still write.
+    if os.name == 'nt':
+        def share_delete(path, flags):
+            return os.open(path, flags | os.O_TEMPORARY)
+
+        with tempfile.TemporaryFile() as writer, open(writer.name, 'rb', opener=share_delete) as reader:
+            yield writer, reader
+    else:
+        with tempfile.NamedTemporaryFile(delete=False) as writer, ExitStack() as stack:
+            try:
+                reader = stack.enter_context(open(writer.name, 'rb'))
+            finally:
+                # Unlink while both handles are open, before collecting any results.
+                Path(writer.name).unlink(missing_ok=True)
+            yield writer, reader
+
+
+def forward_diagnostics(*logs, console_encoding=None):
+    # Disk-backed streams avoid pipe EOF waits if a worker leaves descendants.
+    # Preserve raw diagnostic bytes unless writing to a text-only stream or Windows console.
+    target = getattr(sys.stderr, 'buffer', None)
+    encoding = console_encoding or ('utf-8' if target is None else None)
+    for log in logs:
+        remaining = os.fstat(log.fileno()).st_size
+        log.seek(0)
+        decoder = codecs.getincrementaldecoder(encoding)(errors='replace') if encoding else None
+        while remaining:
+            chunk = log.read(min(remaining, 64 * 1024))
+            if not chunk:
+                break
+            if decoder is None:
+                target.write(chunk)
+            else:
+                sys.stderr.write(decoder.decode(chunk))
+            remaining -= len(chunk)
+        if decoder is not None:
+            sys.stderr.write(decoder.decode(b'', final=True))
+    sys.stderr.flush()
+
+
+def worker(args, mode):
+    try:
+        with redirect_stdout(sys.stderr):
+            payload = score(args.workspace, args.acceptance)
+        return payload, 0 if payload['accepted'] else 1
+    except Exception as error:
+        return {'acceptance_mode': mode, 'accepted': False, 'execution_error': str(error)}, 2
+
+
+def run_worker(args, mode):
+    failure = {'acceptance_mode': mode, 'accepted': False}
+    try:
+        with (tempfile.TemporaryDirectory(prefix='coding-pilot-score-') as directory,
+              diagnostic_log() as (stdout, stdout_reader), diagnostic_log() as (stderr, stderr_reader)):
+            result_path = Path(directory) / 'result.json'
+            command = [sys.executable, str(Path(__file__).resolve()),
+                       '--worker', str(result_path), '--workspace', str(args.workspace.resolve())]
+            if args.acceptance is not None:
+                command += ['--acceptance', str(args.acceptance.resolve())]
+            # Redirecting a Windows console stream to a file changes Python's default encoding.
+            console_encoding = sys.stderr.encoding if os.name == 'nt' and sys.stderr.isatty() else None
+            env = dict(os.environ, PYTHONIOENCODING=console_encoding) if console_encoding else None
+            try:
+                run = subprocess.run(command, stdout=stdout, stderr=stderr, env=env, timeout=60)
+            finally:
+                forward_diagnostics(stdout_reader, stderr_reader, console_encoding=console_encoding)
+            payload = json.loads(result_path.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict) or not isinstance(payload.get('accepted'), bool):
+            raise ValueError('worker did not emit an acceptance object')
+        code = run.returncode
+        if code in (0, 1) and (type(payload.get('tests_run')) is not int or payload['tests_run'] < 0
+                              or not isinstance(payload.get('tasks'), dict)):
+            raise ValueError('worker did not emit a test report')
+        success = payload['accepted']
+        if payload.get('acceptance_mode') != mode or (mode == 'diagnostic' and success):
+            raise ValueError('worker acceptance mode mismatch')
+        if (code not in (0, 1, 2) or (code == 0) != success
+                or (code == 2) != ('execution_error' in payload)
+                or (code == 2 and not isinstance(payload['execution_error'], str))):
+            raise ValueError(f'worker exit/result mismatch (exit {code})')
+        return payload, code
+    except subprocess.TimeoutExpired as error:
+        return {**failure, 'execution_error': f'Acceptance worker timed out after {error.timeout} seconds'}, 2
+    except Exception as error:
+        return {**failure, 'execution_error': f'{type(error).__name__}: {error}'}, 2
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--workspace', required=True, type=Path)
     parser.add_argument('--acceptance', type=Path,
                         help='diagnostic fixture only; cannot earn frozen acceptance')
-    parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     mode = 'frozen' if args.acceptance is None else 'diagnostic'
-    if not args.worker:
-        command = [sys.executable, str(Path(__file__).resolve()), '--worker',
-                   '--workspace', str(args.workspace.resolve())]
-        if args.acceptance is not None:
-            command += ['--acceptance', str(args.acceptance.resolve())]
-        # Let diagnostics go directly to stderr; keep JSON bytes until the worker exits.
-        try:
-            process = subprocess.run(command, stdout=subprocess.PIPE, timeout=60)
-        except subprocess.TimeoutExpired as error:
-            message = f'Acceptance worker timed out after {error.timeout} seconds'
-            print(json.dumps({'acceptance_mode': mode, 'accepted': False, 'execution_error': message}))
-            return 2
-        sys.stdout.buffer.write(process.stdout)
-        return process.returncode
-    try:
-        # Keep fixture import and test output away from the worker's JSON payload.
-        with redirect_stdout(sys.stderr):
-            result = score(args.workspace, args.acceptance)
-        print(json.dumps(result, indent=2))
-        return 0 if result['accepted'] else 1
-    except Exception as error:
-        print(json.dumps({'acceptance_mode': mode, 'accepted': False, 'execution_error': str(error)}))
-        return 2
+    if args.worker is not None:
+        payload, code = worker(args, mode)
+        args.worker.write_text(json.dumps(payload), encoding='utf-8')
+    else:
+        payload, code = run_worker(args, mode)
+        print(json.dumps(payload, indent=2))
+    return code
 
 
 if __name__ == '__main__':

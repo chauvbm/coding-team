@@ -45,6 +45,11 @@ change those operational files. `freeze.json` records the contract/source hashes
 five pairs, randomized dispatch order, budgets and unmatched-compute limitation.
 The task and acceptance were clarified and independently reviewed before dispatch.
 
+The historical scorer is preserved byte-for-byte in `score-frozen.py`. Its
+checksum remains under `score.py` in `freeze.json`. Replays use the current
+`score.py`, which isolates worker diagnostics from the JSON result without
+changing the acceptance contract.
+
 | Condition | Fully accepted trials | Acceptance in each trial | Native workers per trial | Observed delivery median |
 | --- | --- | --- | --- | --- |
 | CONTROL, coder/self-check | 5/5 | 28/28 in all five | 1 | 89.45 s |

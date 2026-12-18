@@ -1,13 +1,15 @@
 """Replay frozen maintenance acceptance in a separate process; no agent invocation."""
 import argparse
+import codecs
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -46,22 +48,49 @@ class Results(unittest.TestResult):
         self.successes[test.id()] += 1
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--workspace', type=Path, required=True)
-    parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    if not args.worker:
-        # Let diagnostics go directly to stderr; keep JSON bytes until the worker exits.
-        try:
-            run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker',
-                '--workspace', str(args.workspace.resolve())], stdout=subprocess.PIPE, timeout=120)
-        except subprocess.TimeoutExpired as error:
-            print(json.dumps({'accepted': False,
-                'execution_error': f'Maintenance acceptance timed out after {error.timeout} seconds'}))
-            return 2
-        sys.stdout.buffer.write(run.stdout)
-        return run.returncode
+@contextmanager
+def diagnostic_log():
+    # Reopening gives the reader its own offset while descendants may still write.
+    if os.name == 'nt':
+        def share_delete(path, flags):
+            return os.open(path, flags | os.O_TEMPORARY)
+
+        with tempfile.TemporaryFile() as writer, open(writer.name, 'rb', opener=share_delete) as reader:
+            yield writer, reader
+    else:
+        with tempfile.NamedTemporaryFile(delete=False) as writer, ExitStack() as stack:
+            try:
+                reader = stack.enter_context(open(writer.name, 'rb'))
+            finally:
+                # Unlink while both handles are open, before collecting any results.
+                Path(writer.name).unlink(missing_ok=True)
+            yield writer, reader
+
+
+def forward_diagnostics(*logs, console_encoding=None):
+    # Disk-backed streams avoid pipe EOF waits if a worker leaves descendants.
+    # Preserve raw diagnostic bytes unless writing to a text-only stream or Windows console.
+    target = getattr(sys.stderr, 'buffer', None)
+    encoding = console_encoding or ('utf-8' if target is None else None)
+    for log in logs:
+        remaining = os.fstat(log.fileno()).st_size
+        log.seek(0)
+        decoder = codecs.getincrementaldecoder(encoding)(errors='replace') if encoding else None
+        while remaining:
+            chunk = log.read(min(remaining, 64 * 1024))
+            if not chunk:
+                break
+            if decoder is None:
+                target.write(chunk)
+            else:
+                sys.stderr.write(decoder.decode(chunk))
+            remaining -= len(chunk)
+        if decoder is not None:
+            sys.stderr.write(decoder.decode(b'', final=True))
+    sys.stderr.flush()
+
+
+def worker(args):
     try:
         os.environ['MAINTENANCE_WORKSPACE'] = str(args.workspace.resolve())
         with redirect_stdout(sys.stderr):
@@ -76,18 +105,68 @@ def main():
                             for test, detail in result.skipped)
         passed = (result.wasSuccessful() and not result.expectedFailures and coverage_only
                   and result.started == FROZEN_IDS and result.successes + skipped_ids == FROZEN_IDS)
-        print(json.dumps({'tests_run': result.testsRun, 'skipped': len(result.skipped),
+        payload = {'tests_run': result.testsRun, 'skipped': len(result.skipped),
             'passed_available_checks': passed, 'accepted': passed and result.successes == FROZEN_IDS,
             'expected_failures': len(result.expectedFailures),
             'missing_successful_ids': sorted((FROZEN_IDS - result.successes).elements()),
             'unexpected_successful_ids': sorted((result.successes - FROZEN_IDS).elements()),
             'failures': [{'test': test.id(), 'detail': detail}
                          for test, detail in result.failures + result.errors + result.expectedFailures],
-            'coverage_limits': [detail for _, detail in result.skipped]}, indent=2))
-        return 0 if passed else 1
+            'coverage_limits': [detail for _, detail in result.skipped]}
+        return payload, 0 if passed else 1
     except Exception as error:
-        print(json.dumps({'accepted': False, 'execution_error': str(error)}))
-        return 2
+        return {'accepted': False, 'execution_error': str(error)}, 2
+
+
+def run_worker(args):
+    try:
+        with (tempfile.TemporaryDirectory(prefix='repository-maintenance-score-') as directory,
+              diagnostic_log() as (stdout, stdout_reader), diagnostic_log() as (stderr, stderr_reader)):
+            result_path = Path(directory) / 'result.json'
+            command = [sys.executable, str(Path(__file__).resolve()),
+                       '--worker', str(result_path), '--workspace', str(args.workspace.resolve())]
+            # Redirecting a Windows console stream to a file changes Python's default encoding.
+            console_encoding = sys.stderr.encoding if os.name == 'nt' and sys.stderr.isatty() else None
+            env = dict(os.environ, PYTHONIOENCODING=console_encoding) if console_encoding else None
+            try:
+                run = subprocess.run(command, stdout=stdout, stderr=stderr, env=env, timeout=120)
+            finally:
+                forward_diagnostics(stdout_reader, stderr_reader, console_encoding=console_encoding)
+            payload = json.loads(result_path.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict) or not isinstance(payload.get('accepted'), bool):
+            raise ValueError('worker did not emit an acceptance object')
+        code = run.returncode
+        if code in (0, 1) and (type(payload.get('tests_run')) is not int or payload['tests_run'] < 0
+                              or not isinstance(payload.get('failures'), list)):
+            raise ValueError('worker did not emit a test report')
+        # Symlink coverage limits may pass available checks without full acceptance.
+        success = payload.get('passed_available_checks', False)
+        if ((code != 2 and not isinstance(payload.get('passed_available_checks'), bool))
+                or (payload['accepted'] and not success) or (code == 2 and success)):
+            raise ValueError('worker maintenance acceptance mismatch')
+        if (code not in (0, 1, 2) or (code == 0) != success
+                or (code == 2) != ('execution_error' in payload)
+                or (code == 2 and not isinstance(payload['execution_error'], str))):
+            raise ValueError(f'worker exit/result mismatch (exit {code})')
+        return payload, code
+    except subprocess.TimeoutExpired as error:
+        return {'accepted': False, 'execution_error': f'Maintenance acceptance timed out after {error.timeout} seconds'}, 2
+    except Exception as error:
+        return {'accepted': False, 'execution_error': f'{type(error).__name__}: {error}'}, 2
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--workspace', type=Path, required=True)
+    parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.worker is not None:
+        payload, code = worker(args)
+        args.worker.write_text(json.dumps(payload), encoding='utf-8')
+    else:
+        payload, code = run_worker(args)
+        print(json.dumps(payload, indent=2))
+    return code
 
 
 if __name__ == '__main__':

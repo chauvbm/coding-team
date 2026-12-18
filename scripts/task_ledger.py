@@ -345,7 +345,43 @@ def validate(state, *, inspect_paths=True):
                         and has_review_context(event.get('baseline')),
                         'invalid audit append provenance')
                 last = positions[item_id]
+    originator_role_repairs(state)
     return state
+
+
+def validate_new_originator_roles(state, previous=None):
+    """Tolerate a persisted malformed role, but never author another one."""
+    known = {i['id']: len(i['originators']) for i in previous['issues']} if previous is not None else {}
+    for issue in state['issues']:
+        for origin in issue['originators'][known.get(issue['id'], 0):]:
+            require('role' not in origin or nonempty(origin['role']), 'originator role must be a nonempty string')
+
+
+def originator_role_repairs(state):
+    """Return audited role corrections without changing original attribution."""
+    issues = {issue['id']: issue for issue in state['issues']}
+    repairs = {}
+    for event in state['audit']:
+        if event['action'] != 'repair-originator-role' and 'originator_role_repair' not in event:
+            continue
+        payload = event.get('originator_role_repair')
+        origin = role_repair_target(issues, payload)
+        key = payload['id'], payload['originator_index']
+        require(event['action'] == 'repair-originator-role' and key not in repairs
+                and not nonempty(origin.get('role')), 'invalid or duplicate audit originator role repair')
+        repairs[key] = payload['role']
+    return repairs
+
+
+def role_repair_target(issues, payload):
+    fields(payload, ('id', 'role', 'evidence'), 'originator role repair')
+    require(set(payload) == {'id', 'originator_index', 'role', 'evidence'},
+            'originator role repair requires an exact issue and originator index')
+    index = payload['originator_index']
+    issue = issues.get(payload['id'])
+    require(issue is not None and type(index) is int and 0 <= index < len(issue['originators']),
+            'unknown issue or originator index for role repair')
+    return issue['originators'][index]
 
 
 def direct_final_rejection(review, baseline):
@@ -407,20 +443,66 @@ def within_recovery_limits(counters, limits):
                     for v in counters.get('recoveries', {}).values()))
 
 
-def authorized_transfer(transfer, baseline, counters, deadlines, limits):
+def transfer_terms_apply(transfer, baseline, counters, deadlines, limits):
     key = transfer['recovery_key']
     deadline = deadlines.get(key, {})
     used = counters.get('recoveries', {}).get(key, {}).get('used', 0)
-    return (current(transfer, baseline) and 'writers' in baseline and transfer['to'] not in baseline['writers']
+    return ('writers' in baseline and transfer['to'] not in baseline['writers']
             and transfer['attempt'] <= min(used, limits['recovery_per_role_or_operation'])
             and (deadline.get('reviewer'), deadline.get('role'), deadline.get('scope')) ==
                 (transfer['from'], transfer['role'], transfer['scope']))
+
+
+def authorized_transfer(transfer, baseline, counters, deadlines, limits):
+    return current(transfer, baseline) and transfer_terms_apply(transfer, baseline, counters, deadlines, limits)
+
+
+def final_duty(record, person):
+    return record[person], record['role'], record['scope']
+
+
+def audited_final_transfers(state, authority):
+    """Prove a bounded handoff followed an outstanding final duty, not a baseline."""
+    duties = {r['id']: final_duty(r, 'reviewer') for r in state['reviews']
+              if r['role'] in FINAL_ROLES and r['verdict'] == 'REJECTED'}
+    audit = state['audit']
+    inherited = []
+    for transfer in state['transfers']:
+        if transfer['role'] not in FINAL_ROLES or current(transfer, authority.baseline):
+            continue
+        handoff = authority.transfer_events.get(transfer['id'])
+        if handoff is None or not current(transfer, handoff['baseline']):
+            continue  # No proof this appointment was recorded for its claimed tuple.
+        prior = handoff
+        crossed = False
+        duty = final_duty(transfer, 'from')
+        for entry in audit[handoff['revision'] + 1:]:
+            next_baseline = entry.get('baseline')
+            if not has_review_context(next_baseline):
+                break
+            if not current(prior['baseline'], next_baseline):
+                if not any(duties[item_id] == duty for item_id in entry.get('final_dissent_carried', [])):
+                    break  # No demonstrated carry, or the obligation was already resolved.
+                # The outgoing revision must already prove the used attempt and
+                # original deadline; the incoming revision cannot authorize it.
+                if not crossed and not authority.unique_outgoing_appointment(transfer, state['transfers'], prior):
+                    break
+                crossed = True
+            prior = entry
+        else:
+            # Require the current audited revision to retain the appointment's
+            # terms. An unaudited writer edit cannot reassign the duty.
+            if (crossed and current(prior['baseline'], authority.baseline)
+                    and authority.has_transfer_terms(transfer, prior)):
+                inherited.append(transfer)
+    return inherited
 
 
 class ReviewAuthority:
     def __init__(self, baseline, transfers, counters, deadlines, limits, review_events, transfer_events,
                  later_baselines):
         self.baseline, self.deadlines, self.limits = baseline, deadlines, limits
+        self.counters = counters
         self.review_events, self.transfer_events = review_events, transfer_events
         self.later_baselines = later_baselines
         self.recovery_ok = within_recovery_limits(counters, limits)
@@ -431,29 +513,57 @@ class ReviewAuthority:
     def applicable_review(self, review):
         return applicable_at_recording(review, self.review_events, self.later_baselines)
 
-    def accepted(self, review):
-        if not approved(review, self.baseline):
-            return False
+    def has_transfer_terms(self, transfer, event):
+        counters = event.get('counters', {})
+        deadlines = event.get('review_deadlines', {})
+        return (within_recovery_limits(counters, self.limits)
+                and same_json(deadlines.get(transfer['recovery_key']), self.deadlines.get(transfer['recovery_key']))
+                and transfer_terms_apply(transfer, event['baseline'], counters, deadlines, self.limits))
+
+    def has_current_transfer_terms(self, transfer):
+        return self.recovery_ok and transfer_terms_apply(
+            transfer, self.baseline, self.counters, self.deadlines, self.limits)
+
+    def unique_outgoing_appointment(self, appointment, transfers, outgoing):
+        duty = final_duty(appointment, 'from')
+        applicable = []
+        for candidate in transfers:
+            if final_duty(candidate, 'from') != duty or not current(candidate, outgoing['baseline']):
+                continue
+            recorded = self.transfer_events.get(candidate['id'])
+            if recorded is not None and recorded['revision'] > outgoing['revision']:
+                continue
+            if (applicable_at_recording(candidate, self.transfer_events, self.later_baselines)
+                    and self.has_transfer_terms(candidate, outgoing)):
+                applicable.append(candidate)
+        return applicable == [appointment]
+
+    def review_terms_apply(self, review, *, carried_transfer=None):
         if review['role'] in ('QA', 'FinalQA') and review['reviewer'] in self.baseline['writers']:
             return False
-        inherited = [t for t in self.transfers if (t['to'], t['role'], t['scope']) ==
-                     (review['reviewer'], review['role'], review['scope'])]
+        inherited = [t for t in self.transfers if final_duty(t, 'to') == final_duty(review, 'reviewer')]
+        if carried_transfer is not None:
+            if not self.has_current_transfer_terms(carried_transfer):
+                return False
+            inherited.append(carried_transfer)
         recorded = self.review_events.get(review['id'])
         for transfer in inherited:
             handoff = self.transfer_events.get(transfer['id'])
-            # A managed append is necessarily after any legacy transfer. Legacy
+            # A managed append is necessarily after a legacy transfer. Legacy
             # reviews cannot prove order relative to even a legacy transfer.
             if recorded is None or (handoff is not None and recorded['revision'] < handoff['revision']):
                 return False
-            counters = recorded.get('counters', {})
-            if (not within_recovery_limits(counters, self.limits)
-                    or not authorized_transfer(transfer, recorded['baseline'], counters,
-                                               recorded.get('review_deadlines', {}), self.limits)):
+            if (not current(review, recorded['baseline'])
+                    or (transfer is not carried_transfer and not current(transfer, recorded['baseline']))
+                    or not self.has_transfer_terms(transfer, recorded)):
                 return False  # Later recovery/deadline entries cannot authorize earlier review evidence.
             if ('verified_at' not in review or timestamp(review['verified_at']) >
                     timestamp(self.deadlines[transfer['recovery_key']]['at'])):
                 return False
         return True
+
+    def accepted(self, review, *, carried_transfer=None):
+        return approved(review, self.baseline) and self.review_terms_apply(review, carried_transfer=carried_transfer)
 
     def responsible(self, person, role, scope):
         matches = [t for t in self.transfers if (t['from'], t['role'], t['scope']) == (person, role, scope)]
@@ -467,7 +577,7 @@ def final_role(baseline):
     return 'SelfCheck' if verification_policy(baseline) == 'self_check' else 'FinalQA'
 
 
-def outstanding_final_dissent(reviews, pending, authority, is_bound):
+def outstanding_final_dissent(reviews, pending, authority, is_bound, carried_transfers=()):
     latest = {}
     pending = pending.copy()
     for index, review in reviews:
@@ -475,11 +585,18 @@ def outstanding_final_dissent(reviews, pending, authority, is_bound):
         latest[key] = (index, review)
         if review['role'] == final_role(authority.baseline) and review['verdict'] == 'REJECTED':
             pending[key] = max(index, pending.get(key, -1))
-    for (reviewer, role, scope), rejected_at in list(pending.items()):
-        person = authority.responsible(reviewer, role, scope)
+    for duty, rejected_at in list(pending.items()):
+        reviewer, role, scope = duty
+        carried = [t for t in carried_transfers if final_duty(t, 'from') == duty]
+        applicable = [t for t in authority.transfers if final_duty(t, 'from') == duty] + carried
+        if len(applicable) > 1:
+            continue  # Never pick a winner from ambiguous appointments.
+        person = applicable[0]['to'] if applicable else reviewer
         confirmation = latest.get((person, role, scope))
-        if confirmation and confirmation[0] > rejected_at and authority.accepted(confirmation[1]) and is_bound(confirmation[1]):
-            del pending[reviewer, role, scope]
+        if (confirmation and confirmation[0] > rejected_at
+                and authority.accepted(confirmation[1], carried_transfer=carried[0] if carried else None)
+                and is_bound(confirmation[1])):
+            del pending[duty]
     return pending
 
 
@@ -539,11 +656,27 @@ def final_dissent(state, limits, authority, is_fresh):
         pending = {(r['reviewer'], r['role'], r['scope']): index for index, r in enumerate(state['reviews'])
                    if r['id'] in carried_ids}
     current_reviews = by_baseline.get(baseline_key(authority.baseline), ())
-    return outstanding_final_dissent(current_reviews, pending, authority, is_fresh)
+    return outstanding_final_dissent(current_reviews, pending, authority, is_fresh,
+                                     audited_final_transfers(state, authority))
 
 
 def fresh_binding(review, observed):
     return observed is not None and review.get('freshness') == observed
+
+
+def applicable_issue_reviews(issue, authority, reviews, reopened):
+    issue_id = issue['id']
+    reopened_at = reopened.get(issue_id)
+    issue_reviews = [r for r in reviews if r['scope'] == issue['scope'] and issue_id in r['issues']]
+    eligible = [r for r in issue_reviews if reopened_at is None or
+                (r['id'] in authority.review_events and authority.review_events[r['id']]['revision'] > reopened_at)]
+    return issue_reviews, eligible
+
+
+def inferred_originator_roles(reviewer, scope, eligible, authority):
+    return {r['role'] for r in eligible if r['reviewer'] == reviewer or
+            (r['reviewer'] == authority.responsible(reviewer, r['role'], scope)
+             and authority.review_terms_apply(r))}
 
 
 def readiness(state, ledger_path=None):
@@ -560,7 +693,6 @@ def readiness(state, ledger_path=None):
     block((c['repairs']['reserved'] > d['repair_batches'] or any(v['reserved'] > d['repair_attempts_per_defect'] for v in c['defects'].values())) and not extension, 'repair allowance exceeded without continuation claim')
     block(c['diagnostics']['reserved'] > d['diagnostic_dispatches'], 'diagnostic allowance exceeded')
     authority = review_authority(state, d)
-    review_events = authority.review_events
     block(not authority.recovery_ok, 'recovery allowance exceeded')
     block(state['operating_state'] in ('STOP_HOLD', 'PAUSED'), 'operating state is ' + state['operating_state'])
     reviews = [r for r in state['reviews'] if current(r, b) and authority.applicable_review(r)]
@@ -578,25 +710,36 @@ def readiness(state, ledger_path=None):
               'missing current applicable approval: ' + request['role'] + '/' + request['scope'])
     material_evidence = {}
     reopened = reopening_revisions(state)
+    repairs = originator_role_repairs(state)
     for issue in state['issues']:
+        issue_id, scope = issue['id'], issue['scope']
+        issue_reviews, eligible = applicable_issue_reviews(issue, authority, reviews, reopened)
+        obligations = set()
+        unresolved_roles = False
+        for index, origin in enumerate(issue['originators']):
+            role = repairs.get((issue_id, index), origin.get('role'))
+            if not nonempty(role):
+                if 'role' in origin:
+                    block(True, 'malformed originator role; repair-originator-role for issue: ' + issue_id)
+                    unresolved_roles = True
+                    continue
+                possible = inferred_originator_roles(origin['reviewer'], scope, eligible, authority)
+                if len(possible) != 1:
+                    unresolved_roles = True
+                    continue
+                role = next(iter(possible))
+            obligations.add((origin['reviewer'], role))
         if issue['severity'] not in MATERIAL_SEVERITIES:
             continue
-        issue_id = issue['id']
-        reopened_at = reopened.get(issue_id)
-        issue_reviews = [r for r in reviews if r['scope'] == issue['scope'] and issue_id in r['issues']]
-        eligible = [r for r in issue_reviews if reopened_at is None
-                    or (r['id'] in review_events and review_events[r['id']]['revision'] > reopened_at)]
         closure = next((r for r in eligible if r['id'] == issue.get('closed_by')), None)
-        accepted = (issue['status'] == 'RESOLVED' and closure is not None
+        accepted = (not unresolved_roles and issue['status'] == 'RESOLVED' and closure is not None
                     and closure['role'] in ('QA', 'FinalQA') and authority.accepted(closure))
         if accepted:
-            obligations = {(origin['reviewer'], origin.get('role', closure['role']))
-                           for origin in issue['originators']}
             obligations.add((closure['reviewer'], closure['role']))
             obligations.update((r['reviewer'], r['role']) for r in issue_reviews if r['verdict'] == 'REJECTED')
             evidence = []
             for reviewer, role in obligations:
-                person = authority.responsible(reviewer, role, issue['scope'])
+                person = authority.responsible(reviewer, role, scope)
                 confirmations = [r for r in eligible if (r['reviewer'], r['role']) == (person, role)]
                 if not confirmations or not authority.accepted(confirmations[-1]):
                     accepted = False
@@ -793,7 +936,8 @@ def transition(old, new, *, repair_responsibilities=False, resuming=False):
         for key in ('scope', 'severity', 'closure_criteria'):
             require(updated[key] == issue[key], 'original issue field cannot change: ' + key)
         for key in ('originators', 'aliases'):
-            require(updated[key][:len(issue[key])] == issue[key], 'issue attribution cannot be rewritten')
+            require(same_json(updated[key][:len(issue[key])], issue[key]), 'issue attribution cannot be rewritten')
+    validate_new_originator_roles(new, old)
     monotonic(old['counters'], new['counters'])
 
 
@@ -841,6 +985,7 @@ def initialize(path, candidate, reason='initial baseline'):
         event(state, 'init', reason)
         validate_review_write(state, path)
         validate_new_cancellations(state)
+        validate_new_originator_roles(state)
         bind_new_reviews(state, ledger_path=path)
         result = readiness(state, path)
         save(path, state)
@@ -888,6 +1033,32 @@ def repair_responsibilities(path, payload, expected_revision, reason, backup):
             stream.write(original)
             stream.flush()
             os.fsync(stream.fileno())
+        save(path, new)
+        return result
+
+
+def repair_originator_role(path, payload, expected_revision, reason):
+    """Preserve a legacy originator verbatim and append a sourced role correction."""
+    with locked(path):
+        old = validate(read_json(path))
+        require(type(expected_revision) is int and old['revision'] == expected_revision, 'stale expected revision')
+        issues = {i['id']: i for i in old['issues']}
+        origin = role_repair_target(issues, payload)
+        issue = issues[payload['id']]
+        key = payload['id'], payload['originator_index']
+        require(not nonempty(origin.get('role')) and key not in originator_role_repairs(old),
+                'originator role repair only applies to an unresolved role')
+        if 'role' not in origin:
+            authority = review_authority(old, defaults())
+            reviews = [r for r in old['reviews'] if current(r, old['baseline']) and authority.applicable_review(r)]
+            _, eligible = applicable_issue_reviews(issue, authority, reviews, reopening_revisions(old))
+            require(len(inferred_originator_roles(origin['reviewer'], issue['scope'], eligible, authority)) != 1,
+                    'originator role already resolves from issue-specific evidence')
+        new = copy.deepcopy(old)
+        new['revision'] += 1
+        event(new, 'repair-originator-role', reason, old)
+        new['audit'][-1]['originator_role_repair'] = copy.deepcopy(payload)
+        result = readiness(new, path)
         save(path, new)
         return result
 
@@ -1005,7 +1176,7 @@ def mutate(path, action, expected_revision, reason, payload=None, *, counter_nam
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
-    operations = ('record-review', 'add-issue', 'update-issue', 'consume-budget')
+    operations = ('record-review', 'add-issue', 'update-issue', 'consume-budget', 'repair-originator-role')
     for name in ('init', 'update', 'check', 'repair-responsibilities', 'resume') + operations:
         command = sub.add_parser(name)
         command.add_argument('--ledger', required=True, type=Path)
@@ -1033,6 +1204,8 @@ def main(argv=None):
         elif args.action == 'repair-responsibilities':
             result = repair_responsibilities(args.ledger, read_json(args.input), args.expected_revision,
                                              args.reason, args.backup)
+        elif args.action == 'repair-originator-role':
+            result = repair_originator_role(args.ledger, read_json(args.input), args.expected_revision, args.reason)
         elif args.action == 'resume':
             result = resume(args.ledger, read_json(args.input), args.expected_revision, args.reason)
         elif args.action == 'consume-budget':

@@ -1,6 +1,6 @@
 """Replay coordinator-held cross-module acceptance without network or model calls."""
 import argparse
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -116,37 +116,83 @@ def worker(workspace):
             'captured_output': captured.getvalue()[-8000:]}, 2
 
 
+@contextmanager
+def diagnostic_log():
+    # Reopening gives the reader its own offset while descendants may still write.
+    if os.name == 'nt':
+        def share_delete(path, flags):
+            return os.open(path, flags | os.O_TEMPORARY)
+
+        with tempfile.TemporaryFile() as writer, open(writer.name, 'rb', opener=share_delete) as reader:
+            yield writer, reader
+    else:
+        with tempfile.NamedTemporaryFile(delete=False) as writer, ExitStack() as stack:
+            try:
+                reader = stack.enter_context(open(writer.name, 'rb'))
+            finally:
+                # Unlink while both handles are open, before collecting any results.
+                Path(writer.name).unlink(missing_ok=True)
+            yield writer, reader
+
+
+def diagnostic_tail(log):
+    # UTF-8 takes up to four bytes per character. Match the previous newline normalization.
+    size = os.fstat(log.fileno()).st_size
+    length = min(size, 8000 * 4)
+    log.seek(size - length)
+    output = log.read(length).decode('utf-8', errors='replace')
+    return output.replace('\r\n', '\n').replace('\r', '\n')[-8000:]
+
+
+def run_worker(workspace):
+    diagnostics = {}
+    try:
+        # Windows descendants can retain a handle to their cwd after the worker is killed.
+        # Clean up that directory best-effort without masking the outcome or sharing the result path.
+        with (tempfile.TemporaryDirectory(prefix='cross-module-score-') as directory,
+              tempfile.TemporaryDirectory(prefix='cross-module-cwd-',
+                                          ignore_cleanup_errors=os.name == 'nt') as workdir,
+              diagnostic_log() as (stdout, stdout_reader), diagnostic_log() as (stderr, stderr_reader)):
+            result_path = Path(directory) / 'result.json'
+            try:
+                # Separate disk-backed diagnostics avoid waiting on descendant-owned pipes.
+                completed = subprocess.run([sys.executable, '-I', '-B', str(Path(__file__).resolve()),
+                    '--worker', str(result_path), '--workspace', str(workspace.resolve())], cwd=workdir,
+                    stdout=stdout, stderr=stderr, timeout=45)
+            finally:
+                for key, log in (('worker_stdout', stdout_reader), ('worker_stderr', stderr_reader)):
+                    if output := diagnostic_tail(log):
+                        diagnostics[key] = output
+            payload = json.loads(result_path.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict) or not isinstance(payload.get('accepted'), bool):
+            raise ValueError('worker did not emit an acceptance object')
+        code = completed.returncode
+        if code in (0, 1) and (type(payload.get('tests_run')) is not int or payload['tests_run'] < 0
+                              or not isinstance(payload.get('tests'), list)):
+            raise ValueError('worker did not emit a test report')
+        if (code not in (0, 1, 2) or payload['accepted'] != (code == 0)
+                or (code == 2) != ('execution_error' in payload)
+                or (code == 2 and not isinstance(payload['execution_error'], str))):
+            payload, code = {'accepted': False, 'execution_error': 'worker exit/result mismatch',
+                             'worker_exit': code}, 2
+    except subprocess.TimeoutExpired:
+        payload, code = {'accepted': False, 'execution_error': 'acceptance exceeded 45 seconds'}, 2
+    except BaseException as error:
+        payload, code = {'accepted': False, 'execution_error': type(error).__name__ + ': ' + str(error)}, 2
+    return {**payload, **diagnostics}, code
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--workspace', type=Path, required=True)
-    parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--worker', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    workspace = args.workspace.resolve()
-    if args.worker:
-        payload, code = worker(workspace)
+    if args.worker is not None:
+        payload, code = worker(args.workspace.resolve())
+        args.worker.write_text(json.dumps(payload), encoding='utf-8')
     else:
-        try:
-            with tempfile.TemporaryDirectory(prefix='cross-module-score-') as directory:
-                completed = subprocess.run([sys.executable, '-I', '-B', str(Path(__file__).resolve()),
-                    '--worker', '--workspace', str(workspace)], cwd=directory,
-                    capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45)
-            payload = json.loads(completed.stdout)
-            if not isinstance(payload, dict) or not isinstance(payload.get('accepted'), bool):
-                raise ValueError('worker did not emit an acceptance object')
-            code = completed.returncode
-            if code not in (0, 1, 2) or (payload['accepted'] != (code == 0)):
-                payload = {'accepted': False, 'execution_error': 'worker exit/result mismatch',
-                    'worker_exit': code}
-                code = 2
-            if completed.stderr:
-                payload['worker_stderr'] = completed.stderr[-8000:]
-        except subprocess.TimeoutExpired:
-            payload, code = {'accepted': False,
-                'execution_error': 'acceptance exceeded 45 seconds'}, 2
-        except BaseException as error:
-            payload, code = {'accepted': False,
-                'execution_error': type(error).__name__ + ': ' + str(error)}, 2
-    print(json.dumps(payload, indent=2, ensure_ascii=True))
+        payload, code = run_worker(args.workspace)
+        print(json.dumps(payload, indent=2, ensure_ascii=True))
     return code
 
 

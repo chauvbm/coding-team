@@ -87,6 +87,72 @@ class RuntimePackageTests(unittest.TestCase):
         self.assertEqual(json.loads(again.stdout.decode('utf-8')), {'error': 'output already exists'})
         self.assertEqual(output.read_bytes(), original)
 
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows')
+    def test_cli_records_git_head_from_unicode_source_under_cp1252(self):
+        git = shutil.which('git')
+        if git is None:
+            self.skipTest('requires Git for Windows')
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith('GIT_')}
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                   PYTHONUTF8='0', PYTHONIOENCODING='cp1252')
+        # Control subprocess's default text encoding even on non-CP1252 Windows systems.
+        launcher = (
+            "import locale, runpy, sys; "
+            "locale.getencoding = lambda: 'cp1252'; "
+            "locale.getpreferredencoding = lambda *args: 'cp1252'; "
+            "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
+
+        for index, suffix in enumerate(('\u00c1', '\u1ebf')):
+            with self.subTest(source=suffix):
+                source = self.root.with_name(f'source-{suffix}')
+                shutil.copytree(self.root, source, ignore=shutil.ignore_patterns('.git'))
+                script = source / 'scripts/build_runtime_package.py'
+                shutil.copyfile(builder.__file__, script)
+                shutil.copyfile(runtime_resources.__file__, script.with_name('runtime_resources.py'))
+
+                def git_stdout(*args):
+                    result = subprocess.run([git, '-C', str(source), *args], env=env,
+                                            capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    return result.stdout
+
+                git_stdout('init', '--quiet', '--template=')
+                git_stdout('-c', 'user.name=Runtime Package Test',
+                           '-c', 'user.email=runtime-package@example.invalid',
+                           'commit', '--quiet', '--allow-empty', '-m', 'fixture')
+                head = git_stdout('rev-parse', 'HEAD').strip().decode('ascii')
+                output = self.out.with_name(f'git-runtime-{index}.zip')
+
+                result = subprocess.run([sys.executable, '-B', '-c', launcher, str(script),
+                                         '--output', str(output)], env=env, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, b'')
+                self.assertEqual(result.stdout.decode('utf-8').splitlines(), [str(output)])
+                with zipfile.ZipFile(output) as archive:
+                    self.assertIsNone(archive.testzip())
+                    self.assertEqual(archive.read('coding-team/SKILL.md'), b'SKILL.md\n')
+                    manifest = json.loads(archive.read('coding-team/runtime-package.json'))
+                    self.assertEqual(manifest['source_git_head'], head)
+                self.assertIsNone(builder.source_revision(source / 'scripts'))
+
+    def test_source_revision_returns_only_full_hex_object_ids(self):
+        root = self.root.resolve()
+        top = subprocess.CompletedProcess([], 0, root.as_posix().encode('utf-8') + b'\r\n')
+        for stdout, expected in (
+            (b'a' * 40 + b'\r\n', 'a' * 40),
+            (b'b' * 64 + b'\n', 'b' * 64),
+            (b'a' * 39 + b'\n', None),
+            (b'g' * 40 + b'\n', None),
+            (b'\xff' + b'a' * 39 + b'\n', None),
+            (b'a' * 40 + b'\nextra\n', None),
+            (b'', None),
+        ):
+            with self.subTest(stdout=stdout), mock.patch.object(
+                    builder.subprocess, 'run',
+                    side_effect=(top, subprocess.CompletedProcess([], 0, stdout))):
+                self.assertEqual(builder.source_revision(root), expected)
+
     def test_extracted_package_can_be_rebuilt_without_git(self):
         for module in (builder, runtime_resources):
             script = Path(module.__file__)
