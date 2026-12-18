@@ -80,8 +80,23 @@ class CliTests(unittest.TestCase):
         for args in (('status',), ('command', '$coding-team status')):
             code, data, _ = self.run_cli(*args, '--platform', 'claude-code', env=session)
             self.assertEqual(code, 0, data)
-            self.assertEqual(data, {'platform': 'claude-code', 'chat_id': 's1', 'external_workers': {}})
+            self.assertEqual((data['platform'], data['chat_id'], data['external_workers']),
+                             ('claude-code', 's1', {}))
         self.assertFalse(self.state.exists())
+
+    def test_status_reports_catalog_capabilities_for_each_agent_role_variant(self):
+        catalog = json.loads((ROOT / 'agents' / 'roles' / 'roles.json').read_text(encoding='utf-8'))
+        expected = {
+            variant: {'description': role['description'], 'capabilities': capabilities}
+            for role in catalog['roles'].values()
+            for variant, capabilities in role['variants'].items()
+        }
+        for platform in ('codex', 'claude-code', 'antigravity'):
+            for args in (('status',), ('command', '/coding-team status')):
+                with self.subTest(platform=platform, args=args):
+                    code, data, _ = self.run_cli(*args, '--platform', platform)
+                    self.assertEqual(code, 0, data)
+                    self.assertEqual(data['agent_roles'], expected)
 
     def test_codex_agy_controls_scope_to_chat_and_workspace(self):
         code, installed, _ = self.run_cli('install', '--platform', 'codex')

@@ -8,7 +8,7 @@ Send commands in a chat where Coding Team is available. The Leader handles them 
 
 | Direct user command | Effect |
 | --- | --- |
-| `/coding-team status` | Show the platform, runtime chat and supported CLI worker settings |
+| `/coding-team status` | Show worker settings and capabilities by agent role for this chat |
 | `/coding-team help` | List the available commands |
 | `/coding-team agy on` | Let this Codex chat use Antigravity CLI in the current worktree |
 | `/coding-team agy off` | Stop new Antigravity CLI turns for this chat and worktree |
@@ -26,7 +26,17 @@ The chat ID comes from the host runtime. Codex supplies `CODEX_THREAD_ID`, Claud
 
 Codex on Windows supports Antigravity CLI and Dot. Both start OFF for each combination of actual Codex chat ID and canonical workspace path. The `all` controls update both settings in one transaction. The runner checks the selected provider's opt-in at launch. Turning a provider off stops new assignments. Started work retains its reservation until the Leader reconciles and acknowledges it. [CLI worker guide](cli-workers.md)
 
-Chat status reports the CLI setting under `external_workers`. `active_runs` counts turns for this chat. `workspace_busy` reports whether any CLI turn holds the worktree scope. Dot shows its saved pair or `null` under `model_settings`. `ready` means Dot is enabled and a pair is saved. Check `executable_found` and runtime eligibility separately. The standalone `status` operation returns the same view as the chat command. The app determines its skill availability independently of this output.
+### Worker status report
+
+Render `/coding-team status` in the user's language. Show the platform and reported workspace and say that activation applies to this chat and worktree. For each reported worker under `external_workers`, show ON or OFF, whether its executable was found, and the number of runs still held by this chat. These runs may be in progress or awaiting reconciliation or acknowledgment. For Dot, show its saved model and reasoning effort, or say that no pair is saved and setup is required if Dot is ON. Show activation and saved configuration as separate fields.
+
+Report whether the workspace is reserved across CLI workers and chats. If Dot's `room_busy` is true, say that its room is reserved in this profile even if this workspace is free. Include run IDs and states from `pending_runs` when present. If worker status is unavailable or the platform does not support these workers, report that result explicitly.
+
+Show a role table with one row for each variant under `agent_roles`. Use each variant's description and capabilities. Describe `write:assigned` as writing assigned source files, including UI source. Describe `write:tests` as writing assigned test files, `shell:checks` as running checks, and `browser_testing` as browser testing when the tools are available. For variants with no write capability, distinguish read-only review or analysis from verification that may run checks and produce permitted test artifacts. These are role contracts. Report live agent activity or runtime guarantees for a role only when independently known.
+
+When Dot is listed, explain that it coordinates workers assigned to these roles. Browser and Windows desktop interaction depends on the assignment, available tools and app permissions. Status checks local configuration, reservations and executable discovery. Account access, model availability and permissions for a particular assignment are checked separately.
+
+The standalone `status` operation returns the same data as the chat command. The app determines skill availability independently. [Dot worker guide](cli-workers.md#dot-worker)
 
 ## Dot worker picker
 

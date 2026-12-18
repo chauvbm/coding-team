@@ -49,7 +49,7 @@ Do not change modes to evade a gate or stopping condition.
 
 ## Chat controls
 
-Use Coding Team when the host makes the skill available and the task calls for this workflow. The app manages skill availability. For a direct chat control, call [`scripts/coding_team.py`](scripts/coding_team.py) with `command` and the complete user command. `/coding-team status` shows the current chat and supported CLI workers. `/coding-team help` lists the available commands. Handle worker opt-in only on a direct user request. [Chat controls](references/control-policy.md)
+Use Coding Team when the host makes the skill available and the task calls for this workflow. The app manages skill availability. For a direct chat control, call [`scripts/coding_team.py`](scripts/coding_team.py) with `command` and the complete user command. For `/coding-team status`, use the [full status report](references/control-policy.md#worker-status-report) with the CLI worker settings and the capabilities of each agent role. `/coding-team help` lists the available commands. Handle worker opt-in only on a direct user request. [Chat controls](references/control-policy.md)
 
 When a direct `/coding-team dot on` or `/coding-team all on` returns Dot enabled, open the [Dot worker picker](references/control-policy.md#dot-worker-picker) before starting fresh Dot work. `/coding-team dot agent` opens the picker while Dot is enabled. At each step, post the numbered list in chat, open the native picker as the last visible action, and wait for a picker reply or a number in chat. If either setting is missing, keep waiting without a skip option or deadline until the user chooses or turns Dot off. A complete saved pair stays active during optional changes.
 

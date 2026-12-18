@@ -113,7 +113,7 @@ Send these commands in a chat where the app makes Coding Team available. The Lea
 
 | Command | Effect |
 | --- | --- |
-| `/coding-team status` | Show the platform, this chat and supported CLI worker settings |
+| `/coding-team status` | Show worker settings and capabilities by agent role for this chat |
 | `/coding-team help` | List the commands |
 | `/coding-team agy on` | Allow this Codex chat to use Agy in the current worktree |
 | `/coding-team agy off` | Stop new Agy turns for this chat and worktree |

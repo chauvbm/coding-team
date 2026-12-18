@@ -425,15 +425,21 @@ def _controls(args, env, home):
             return {'reason': 'CONTROL_REMOVED',
                     'hint': "Enable or disable Coding Team in the app's skill settings."}, 2
         if action == 'help':
-            help_lines = ['/coding-team status - show this chat and its CLI worker settings',
+            help_lines = ['/coding-team status - show worker settings and agent role capabilities for this chat',
                           '/coding-team help - show the available commands']
             if cfg['platform'] == 'codex':
                 help_lines.extend(ct_cli_workers.help_lines())
             return {'help': help_lines}, 0
         if action != 'status':
             return {'reason': 'UNKNOWN_COMMAND', 'hint': 'Use /coding-team help.'}, 2
+    roles = load_roles(SOURCE_ROOT / 'agents' / 'roles')
+    agent_roles = {
+        variant: {'description': role['description'], 'capabilities': capabilities}
+        for role in roles.values()
+        for variant, capabilities in role['variants'].items()
+    }
     return {'platform': cfg['platform'], 'chat_id': chat_id_from_env(cfg, env) or 'UNKNOWN',
-            'external_workers': _external_status(cfg, env, home)}, 0
+            'external_workers': _external_status(cfg, env, home), 'agent_roles': agent_roles}, 0
 
 
 def _external(args, env, home):
