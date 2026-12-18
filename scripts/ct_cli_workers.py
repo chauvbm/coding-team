@@ -223,27 +223,28 @@ def _identifier(value):
     return isinstance(value, str) and _IDENTIFIER.fullmatch(value) is not None
 
 
-def _paths(value):
-    if not isinstance(value, list) or len(value) > 512:
+def _paths(value, *, max_paths=512, allow_root=False):
+    if not isinstance(value, list) or (max_paths is not None and len(value) > max_paths):
         raise CliWorkerError('INVALID_ASSIGNMENT')
-    result = []
+    seen = set()
     for path in value:
         if (not isinstance(path, str) or not path or len(path) > 1024
                 or any(ord(char) < 32 or char in '\\:<>"|?*' for char in path)):
             raise CliWorkerError('INVALID_ASSIGNMENT')
-        parts = path.split('/')
-        if any(part.casefold() in ('', '.', '..', '.git') for part in parts):
+        if not (allow_root and path == '.'):
+            parts = path.split('/')
+            if any(part.casefold() in ('', '.', '..', '.git') for part in parts):
+                raise CliWorkerError('INVALID_ASSIGNMENT')
+            if os.name == 'nt' and any(part.endswith((' ', '.'))
+                                      or _DEVICE_NAME.fullmatch(part.partition('.')[0].rstrip()) for part in parts):
+                raise CliWorkerError('INVALID_ASSIGNMENT')
+        if path in seen:
             raise CliWorkerError('INVALID_ASSIGNMENT')
-        if os.name == 'nt' and any(part.endswith((' ', '.'))
-                                  or _DEVICE_NAME.fullmatch(part.partition('.')[0].rstrip()) for part in parts):
-            raise CliWorkerError('INVALID_ASSIGNMENT')
-        if path in result:
-            raise CliWorkerError('INVALID_ASSIGNMENT')
-        result.append(path)
-    return result
+        seen.add(path)
+    return list(value)
 
 
-def _assignment(raw, source_root):
+def _assignment(raw, source_root, *, read_limit=512):
     if not isinstance(raw, dict) or not _REQUIRED <= raw.keys() or raw.keys() - _RUN_KEYS:
         raise CliWorkerError('INVALID_PAYLOAD')
     payload = dict(raw)
@@ -268,7 +269,8 @@ def _assignment(raw, source_root):
     if role is None:
         raise CliWorkerError('INVALID_ASSIGNMENT')
     caps = role['variants'][payload['variant']]
-    for name in ('read_paths', 'write_paths', 'test_paths', 'check_outputs'):
+    payload['read_paths'] = _paths(payload.get('read_paths', []), max_paths=read_limit)
+    for name in ('write_paths', 'test_paths', 'check_outputs'):
         payload[name] = _paths(payload.get(name, []))
     all_paths = set(payload['read_paths'] + payload['write_paths'] + payload['test_paths'] + payload['check_outputs'])
     if len(all_paths) != len({os.path.normcase(path) for path in all_paths}):
@@ -480,7 +482,7 @@ def _wait_for_result(handle, adapter, store, workspace, payload, baseline, conve
                 workspace=str(workspace), reservation='EXCLUSIVE', guarantees={'write_scope': 'ADVISORY'})
 
 
-def _ack_metadata(raw):
+def _ack_metadata(raw, *, read_limit=512):
     metadata = json.loads(raw) if isinstance(raw, str) else None
     if not isinstance(metadata, dict):
         raise StateError('STATE_UNAVAILABLE')
@@ -488,7 +490,8 @@ def _ack_metadata(raw):
     if (not isinstance(scope, dict) or scope.keys() != set(_SCOPE_FIELDS)
             or not isinstance(baseline, dict) or baseline.keys() != {'head', 'inputs'}):
         raise StateError('STATE_UNAVAILABLE')
-    paths = {path for key in _SCOPE_FIELDS for path in _paths(scope[key])}
+    paths = set(_paths(scope['read_paths'], max_paths=read_limit))
+    paths.update(path for key in _SCOPE_FIELDS if key != 'read_paths' for path in _paths(scope[key]))
     head, inputs = baseline['head'], baseline['inputs']
     if ((head is not None and (not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head)))
             or not isinstance(inputs, dict) or inputs.keys() != paths

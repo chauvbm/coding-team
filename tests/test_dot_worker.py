@@ -391,8 +391,8 @@ class DotWorkerTests(unittest.TestCase):
         (self.workspace / 'empty').mkdir()
         self.control('dot', 'on')
         for roots, reason in (
-            (['.'], 'INVALID_ASSIGNMENT'),
             (['tracked/../untracked'], 'INVALID_ASSIGNMENT'),
+            (['tracked/.'], 'INVALID_ASSIGNMENT'),
             ('tracked', 'INVALID_ASSIGNMENT'),
             (['input.txt'], 'DOT_INVALID_READ_ROOT'),
             (['missing'], 'DOT_INVALID_READ_ROOT'),
@@ -405,20 +405,79 @@ class DotWorkerTests(unittest.TestCase):
         self.transport.assert_not_called()
         self.assertIsNone(self.row())
 
-    def test_expanded_read_limit_counts_unique_paths_including_exact_reads(self):
+    def test_full_repository_read_root_excludes_indexed_nonregular_and_untracked_files(self):
         self.git('init', '-q', '--template=')
-        for index in range(512):
-            self.put(f'tree/file-{index}.txt', 'tracked')
+        self.put('.gitignore', '*.tmp\n')
+        self.put('README.md', 'top level')
+        self.put('tree/deep/file.txt', 'nested')
         self.commit_fixture()
+        link_target = b'input.txt'
+        blob = self.git('hash-object', '-w', '--stdin', stdin=link_target)
+        commit = self.git('rev-parse', 'HEAD')
+        self.git('update-index', '--add', '--cacheinfo', f'120000,{blob},indexed-link')
+        self.git('update-index', '--add', '--cacheinfo', f'160000,{commit},tree/indexed-submodule')
+        self.put('indexed-link', link_target.decode('ascii'))
+        self.git('commit', '-qm', 'Index non-regular entries')
+        self.put('untracked.txt', 'excluded')
+        self.put('ignored.tmp', 'excluded')
+        self.put('tree/exact.tmp', 'explicit read')
+        self.payload['items'][0].update(read_roots=['.'], read_paths=['tree/exact.tmp'])
         self.control('dot', 'on')
-        self.payload['items'][0].update(read_roots=['tree'], read_paths=['input.txt'])
-        self.rejected('DOT_READ_SCOPE_TOO_LARGE', self.run_dot)
-        self.transport.assert_not_called()
-
-        self.payload['items'][0]['read_paths'] = ['tree/file-0.txt']
         result = self.run_dot()
         self.assertEqual(result['status'], 'NEEDS_ACK')
-        self.assertEqual(len(result['baseline']['inputs']), 512)
+        self.assertEqual(result['baseline']['inputs'], {
+            name: hashlib.sha256((self.workspace / name).read_bytes()).hexdigest()
+            for name in ('.gitignore', 'README.md', 'input.txt', 'tree/deep/file.txt', 'tree/exact.tmp')
+        })
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_large_repository_read_root_and_exact_read_paths_run_reconcile_and_ack(self):
+        self.git('init', '-q', '--template=')
+        names = [f'f/f{index:03}' for index in range(513)]
+        for name in names:
+            self.put(name, 'tracked')
+        self.commit_fixture()
+        self.control('dot', 'on')
+        self.payload['items'][0].update(read_roots=['.'], read_paths=['input.txt'])
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        self.assertEqual(set(result['baseline']['inputs']), {'input.txt', *names})
+        receipt = self.execute('reconcile', self.payload)
+        self.assertEqual(receipt['status'], 'NEEDS_ACK')
+        self.assertEqual(receipt['request_id'], result['request_id'])
+        self.assertEqual(receipt['baseline'], result['baseline'])
+        self.assertEqual(self.submitted, [result['request_id']])
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+        self.payload['run_id'] = 'large-subdirectory'
+        self.payload['items'][0].update(read_roots=['f'], read_paths=['input.txt'])
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        self.assertEqual(set(result['baseline']['inputs']), {'input.txt', *names})
+        self.assertEqual(self.execute('ack', {'run_id': 'large-subdirectory', 'evidence': 'Verified reads.'})['status'],
+                         'ACKNOWLEDGED')
+
+        self.payload['run_id'] = 'explicit-reads'
+        self.payload['items'][0].update(read_roots=[], read_paths=names)
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        self.assertEqual(set(result['baseline']['inputs']), set(names))
+        self.assertEqual(self.execute('ack', {'run_id': 'explicit-reads', 'evidence': 'Verified reads.'})['status'],
+                         'ACKNOWLEDGED')
+
+    def test_full_repo_root_does_not_enable_directory_writes_or_staged_snapshot(self):
+        self.git('init', '-q', '--template=')
+        self.git('add', '--', 'input.txt')
+        self.control('dot', 'on')
+        item = self.payload['items'][0]
+        item['read_roots'] = ['.']
+        self.rejected('DOT_REQUIRES_UNSTAGED_WORKSPACE', self.run_dot)
+        self.git('commit', '-qm', 'Initial commit')
+        item.update(variant='ct-developer', write_paths=['.'])
+        self.rejected('INVALID_ASSIGNMENT', self.run_dot)
+        item.update(variant='ct-reviewer', write_paths=[], read_paths=['.'])
+        self.rejected('INVALID_ASSIGNMENT', self.run_dot)
+        self.transport.assert_not_called()
 
     def test_read_roots_reject_links_in_an_indexed_regular_paths_ancestor(self):
         self.git('init', '-q', '--template=')
@@ -465,6 +524,60 @@ class DotWorkerTests(unittest.TestCase):
                                   lambda: self.execute('run', {**self.payload, 'items': items}))
         self.transport.assert_not_called()
         self.assertIsNone(self.row())
+
+    def test_full_repository_read_root_rejects_any_other_items_writer_or_check_output(self):
+        self.git('init', '-q', '--template=')
+        self.put('tree/existing.txt', 'tracked')
+        self.commit_fixture()
+        self.control('dot', 'on')
+        reader = {**self.payload['items'][0], 'read_roots': ['.']}
+        writer = {'item_id': 'patch', 'variant': 'ct-developer', 'prompt': 'Patch.', 'read_paths': []}
+        verifier = {'item_id': 'check', 'variant': 'ct-reviewer-verify', 'prompt': 'Check.',
+                    'read_paths': [], 'write_paths': []}
+        for other in (
+            {**writer, 'write_paths': ['tree/existing.txt']},
+            {**writer, 'write_paths': ['outside/new.txt']},
+            {**verifier, 'check_outputs': ['new-report.txt']},
+        ):
+            for items in ([reader, other], [other, reader]):
+                with self.subTest(items=items):
+                    self.rejected('DOT_ITEM_SCOPE_OVERLAP',
+                                  lambda: self.execute('run', {**self.payload, 'items': items}))
+        self.transport.assert_not_called()
+        self.assertIsNone(self.row())
+
+    def test_independent_read_only_items_may_share_the_full_repository(self):
+        self.git('init', '-q', '--template=')
+        self.put('tree/file.txt', 'tracked')
+        self.commit_fixture()
+        first = self.payload['items'][0]
+        first.update(read_roots=['.'])
+        self.payload['items'].append({**first, 'item_id': 'review-tests', 'prompt': 'Review tests.'})
+        self.reply['items'].append({**self.reply['items'][0], 'item_id': 'review-tests',
+                                    'task_name': 'tests-worker'})
+        self.control('dot', 'on')
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        self.assertEqual(result['execution_evidence']['distinct_task_names_observed'], 2)
+        self.assertEqual(set(result['baseline']['inputs']), {'input.txt', 'tree/file.txt'})
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_full_repo_reader_can_write_own_exact_path_but_not_collateral_paths(self):
+        self.git('init', '-q', '--template=')
+        self.put('tree/assigned.txt', 'before')
+        collateral = self.put('tree/collateral.txt', 'untouched')
+        self.commit_fixture()
+        self.payload['items'][0].update(variant='ct-developer', read_roots=['.'],
+                                        write_paths=['tree/assigned.txt', 'new-file.txt'])
+        self.control('dot', 'on')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.put('tree/assigned.txt', 'permitted change')
+        self.put('new-file.txt', 'permitted create')
+        self.put('tree/collateral.txt', 'unassigned change')
+        self.rejected('DOT_OUT_OF_SCOPE_CHANGES', self.ack)
+        self.assertEqual(self.row()['state'], 'NEEDS_ACK')
+        collateral.write_text('untouched', encoding='utf-8')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
 
     def test_read_root_changes_before_submission_prevent_send(self):
         self.git('init', '-q', '--template=')

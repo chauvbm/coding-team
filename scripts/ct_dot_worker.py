@@ -21,7 +21,6 @@ from ct_dot_review import ReviewError, dispatch
 _PATH_FIELDS = ('read_paths', 'write_paths', 'test_paths', 'check_outputs')
 _ITEM_FIELDS = {'item_id', 'variant', 'prompt', 'read_roots', *_PATH_FIELDS}
 _REQUIRED_FIELDS = {'item_id', 'variant', 'prompt', 'read_paths', 'write_paths'}
-_MAX_READ_PATHS = 512  # Same per-field limit used when validating acknowledgment metadata.
 
 
 def find_executable(workspace, env, home):
@@ -67,13 +66,13 @@ def _assignment(payload, workspace, source_root):
             raise workers.CliWorkerError('INVALID_ASSIGNMENT')
         item_id = item['item_id']
         used_ids.add(item_id)
-        roots = workers._paths(item.get('read_roots', []))
+        roots = workers._paths(item.get('read_roots', []), max_paths=None, allow_root=True)
         normalized_roots = set(map(os.path.normcase, roots))
         if len(roots) != len(normalized_roots):
             raise workers.CliWorkerError('INVALID_ASSIGNMENT')
         raw = {key: value for key, value in item.items() if key not in ('item_id', 'read_roots')}
         raw.update(run_id=payload['run_id'], work_item_id=item_id, model=WORKER_MODEL)
-        assignment, _, caps = workers._assignment(raw, source_root)
+        assignment, _, caps = workers._assignment(raw, source_root, read_limit=None)
         access = {os.path.normcase(path) for key in _PATH_FIELDS for path in assignment[key]}
         writes = {os.path.normcase(path) for key in ('write_paths', 'check_outputs') for path in assignment[key]}
         if (writes & prior_access or access & prior_writes
@@ -104,6 +103,8 @@ def _assignment(payload, workspace, source_root):
 
 
 def _writes_in_roots(writes, roots):
+    if '.' in roots:
+        return bool(writes)
     for path in map(Path, writes):
         if roots.intersection(str(parent) for parent in (path, *path.parents)):
             return True
@@ -135,11 +136,9 @@ def _git_status(workspace):
 
 
 def _expand_read_scope(workspace, roots, read_paths, *, require_directories=True):
-    paths = set(read_paths)
-    if len(paths) > _MAX_READ_PATHS:
-        raise workers.CliWorkerError('DOT_READ_SCOPE_TOO_LARGE')
     if not roots:
         return read_paths
+    paths = set(read_paths)
     if not (workspace / '.git').exists():
         raise workers.CliWorkerError('DOT_READ_ROOTS_REQUIRE_GIT')
     for root in roots:
@@ -166,8 +165,6 @@ def _expand_read_scope(workspace, roots, read_paths, *, require_directories=True
         workers._paths([name])
         paths.add(name)
         unmatched.difference_update(parent.as_posix() for parent in Path(name).parents)
-        if len(paths) > _MAX_READ_PATHS:
-            raise workers.CliWorkerError('DOT_READ_SCOPE_TOO_LARGE')
     if unmatched:
         raise workers.CliWorkerError('DOT_INVALID_READ_ROOT')
     if len(paths) != len({os.path.normcase(path) for path in paths}):
@@ -268,7 +265,7 @@ def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_ro
                 declared_reads = scope['read_paths']
                 scope = {**scope, 'read_paths': _expand_read_scope(workspace, read_roots, declared_reads)}
                 baseline = workers._fingerprints(workspace, scope)
-                entries = _git_status(workspace) if baseline['head'] is not None else []
+                entries = _git_status(workspace) if baseline['head'] is not None or read_roots else []
                 if any(entry[0] not in ' ?!' for entry in entries):
                     raise workers.CliWorkerError('DOT_REQUIRES_UNSTAGED_WORKSPACE')
                 if (scope['write_paths'] or scope['check_outputs']) and (
@@ -380,11 +377,11 @@ def _ack(payload, workspace, owner, store):
             raise workers.CliWorkerError('DOT_RUN_NOT_READY_FOR_ACK', run_id=run_id,
                                          requires_ack=row['state'] in ('RUNNING', 'UNKNOWN', 'NEEDS_ACK'))
         try:
-            scope, baseline, _ = workers._ack_metadata(json.dumps(row['metadata']))
+            scope, baseline, _ = workers._ack_metadata(json.dumps(row['metadata']), read_limit=None)
             _check_discovery(workspace, row['metadata'], scope, require_directories=False)
             observed = workers._fingerprints(workspace, scope)
-            allowed = scope['write_paths'] + scope['check_outputs']
-            entries = _git_status(workspace) if observed['head'] is not None else []
+            allowed = set(scope['write_paths'] + scope['check_outputs'])
+            entries = _git_status(workspace) if observed['head'] is not None or row['metadata'].get('read_roots') else []
             if (observed['head'] != baseline['head']
                     or _unassigned_changes(workspace, entries, allowed) != row['metadata'].get('unassigned_changes', {})):
                 raise workers.CliWorkerError('DOT_OUT_OF_SCOPE_CHANGES')
