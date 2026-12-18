@@ -341,7 +341,8 @@ class CliTests(unittest.TestCase):
                 self.assertEqual('/coding-team agy on|off' in help_text, leader)
                 codex_dot = target == 'codex' and sys.platform == 'win32'
                 self.assertEqual('/coding-team dot on|off' in help_text, codex_dot)
-                self.assertEqual('/coding-team dot agent' in help_text, codex_dot)
+                self.assertEqual('/coding-team dot select agent' in help_text, codex_dot)
+                self.assertNotIn('/coding-team dot agent', help_text)
                 worker_commands = [line for line in data['help']
                                    if line.startswith('/coding-team ') and ' on|off' in line]
                 if leader:

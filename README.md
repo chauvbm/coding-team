@@ -76,7 +76,7 @@ Send these in the Leader chat where Coding Team is available. The `$coding-team`
 | `/coding-team codex off` | Claude Code | Stop new Codex CLI turns |
 | `/coding-team dot on` | Codex Desktop | Enable Dot and open the model and effort picker |
 | `/coding-team dot off` | Codex Desktop | Stop new Dot batches |
-| `/coding-team dot agent` | Codex Desktop | Open the picker to change settings for fresh Dot batches |
+| `/coding-team dot select agent` | Codex Desktop | Open the picker to change settings for fresh Dot batches |
 | `/coding-team all on` | Claude Code, Codex Desktop | Enable all supported external workers for the current Leader, including Dot setup when applicable |
 | `/coding-team all off` | Claude Code, Codex Desktop | Disable all supported external workers for the current Leader |
 

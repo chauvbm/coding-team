@@ -128,7 +128,8 @@ def parse_command(text):
     if not isinstance(text, str) or '\n' in text.strip() or '\r' in text.strip():
         return None
     words = text.strip().lower().split()
-    if len(words) == 3 and words[0] in COMMAND_PREFIXES and words[1:] == ['dot', 'agent']:
+    if (words and words[0] in COMMAND_PREFIXES
+            and words[1:] in (['dot', 'select', 'agent'], ['dot', 'agent'])):
         return 'dot', 'agent'
     if len(words) == 3 and words[0] in COMMAND_PREFIXES and (words[1] in PROVIDERS or words[1] == 'all') and words[2] in ('on', 'off'):
         return words[1], words[2]
@@ -149,7 +150,7 @@ def help_lines(leader=None):
             continue
         if provider == 'dot':
             lines += ['/coding-team dot on|off - allow or disable Dot via the Codex CLI on Windows (default OFF)',
-                      '/coding-team dot agent - choose a model and reasoning effort for enabled Dot',
+                      '/coding-team dot select agent - choose a model and reasoning effort for enabled Dot',
                       'Dot: external inspect dot, external run dot, external reconcile dot if delivery is '
                       'uncertain, verify the workspace diff, external ack dot. '
                       'Use uv run --script for Dot run and reconcile.']

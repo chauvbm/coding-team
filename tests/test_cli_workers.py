@@ -1158,11 +1158,15 @@ class CliWorkerTests(unittest.TestCase):
     def test_plain_complete_command_grammar(self):
         self.assertEqual(workers.parse_command('/coding-team agy on'), ('agy', 'on'))
         self.assertEqual(workers.parse_command('$coding-team agy off'), ('agy', 'off'))
+        self.assertEqual(workers.parse_command('/coding-team dot select agent'), ('dot', 'agent'))
+        self.assertEqual(workers.parse_command('$CODING-TEAM Dot SELECT Agent'), ('dot', 'agent'))
         self.assertEqual(workers.parse_command('/coding-team dot agent'), ('dot', 'agent'))
         self.assertIsNone(workers.parse_command('/coding-team on'))
         for text in ('"/coding-team agy on"', '/coding-team agy on\n/coding-team off',
                      '/coding-team agy on --global', '/coding-team agy auto on',
-                     '/coding-team agy agent', '/coding-team all agent', '/coding-team dot agent 1 2'):
+                     '/coding-team agy agent', '/coding-team all agent', '/coding-team dot agent 1 2',
+                     '/coding-team dot select', '/coding-team agy select agent',
+                     '/coding-team dot select agent 1 2', '/coding-team dot\nselect agent'):
             self.assertIsNone(workers.parse_command(text))
 
     def dot_control(self, action, selection=None, provider='dot'):
@@ -1231,12 +1235,12 @@ class CliWorkerTests(unittest.TestCase):
             self.assertEqual(code, 0)
             return result
 
-        picker = command('$coding-team dot agent')
+        picker = command('$coding-team dot select agent')
         selection = ('--dot-selection', picker['selection_id'], '1', '1')
         for other in ('/coding-team dot on', '/coding-team all off', '/coding-team status'):
             with self.subTest(command=other):
                 self.rejected('INVALID_DOT_SELECTION', lambda: command(other, *selection))
-        self.assertEqual(command('/coding-team dot agent', *selection)['model_settings'],
+        self.assertEqual(command('/coding-team dot select agent', *selection)['model_settings'],
                          {'model': 'model-a', 'reasoning_effort': 'low'})
 
     def test_dot_agent_rejects_other_owner_superseded_and_off_tokens(self):
