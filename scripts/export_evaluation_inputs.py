@@ -5,6 +5,8 @@ from pathlib import Path
 import shutil
 import tempfile
 
+from ct_storage import LinkedPathError, reject_links
+
 
 FOLDERS = ('references', 'scripts', 'agents', 'platforms')
 
@@ -14,8 +16,10 @@ def check_resources(root):
     pending = [root / name for name in ('SKILL.md',) + FOLDERS]
     while pending:
         path = pending.pop()
-        if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
-            raise ValueError('linked skill resource cannot be exported: ' + str(path.relative_to(root)))
+        try:
+            reject_links(path, path)
+        except LinkedPathError:
+            raise ValueError('linked skill resource cannot be exported: ' + str(path.relative_to(root))) from None
         if path.is_dir():
             pending.extend(path.iterdir())
 
@@ -57,7 +61,7 @@ def export_inputs(skill_root, cases_path, output=None):
 def main():
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--cases', type=Path, default=root / 'tests/orchestration_cases.json')
+    parser.add_argument('--cases', type=Path, default=root / 'tests/orchestration_cases_v2.json')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     try:

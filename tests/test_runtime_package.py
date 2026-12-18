@@ -71,6 +71,23 @@ class RuntimePackageTests(unittest.TestCase):
         with zipfile.ZipFile(self.out) as archive:
             self.assertFalse(any(name.startswith('coding-team/workers/') for name in archive.namelist()))
 
+    def test_filtered_package_detects_platform_and_reports_invalid_adapter(self):
+        bundle = builder.build_package(SCRIPT.parents[1], self.out, platform='claude-code')
+        extracted = self.out.parent / 'extracted'
+        with zipfile.ZipFile(bundle) as archive:
+            archive.extractall(extracted)
+        package = extracted / 'coding-team'
+        env = dict(os.environ, CLAUDECODE='1')
+        cli = [sys.executable, str(package / 'scripts/coding_team.py'), 'check-config']
+        result = subprocess.run(cli, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['platform'], 'claude-code')
+
+        (package / 'platforms/codex.json').write_text('{}', encoding='utf-8')
+        invalid = subprocess.run(cli, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(invalid.returncode, 2, invalid.stdout + invalid.stderr)
+        self.assertIn('schema', json.loads(invalid.stdout)['error'])
+
     def test_cli_runtime_resources_are_distributed(self):
         (self.root / 'scripts/ct_cli_workers.py').write_bytes(b'# controller\n')
         (self.root / 'references/antigravity-cli.md').write_bytes(b'adapter guide\n')
@@ -144,11 +161,21 @@ class RuntimePackageTests(unittest.TestCase):
                     self.assertEqual(help_result.returncode, 0, help_result.stdout + help_result.stderr)
                     help_text = '\n'.join(json.loads(help_result.stdout)['help'])
                     self.assertIn('/coding-team status', help_text)
-                    if target == 'codex':
+                    expected_providers = {
+                        'claude-code': {'agy', 'codex'},
+                        'codex': {'agy', 'dot'} if sys.platform == 'win32' else {'agy'},
+                        'antigravity': set(),
+                    }[target]
+                    self.assertEqual(set(data['external_workers']), expected_providers)
+                    for provider in expected_providers:
+                        self.assertFalse(data['external_workers'][provider]['enabled'])
+                        self.assertIn(f'/coding-team {provider} on', help_text)
+                    if target in ('codex', 'claude-code'):
                         self.assertIn('/coding-team agy on|off', help_text)
                         self.assertFalse(data['external_workers']['agy']['enabled'])
                         self.assertEqual(data['external_workers']['agy']['active_runs'], 0)
-                        no_chat_env = {key: value for key, value in env.items() if key != 'CODEX_THREAD_ID'}
+                        no_chat_env = {key: value for key, value in env.items()
+                                       if key not in ('CODEX_THREAD_ID', 'CLAUDE_CODE_SESSION_ID')}
                         without_chat = subprocess.run([sys.executable, installed_cli, 'status'], cwd=root,
                                                       env=no_chat_env, capture_output=True, text=True, timeout=30)
                         self.assertEqual(without_chat.returncode, 0, without_chat.stdout + without_chat.stderr)

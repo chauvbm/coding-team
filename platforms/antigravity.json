@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "platform": "antigravity",
-  "verified_on": "2026-11-13",
+  "verified_on": "2026-12-02",
   "config_root": {
     "env": null,
     "default": "{home}/.gemini"
@@ -50,17 +50,14 @@
   "tools": {
     "read": [
       "send_message",
-      "view_file"
+      "read_file"
     ],
     "docs_lookup": [
-      "read_url_content",
       "search_web"
     ],
     "write": [
-      "write_to_file",
-      "replace_file_content",
-      "multi_replace_file_content",
-      "notebook_edit"
+      "write_file",
+      "edit_file"
     ],
     "shell": [
       "run_command",
@@ -71,7 +68,9 @@
     ],
     "delegate": [
       "invoke_subagent",
-      "define_subagent"
+      "define_subagent",
+      "manage_subagents",
+      "start_subagent"
     ]
   },
   "agent_format": "antigravity-md",

@@ -78,7 +78,7 @@ def _assignment(payload, workspace, source_root):
         raw = {key: value for key, value in item.items() if key not in ('item_id', 'read_roots')}
         # The shared validator requires a model, but the run owns Dot's actual settings.
         raw.update(run_id=payload['run_id'], work_item_id=item_id, model='dot')
-        assignment, _, caps = workers._assignment(raw, source_root, read_limit=None)
+        assignment, _, caps = workers._assignment(raw, source_root, read_limit=None, allow_review_outputs=True)
         access = {os.path.normcase(path) for key in _PATH_FIELDS for path in assignment[key]}
         writes = {os.path.normcase(path) for key in ('write_paths', 'check_outputs') for path in assignment[key]}
         if (writes & prior_access or access & prior_writes
@@ -323,17 +323,19 @@ def _authorize_send(store, lock_base, owner, run_id, epoch, workspace):
                 _check_resume_snapshot(workspace, metadata['guard'], metadata['all_changes'])
                 if workers._fingerprints(workspace, metadata['scope']) != metadata['baseline']:
                     raise workers.CliWorkerError('DOT_RESUME_SNAPSHOT_CHANGED')
-            elif metadata.get('read_roots'):
+            else:
                 scope = metadata['scope']
                 _check_discovery(workspace, metadata, scope)
-                if (workers._fingerprints(workspace, scope) != metadata['baseline']
-                        or _unassigned_changes(workspace, _git_status(workspace), ()) != metadata.get('all_changes', metadata['unassigned_changes'])):
+                current = workers._fingerprints(workspace, scope)
+                entries = _git_status(workspace) if (workspace / '.git').exists() or current['head'] is not None else []
+                if (current != metadata['baseline'] or _unassigned_changes(workspace, entries, ())
+                        != metadata.get('all_changes', metadata['unassigned_changes'])):
                     raise workers.CliWorkerError('DOT_READ_SCOPE_CHANGED')
             store.mark_dot_submitting(connection, run_id)
         yield
 
 
-def _finish(store, run_id, *, confirmed, reason, result=None):
+def _finish(store, home, owner, run_id, *, confirmed, reason, result=None):
     with store.transaction() as connection:
         metadata = _reserved_metadata(store.run(connection, run_id))
         submitted = metadata['submitted']
@@ -350,15 +352,18 @@ def _finish(store, run_id, *, confirmed, reason, result=None):
                                           'round': prior.get('round', 1)}
         store.finish(connection, run_id, stopped=confirmed or not submitted,
                      reason=reason, not_started=not submitted, dot_items=dot_items, dot_names=names)
+    if not submitted:
+        workers._LeaseRegistry(home).delete(owner[0], run_id, store.path)
     return submitted
 
 
-def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_roots, digest, request_id,
+def _reserve(store, home, lock_base, owner, run_id, initial, workspace, scope, read_roots, digest, request_id,
              contracts, resume_run_id, settings):
     reserved = False
     try:
         with ct_storage.locked(lock_base):
-            with store.transaction() as connection:
+            shared_lock = workers._admission_lock_base(home)
+            with ct_storage.locked(shared_lock, stop_at=Path(shared_lock.anchor)), store.transaction() as connection:
                 if store.activation(connection, owner) != initial:
                     raise workers.CliWorkerError('WORKER_ACTIVATION_CHANGED')
                 if store.provider_busy(connection, 'dot'):
@@ -392,8 +397,9 @@ def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_ro
                     metadata.update(read_roots=read_roots, declared_reads=declared_reads)
                 if resume_run_id:
                     metadata.update(resume_run_id=resume_run_id, continuations=continuations, guard=guard)
-                store.reserve(connection, owner, {'run_id': run_id, 'work_item_id': run_id,
-                                                  'variant': 'dot-batch', 'model': settings['model']}, metadata)
+                payload = {'run_id': run_id, 'work_item_id': run_id,
+                           'variant': 'dot-batch', 'model': settings['model']}
+                workers._reserve_workspace(connection, home, store, owner, payload, metadata)
                 reserved = True
     except workers._STATE_FAILURES:
         if reserved:
@@ -435,7 +441,7 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
                 if row['state'] not in ('RUNNING', 'UNKNOWN', 'NEEDS_ACK'):
                     raise workers.CliWorkerError('DOT_NO_PENDING_REPLY')
             if not metadata['submitted']:
-                _finish(store, run_id, confirmed=False, reason='DOT_NOT_SUBMITTED')
+                _finish(store, home, owner, run_id, confirmed=False, reason='DOT_NOT_SUBMITTED')
                 return {'status': 'ERROR', 'reason': 'DOT_NOT_SUBMITTED', 'requires_ack': False,
                         'delivery': 'not_sent', 'run_id': run_id}
             try:
@@ -457,14 +463,14 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
                 raise workers.CliWorkerError(exc.reason, run_id=run_id, requires_ack=True) from None
             raise
         if not reconcile:
-            metadata = _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_roots,
+            metadata = _reserve(store, home, lock_base, owner, run_id, initial, workspace, scope, read_roots,
                                 digest, request_id, contracts, resume_run_id, settings)
             settings = metadata['worker_settings']
             if resume_run_id:
                 try:
                     prompt = render_followup_prompt(batch, request_id, metadata['continuations'], **settings)
                 except BatchError:
-                    _finish(store, run_id, confirmed=False, reason='DOT_INVALID_BATCH')
+                    _finish(store, home, owner, run_id, confirmed=False, reason='DOT_INVALID_BATCH')
                     raise workers.CliWorkerError('DOT_INVALID_BATCH') from None
             authorize_send = lambda: _authorize_send(store, lock_base, owner, run_id, initial['epoch'], workspace)
         else:
@@ -487,14 +493,14 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
             except (ReviewError, BatchError, workers.CliWorkerError, KeyboardInterrupt) as exc:
                 reason = workers._adapter_failure(exc, 'DOT_REPLY_INVALID' if isinstance(exc, BatchError)
                                                   else 'DOT_TRANSPORT_INCOMPLETE')
-                submitted = reconcile or _finish(store, run_id, confirmed=False, reason=reason)
+                submitted = reconcile or _finish(store, home, owner, run_id, confirmed=False, reason=reason)
                 return dict(response, status='UNKNOWN' if submitted else 'ERROR',
                             reason=reason, requires_ack=submitted)
 
             confirmed = not any(item['error'] and item['error']['code'] == 'task_state_unknown'
                                 for item in result['items'])
             reason = None if confirmed else 'DOT_ITEM_STATE_UNKNOWN'
-            _finish(store, run_id, confirmed=confirmed, reason=reason, result=result)
+            _finish(store, home, owner, run_id, confirmed=confirmed, reason=reason, result=result)
         except workers._STATE_FAILURES:
             return dict(response, status='UNKNOWN', reason='STATE_UNAVAILABLE', requires_ack=True)
         return dict(response, status='NEEDS_ACK' if confirmed else 'UNKNOWN', reason=reason,
@@ -502,7 +508,7 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
                     execution_evidence=summarize_batch_execution(result))
 
 
-def _ack(payload, workspace, owner, store):
+def _ack(payload, workspace, owner, store, home):
     if (not isinstance(payload, dict) or payload.keys() != {'run_id', 'evidence'}
             or not workers._identifier(payload['run_id']) or not isinstance(payload['evidence'], str)
             or not payload['evidence'].strip() or '\x00' in payload['evidence'] or len(payload['evidence']) > 8192):
@@ -541,6 +547,7 @@ def _ack(payload, workspace, owner, store):
             with store.transaction() as connection:
                 store.acknowledge(connection, run_id, payload['evidence'], observed, dot_changes=changes,
                                   guard_observed=guard_observed)
+            workers._LeaseRegistry(home).delete(owner[0], run_id, store.path)
         except workers.CliWorkerError as exc:
             raise workers.CliWorkerError(exc.reason, run_id=run_id, requires_ack=True) from None
         except workers._STATE_FAILURES:
@@ -563,7 +570,7 @@ def execute(operation, payload, *, workspace, owner, store, lock_base, env, home
                 'requested_reasoning_effort': settings['reasoning_effort'] if settings else None,
                 'availability_verified': False}
     if operation == 'ack':
-        return _ack(payload, workspace, owner, store)
+        return _ack(payload, workspace, owner, store, home)
     if operation in ('run', 'reconcile'):
         return _run(payload, workspace=workspace, owner=owner, store=store, lock_base=lock_base,
                     env=env, home=home, source_root=source_root, reconcile=operation == 'reconcile')

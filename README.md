@@ -1,235 +1,169 @@
 # Coding Team
 
-Repository: [chauvbm/coding-team](https://github.com/chauvbm/coding-team).
+Coding Team is a coding-agent skill for **Claude Code, Codex and Antigravity**. The app handling your chat is the **Leader**. It scopes the work, chooses workers, writes any required Spec and Plan, integrates and verifies changes, and performs authorized commits and pushes. Workers take bounded assignments through the host's native subagent tools or an enabled external integration.
 
-Coding Team coordinates role-scoped implementation and independent verification on **Claude Code**, **Codex** and **Antigravity**. The Leader (the main chat agent) coordinates the work, authors any required Spec and Plan, integrates and verifies results, handles authorized commits and pushes, and completes small, quick tasks directly. The Leader delegates substantial investigation, implementation, testing, review and repair to eligible workers under the [executor priorities](references/cli-workers.md#executor-priorities) and [governance defaults](references/governance-defaults.json). When Superpowers is installed, coding-team routes each task phase to exactly one orchestrator.
+[SKILL.md](SKILL.md) is the operational entry point. The [repository](https://github.com/chauvbm/coding-team) is licensed under [MIT](LICENSE).
 
-This README is a guide for users, maintainers and reviewers. [SKILL.md](SKILL.md) is the operational entrypoint and its linked references define the workflow; the README adds no authority, approvals or competing rules. Licensed under [MIT](LICENSE).
+## Install on Windows
 
-When complex work calls for a formal Spec or Plan, follow [adaptive planning](references/adaptive-planning.md). The Leader writes each artifact and selects at least two independent reviewers for it, including eligible CLI workers when useful. Once reviewers agree on the current version, the Leader approves and continues within the authorized scope and architecture. A new scope expansion or major architectural change requires user approval. Small, clear work can use direct work or a checklist. Runtime enforcement is ADVISORY.
+Install Git and Python 3.11 or newer. The installer uses the Python standard library. Clone the canonical `main` branch into a source directory outside the installed skill folders. Run the preview and then the install for each app you use.
 
-## Install
+```powershell
+$source = Join-Path $env:USERPROFILE 'src\coding-team'
+git clone --branch main https://github.com/chauvbm/coding-team.git $source
+Set-Location -LiteralPath $source
 
-Requires Git and Python 3.11 or newer (standard library only). Installation is done by one CLI, `scripts/coding_team.py`, run from a source checkout. Clone the repository to a **source directory of your choice** (not into the skill directory itself): `install` copies the skill, the rendered role agents and the platform config into the platform's own locations, transactionally, with backups and a SHA-256 manifest.
-
-The default user-scope install makes Coding Team available across the app's projects. The app can select the enabled skill automatically when the task matches its description. Use the app's skill settings to control availability. `--scope project --project-dir DIR` installs the skill and agents into one project and uses the user-level install lock and backups.
-
-Preview the installation with `install --dry-run` to see planned changes and conflicts before writing any files. When upgrading a user-scope installation, this includes removal of the marked rules block from older releases.
-
-Every CLI call prints exactly one JSON object; exit 0 = success, 1 = valid but negative, 2 = error or conflict. Start a fresh chat after installing so the platform loads the new skill and agents. The examples use `python`; use your actual interpreter (for example `python3`), and in PowerShell quote paths with spaces and use the call operator (`& 'C:\path\python.exe' 'C:\src\coding-team\scripts\coding_team.py' ...`).
-
-### Claude Code
-
-Installs the skill in `skills/coding-team` and role agents in `agents/` under `CLAUDE_CONFIG_DIR` (default `~/.claude`).
-
-```sh
-git clone https://github.com/chauvbm/coding-team.git ~/src/coding-team
-python ~/src/coding-team/scripts/coding_team.py install --platform claude-code --dry-run
-python ~/src/coding-team/scripts/coding_team.py install --platform claude-code
+python scripts/coding_team.py install --platform claude-code --dry-run
+python scripts/coding_team.py install --platform claude-code
+python scripts/coding_team.py install --platform codex --dry-run
+python scripts/coding_team.py install --platform codex
+python scripts/coding_team.py install --platform antigravity --dry-run
+python scripts/coding_team.py install --platform antigravity
 ```
 
-Optional documentation MCP for `ct-researcher` (Claude Code only, repeatable). For example, with the Context7 MCP server configured in Claude Code:
+Start a fresh chat after installation. To use a specific Python executable, call it with PowerShell's `&` operator and quote the executable and script paths when they contain spaces. The default is a user-scope install. For one project, add `--scope project --project-dir 'C:\path\to\project'` to both the preview and the install.
 
-```sh
-python ~/src/coding-team/scripts/coding_team.py install --platform claude-code \
-  --docs-mcp mcp__context7__resolve-library-id --docs-mcp mcp__context7__query-docs
-```
-
-Without `--docs-mcp`, `ct-researcher` looks documentation up with `WebFetch`/`WebSearch` only and keeps ENFORCED no-write and no-delegation guarantees. Granting any MCP tool makes `ct-researcher` guarantees ADVISORY: a tool name proves nothing about what the server can do, so even a documentation server is not treated as read-only.
-
-### Codex
-
-Installs the skill into `~/.agents/skills/coding-team` and role agents under `CODEX_HOME/agents` (default `~/.codex/agents`).
-
-```sh
-git clone https://github.com/chauvbm/coding-team.git ~/src/coding-team
-python ~/src/coding-team/scripts/coding_team.py install --platform codex --dry-run
-python ~/src/coding-team/scripts/coding_team.py install --platform codex
-```
-
-On Codex the commands also accept the `$coding-team` prefix. The installed metadata permits automatic invocation. Disable Coding Team through the Codex skill settings when you want to remove it from discovery. Codex role files omit the model so the Leader can select it at dispatch. [Codex skill settings](https://learn.chatgpt.com/docs/build-skills#enable-or-disable-local-codex-skills)
-
-#### Antigravity CLI worker
-
-On Windows, open your project in Codex and send `/coding-team agy on` in the Leader chat with the official `agy` CLI installed and authenticated. This opt-in is OFF by default and belongs to that chat and workspace. When the [executor priorities](references/cli-workers.md#executor-priorities) select Agy, the Leader checks the available models and quota, chooses a model, starts a headless turn in the workspace, and reviews the result. A follow-up can resume the exact CLI conversation. Use `/coding-team agy off` to stop new turns and `/coding-team status` to inspect your settings. [CLI worker guide](references/cli-workers.md)
-
-#### Dot worker
-
-When the Codex desktop app leads on Windows, send `/coding-team dot on` to enable Dot for that chat and workspace. The Leader posts each numbered list in chat, opens the picker as the last visible action and waits. If the picker closes, send the number from the active list. If either setting is missing, setup waits without a deadline and requires both choices before Dot can start a fresh batch. Run `/coding-team dot agent` to open the picker again or `/coding-team dot off` to stop new batches. [Dot worker picker](references/control-policy.md#dot-worker-picker)
-
-Dot is the first choice for eligible delegated assignments. It coordinates batches of up to six independent coding, testing or review assignments through the official Codex CLI's `/dot` interface. The Leader verifies changes before releasing the workspace. Follow-ups use the existing worker and its original configuration. [Dot worker guide](references/cli-workers.md#dot-worker)
-
-### Antigravity
-
-Installs the skill in `config/skills/coding-team` and role agents in `config/agents` under `~/.gemini`.
-
-```sh
-git clone https://github.com/chauvbm/coding-team.git ~/src/coding-team
-python ~/src/coding-team/scripts/coding_team.py install --platform antigravity --dry-run
-python ~/src/coding-team/scripts/coding_team.py install --platform antigravity
-```
-
-### Runtime-only package
-
-Instead of installing from a full clone, a maintainer can build a smaller ZIP with `python scripts/build_runtime_package.py [--platform P] --output ../coding-team.zip`. It contains `LICENSE`, `SKILL.md`, `agents`, `platforms`, `references` and `scripts`, plus a hash manifest, under `coding-team/`. Extract the ZIP and run `install` from the extracted `coding-team/scripts/coding_team.py`. See [runtime packaging](CONTRIBUTING.md#runtime-only-installation-package).
-
-### Conflicts, recovery and uninstall
-
-`install` never overwrites silently:
-
-| Situation | Default | Flag that allows it |
-| --- | --- | --- |
-| A file coding-team installed was edited by you (hash differs from the manifest) | conflict, exit 2, nothing written | `--overwrite-modified` (backed up first) |
-| A target exists but coding-team does not manage it (for example an old git clone) | conflict, exit 2, nothing written | `--replace-unmanaged` (backed up first, each path listed) |
-| A symlink, junction or reparse point below the managed roots | refused | none; a link at or above the config root (a location you chose) is allowed |
-
-Backups go to `coding-team/backups/<timestamp>/` in the app's data directory. A normal error rolls the transaction back and keeps the backup. If a process stops mid-install and leaves a journal, recover the installation before running `install` or `uninstall` again.
-
-```sh
-python ~/src/coding-team/scripts/coding_team.py install --platform <p> --recover
-```
-
-`--recover` takes only `--platform`, `--scope` and `--project-dir`. It verifies every backup hash first (a missing or mismatched backup restores nothing and keeps the journal), restores each target, and does not overwrite or delete files you changed after the crash (they are listed in `kept_unexpected`).
-
-`uninstall --platform <p> [--dry-run] [--remove-modified]` removes unmodified managed files. Add `--remove-modified` to include edited managed files after backing them up.
-
-### Check the installation: `doctor`
-
-```sh
-python ~/src/coding-team/scripts/coding_team.py doctor --platform <p>
-```
-
-`doctor` reports the manifest and managed files, unfinished journals, legacy rules requiring cleanup, role readiness, model configuration and Superpowers discovery. The Leader checks which skills the current session offers. An installed copy infers its platform from its manifest.
-
-### Upgrade an existing installation
-
-Run the same user-scope install command to upgrade. The installer removes the old `coding-team-policy` block from the app's global rules file and preserves the text around it. The app's skill settings control availability after the upgrade. Existing Agy opt-ins and pending runs continue in the same local database.
-
-For a very old clone inside the skill directory, preview the replacement and review any unmanaged conflicts before using `--replace-unmanaged`.
-
-## Commands
-
-Send these commands in a chat where the app makes Coding Team available. The Leader handles them through `scripts/coding_team.py`. [Chat controls](references/control-policy.md)
-
-| Command | Effect |
-| --- | --- |
-| `/coding-team status` | Show worker settings and capabilities by agent role for this chat |
-| `/coding-team help` | List the commands |
-| `/coding-team agy on` | Allow this Codex chat to use Agy in the current worktree |
-| `/coding-team agy off` | Stop new Agy turns for this chat and worktree |
-| `/coding-team dot on` | Enable Dot in this chat and worktree and open its model and effort picker |
-| `/coding-team dot agent` | Choose the model and effort for fresh Dot batches while Dot is ON |
-| `/coding-team dot off` | Stop new Dot batches for this chat and worktree |
-| `/coding-team all on` | Enable supported CLI workers together and open the picker when Dot is enabled |
-| `/coding-team all off` | Disable Agy and Dot together for this chat and worktree |
-
-Both workers start OFF for each chat and worktree. The controls use the actual Codex chat ID and canonical workspace path on Windows. The `all` commands update both settings atomically. Turning workers off stops new assignments. The Leader can still reconcile work already started.
-
-Then ask, for example:
-
-> Use coding-team to repair this bug with proportionate delegation and independent verification. Preserve unrelated changes.
-
-## Guarantees per platform
-
-Each rendered agent states its guarantees, and `doctor` reports the same matrix. ENFORCED appears only where a runtime mechanism exists; ADVISORY means the worker is instructed, not prevented. Never treat ADVISORY as a safety guarantee.
-
-| Guarantee | Claude Code | Codex | Antigravity |
+| App | User skill path | User agents path | Project skill / agents |
 | --- | --- | --- | --- |
-| No file writes for `ct-architect`, `ct-researcher`, `ct-reviewer`, `ct-security` | ENFORCED (tool allowlist without write, shell or agent tools) | ADVISORY (subagents inherit the parent sandbox) | ENFORCED (tool allowlist, command execution off) |
-| No delegation for those read-only roles | ENFORCED (no `Agent` tool) | ADVISORY | ENFORCED (no subagent tools) |
-| `ct-researcher` with `--docs-mcp` | ADVISORY for both | n/a | n/a (`inheritMcp: false`) |
-| No delegation for `ct-developer`, `ct-test-engineer`, `ct-reviewer-verify` | ADVISORY | ADVISORY | ADVISORY |
-| `ct-reviewer-verify` read-only behavior and command limits | ADVISORY | ADVISORY | ADVISORY |
-| Writing only assigned files / only tests | ADVISORY | ADVISORY | ADVISORY |
-| Model used by a worker | requested model recorded; effective model only from runtime metadata, else `unverified` | same | same |
-| Orchestrator routing and ownership checks | ADVISORY | ADVISORY | ADVISORY |
+| Claude Code | `%USERPROFILE%\.claude\skills\coding-team` | `%USERPROFILE%\.claude\agents` | `.claude\skills\coding-team` / `.claude\agents` |
+| Codex | `%USERPROFILE%\.agents\skills\coding-team` | `%USERPROFILE%\.codex\agents` | `.agents\skills\coding-team` / `.codex\agents` |
+| Antigravity | `%USERPROFILE%\.gemini\config\skills\coding-team` | `%USERPROFILE%\.gemini\config\agents` | `.agents\skills\coding-team` / `.agents\agents` |
 
-Shell access makes no-delegation ADVISORY: a shell can start another agent or AI CLI, so roles with a shell are told not to, but nothing stops them. Granting any MCP tool, `browser_testing` or inherited MCP likewise rules out ENFORCED. A model name that is valid in `platforms/<platform>.json` does not mean your account can use it; see [model routing](references/model-routing.md).
+`CLAUDE_CONFIG_DIR` overrides the Claude Code user root. `CODEX_HOME` overrides the Codex agents and data root. The Codex skill stays under the home directory's `.agents` folder. The app controls skill availability and discovery through its skill settings. [Platform configs](platforms/codex.json), [Codex skill settings](https://learn.chatgpt.com/docs/build-skills#enable-or-disable-local-codex-skills)
+
+### Upgrade, recover or uninstall
+
+From an existing source checkout, update `main` and rerun the same install command and scope. A user-scope upgrade removes the legacy `coding-team-policy` block from global rules while preserving surrounding text. The worker state database keeps existing opt-ins and pending runs.
+
+Before upgrading from the former Dot branch, use `/coding-team status` to check whether the Dot room is reserved. If it is, check the owning chat's pending runs and reconcile and acknowledge them before using the new cross-app workspace lease.
+
+The installer previews collisions with `--dry-run`, backs up replaced files, and checks managed content against the SHA-256 manifest. Review conflicts before passing `--replace-unmanaged` for an unmanaged path or `--overwrite-modified` for an edited managed file. The installer rejects links, junctions and reparse points below managed roots. For an interrupted install, use `install --recover` with the original platform and scope. Recovery verifies all backup hashes and preserves subsequently changed files, reported as `kept_unexpected`.
+
+```powershell
+python scripts/coding_team.py install --help
+python scripts/coding_team.py install --platform codex --recover
+python scripts/coding_team.py doctor --platform codex
+python scripts/coding_team.py check-config --platform codex
+python scripts/coding_team.py uninstall --platform codex --dry-run
+python scripts/coding_team.py uninstall --platform codex
+```
+
+Use `--remove-modified` to include edited managed files when uninstalling. The installer backs them up first. `doctor` checks managed files, role rendering, unfinished transactions and Superpowers discovery. `check-config` validates the adapter configuration and reports model availability as unverified. [Install and CLI reference](references/control-policy.md)
+
+## Select workers by Leader app
+
+| Leader app | Native workers | Managed external workers on Windows |
+| --- | --- | --- |
+| Claude Code | Claude Code subagents | Antigravity CLI (`agy`) and sandboxed Codex CLI (`codex exec`) |
+| Codex Desktop | Codex subagents | Antigravity CLI (`agy`) and Dot over the official Codex CLI's separate `/dot` interface |
+| Antigravity | Antigravity subagents | Native only |
+
+External workers start OFF for each actual Leader chat and canonical workspace. Enable the provider in that chat. Agy and Codex CLI need the corresponding authenticated executable. The Leader inspects provider availability and chooses an eligible model for the assignment. Agy uses the allowed Gemini families, and Codex CLI uses the newest eligible Sol or Astra model in its family. [Executor priorities and worker model policy](references/cli-workers.md#executor-priorities)
+
+When Codex Desktop leads and Dot is enabled, prefer Dot for eligible delegated work. The official Codex CLI must have access to the Dot room and connected computer. Dot run and reconcile use `uv`. The first setup prompts for a model and reasoning effort. Choose from the native picker or reply with a number from the visible list. Fresh batches require both choices. Dot coordinates up to six independent internal workers and relays their final results. A follow-up can reuse a worker from an acknowledged run with the original settings and scope. [Dot setup](references/control-policy.md#dot-worker-picker), [Dot dispatch and recovery](references/cli-workers.md#dot-worker)
+
+## Chat commands
+
+Send these in the Leader chat where Coding Team is available. The `$coding-team` prefix also works.
+
+| Command | Leader app | Effect |
+| --- | --- | --- |
+| `/coding-team status` | All three | Show the chat, worker settings and role capabilities |
+| `/coding-team help` | All three | List commands for the current Leader |
+| `/coding-team agy on` | Claude Code, Codex Desktop | Allow new Agy turns |
+| `/coding-team agy off` | Claude Code, Codex Desktop | Stop new Agy turns |
+| `/coding-team codex on` | Claude Code | Allow new sandboxed Codex CLI turns |
+| `/coding-team codex off` | Claude Code | Stop new Codex CLI turns |
+| `/coding-team dot on` | Codex Desktop | Enable Dot and open the model and effort picker |
+| `/coding-team dot off` | Codex Desktop | Stop new Dot batches |
+| `/coding-team dot agent` | Codex Desktop | Open the picker to change settings for fresh Dot batches |
+| `/coding-team all on` | Claude Code, Codex Desktop | Enable all supported external workers for the current Leader, including Dot setup when applicable |
+| `/coding-team all off` | Claude Code, Codex Desktop | Disable all supported external workers for the current Leader |
+
+External worker controls require the actual runtime chat and workspace. Turning off a worker stops new work. The Leader can still reconcile and acknowledge existing work. If a picker closes during required setup, reply with a number from the active visible list. [Chat control reference](references/control-policy.md)
+
+> Use Coding Team to fix the layout regression on the settings page. Review the affected files, assign the implementation and verify it independently at desktop and mobile widths.
+
+## Roles and workflow
+
+| Role | Responsibility | Capabilities in the role contract |
+| --- | --- | --- |
+| **Leader** | Scope, dispatch, Spec and Plan authorship, integration, delivery | Coordinates workers, verifies work and performs authorized Git actions |
+| `ct-architect` | Architecture, interface contracts and file ownership | Read |
+| `ct-researcher` | A focused code, documentation or root-cause question | Read and documentation lookup |
+| `ct-developer` | Implement a bounded work item | Read, assigned-file edits and shell |
+| `ct-test-engineer` | Derive, write and run tests on a stable snapshot | Read, test-file edits, shell and browser testing when available |
+| `ct-reviewer` | Independently assess the implementation and report findings | Read |
+| `ct-reviewer-verify` | Independently review and run authorized checks | Read and check commands |
+| `ct-security` | Review security, performance and concurrency on the exact snapshot | Read |
+
+Role capabilities describe the assignment. Available tools and guarantee levels depend on the executor. Native read-only roles have enforced file-write and delegation limits where the host provides an effective tool allowlist. Shell access makes no-delegation ADVISORY. Granting any MCP tool makes `ct-researcher` guarantees ADVISORY. On the Codex CLI worker route, the sandbox enforces read-only runs for roles without writes, while exact assigned-file boundaries for writers remain ADVISORY. Agy shell-enabled writers and Dot workers also use advisory scope instructions. Check the installed roles with `doctor` and verify actual changes. [Agent contracts](references/agent-contracts.md), [Model routing](references/model-routing.md)
+
+1. **Scope and assign.** Keep routine L0 work with the Leader. For L1+ implementation, use an eligible worker according to the executor priorities and selected mode. Give each work item a clear outcome, acceptance criteria and one writer per file. Sequence dependencies and use the actual workspace or an isolated worktree according to the snapshot being reviewed.
+2. **Plan and review.** For a formal Spec or Plan, the Leader authors it and obtains agreement from at least two distinct independent reviewers on its current version. Approve the Spec before drafting the Plan and the Plan before implementation. Initial reviewers inspect the same version independently and receive peer findings only after their first verdict.
+3. **Route findings.** The Leader consolidates duplicate issues and sends each contested finding and relevant evidence to its owner and affected reviewers for counter-review. Apply the smallest correction and reassess affected scope. For FULL_TEAM or another applicable consensus gate, require current Architect, Developer and QA acceptance, testable criteria and no unresolved BLOCKER or MAJOR issues. A pending or stale gate holds the covered work. L3 Gate 2 requires a current `ct-security` report independently checked by QA unless an authorized exception applies.
+4. **Integrate and verify.** Verify the stable, integrated result, including staged, unstaged and untracked files. Check actual acceptance, reconcile external runs before releasing their workspace, and report which tests ran. Worker or model metadata does not supply gate approval. Dot's designated coordinator is the sole exception to the no-nested-delegation rule and can forward work to one internal worker layer.
+
+[Workflow](references/workflow.md), [Adaptive planning](references/adaptive-planning.md), [Review, gates and disagreement](references/debate-governance.md), [Verification](references/quality-safety.md)
 
 ## Routing with Superpowers
 
-Each task phase has exactly one primary orchestrator. First match wins; an explicit user choice wins unless safety policy forbids it:
+Coding Team works on its own. Superpowers is an optional companion for parallel investigation and implementation with sequential review. Use **one primary orchestrator per phase**. Honor the user's explicit choice when it is available and allowed. For complex work that needs a formal Spec or Plan, enter Coding Team and follow adaptive planning before drafting it. For other work, apply this table from the top. [Superpowers](https://github.com/obra/superpowers), [Adaptive planning](references/adaptive-planning.md)
 
-1. L3 (security, integrity, production or irreversible consequences): coding-team.
-2. Architecture conflict, or the user asks for critique/consensus: coding-team.
-3. Several interface contracts, schemas or APIs change: prefer coding-team.
-4. Several independent problems to investigate: Superpowers dispatching-parallel-agents (investigation only), then route again.
-5. Plan exists, scope clear, sequential review suffices: Superpowers subagent-driven-development.
-6. Small, low-impact (L0 or bounded L1): the Leader works directly.
+| Priority | Condition | Orchestrator |
+| --- | --- | --- |
+| 1 | L3 work with meaningful security, data-integrity, production or irreversible consequences | Coding Team |
+| 2 | An architecture decision needs challenge, or the user asks for critique or consensus | Coding Team |
+| 3 | Several interface contracts, schemas or APIs change | Prefer Coding Team |
+| 4 | Several independent problems need investigation | Superpowers `dispatching-parallel-agents` for investigation, then reroute at the handoff |
+| 5 | A clear plan exists and sequential review is enough | Superpowers `subagent-driven-development` |
+| 6 | A small, low-impact L0 or bounded L1 task | `leader-direct` without a Coding Team claim. The Leader handles L0 and delegates L1 implementation according to executor priorities, with direct implementation in SOLO. |
 
-An L2 task that matches no earlier condition goes to coding-team. File count alone is never the criterion. Without Superpowers in the session, rows 4 and 5 go to coding-team AUTO. `orchestrator route --input FACTS.json` applies the table deterministically to facts the Leader classified; `orchestrator status|claim|handoff|takeover|release` keep per-repository ownership in `<main worktree>/.coding-team/orchestration.json`. Routing remains ADVISORY: nothing prevents another orchestrator from starting by itself. Details, handoff records and owner tokens: [orchestration](references/orchestration.md).
+Unmatched L2 work goes to Coding Team. Without Superpowers, priorities 4 and 5 automatically use Coding Team AUTO. File count alone does not determine the route. The Leader can run `orchestrator route --input FACTS.json` to check the decision using classified facts. The `status`, `claim`, `handoff`, `takeover` and `release` operations track ownership in `<main worktree>/.coding-team/orchestration.json`. Routing is ADVISORY. [Routing and ownership](references/orchestration.md), [Executor priorities](references/cli-workers.md#executor-priorities)
+
+## Command-line reference
+
+Run `python scripts/coding_team.py <command>` from the checkout for installer operations. For worker operations, use the installed skill's script and the assigned worktree as the working directory. The unified CLI returns one JSON object with exit code `0` for success, `1` for a valid negative result, or `2` for an input or execution error.
+
+| Command | Purpose |
+| --- | --- |
+| `install --platform P [--dry-run]` | Install in user or project scope. Use `--dry-run` to preview, and `install --help` for conflict and Claude Code documentation MCP options. |
+| `install --platform P --recover` | Recover an interrupted install in the original scope |
+| `uninstall --platform P [--dry-run]` | Remove a managed installation. Use `--dry-run` to preview the removal. |
+| `status [--platform P]` | Report current chat and worker state |
+| `command "COMMAND" [--platform P]` | Apply a chat control from the current host context |
+| `doctor [--platform P]` | Report installation health. Supports project scope and path. |
+| `check-config [--platform P] [--input FILE]` | Validate the chosen configuration |
+| `orchestrator OPERATION` | Route or transfer task ownership using `route`, `status`, `claim`, `takeover`, `handoff` or `release` |
+| `external OPERATION PROVIDER --platform LEADER` | Inspect, run, reconcile or acknowledge a supported worker |
+
+| External operation | Providers | Use |
+| --- | --- | --- |
+| `external inspect` | `agy`, `codex`, `dot` | Check provider or executable availability |
+| `external run` | `agy`, `codex`, `dot` | Read the assignment as UTF-8 JSON on standard input. For follow-up, use a new run ID and the acknowledged parent run ID. |
+| `external reconcile` | `dot` | Retrieve an existing uncertain result with the original assignment |
+| `external ack` | `agy`, `codex`, `dot` | Acknowledge a completed run with actual verification evidence |
+
+For Dot `run` and `reconcile`, invoke the script with `uv run --script '<skill-dir>/scripts/coding_team.py'` using the path to your installed skill. Use the Leader platform for `--platform` and the executor for `PROVIDER`. [Worker payloads and recovery](references/cli-workers.md)
 
 ## Verified platforms
 
-| Platform | Runtime smoke test | Runtime version | Date |
-| --- | --- | --- | --- |
-| Claude Code | not yet verified | - | - |
-| Codex | not yet verified | - | - |
-| Antigravity | not yet verified | - | - |
+| App | Published runtime smoke status | Recorded runtime |
+| --- | --- | --- |
+| Claude Code | [not yet verified](evaluations/2026-11-14-platform-smoke/claude-code.json) | Desktop 2.1.321, 2026-11-14 |
+| Codex | not yet verified | Not run in the published record |
+| Antigravity | not yet verified | Not run in the published record |
 
-This table is filled only from a published smoke record, `evaluations/<date>-platform-smoke/release.json` (per-platform results in `evaluations/<date>-platform-smoke/<platform>.json`), produced with the [platform smoke kit](docs/smoke/platform-smoke.md). Passing unit tests and a valid platform config do not verify a runtime.
+The published [release.json](evaluations/2026-11-14-platform-smoke/release.json) records the tested source revision, routing evidence and unrun checks. Runtime smoke reports are separate from local unit tests and config validation. Follow the [platform smoke kit](docs/smoke/platform-smoke.md) to verify an installed build.
 
-## Known limitations
+## Maintainers
 
-- `browser_testing` has no provider-detection config, and the unsafe Playwright tools (`browser_run_code_unsafe`, `browser_file_upload`) are instructed against in `ct-test-engineer`, not disabled at runtime. The guarantee stays ADVISORY.
-
-## Repository map
-
-| File | Purpose |
-| --- | --- |
-| [SKILL.md](SKILL.md) | Entry point: routing, levels, modes, roles and essential gates |
-| [orchestration.md](references/orchestration.md) | Orchestrator routing, ownership state, handoff and tokens |
-| [workflow.md](references/workflow.md) | Work selection, dependencies, ownership and integration |
-| [adaptive-planning.md](references/adaptive-planning.md) | Scoped Spec and Plan review and approval sequence |
-| [agent-contracts.md](references/agent-contracts.md) | Roles, actual guarantees and handoff contents |
-| [model-routing.md](references/model-routing.md) | Preferred Tier, Requested Model, Effective Model |
-| [debate-governance.md](references/debate-governance.md) | Issues, evidence, counters, termination and approvals |
-| [quality-safety.md](references/quality-safety.md) | Verification, recovery and accurate reporting |
-| [control-policy.md](references/control-policy.md) | Commands, state, chat identity and the CLI |
-| [cli-workers.md](references/cli-workers.md) | CLI opt-in, model and quota discovery, dispatch and resume |
-| [task-ledger.md](references/task-ledger.md) | Optional durable task records and readiness |
-| [governance-defaults.json](references/governance-defaults.json) | Single source of numeric defaults |
-| [roles.json](agents/roles/roles.json) | Role capabilities; contracts in `agents/roles/ct-*.md` |
-| `platforms/<platform>.json` | Paths, tiers, role tiers and tool mapping per platform ([claude-code](platforms/claude-code.json), [codex](platforms/codex.json), [antigravity](platforms/antigravity.json)) |
-| [coding_team.py](scripts/coding_team.py) | Unified CLI: install, uninstall, status, command, doctor, check-config, orchestrator |
-| [task_ledger.py](scripts/task_ledger.py) | Atomic ledger updates and readiness checks |
-
-Generated `graphify-out/` files are local development aids and not needed to review or run the skill.
-
-## Checks you can run locally
-
-From the repository root:
-
-```text
-python -m unittest discover -s tests -p "test_*.py" -v
-python scripts/coding_team.py check-config --platform claude-code
+```powershell
+python -m unittest discover -s tests -p 'test_*.py' -v
+python scripts/coding_team.py check-config --platform codex
 git diff --check
 ```
 
-The suite covers CLI controls, installer transactions and recovery, legacy rules cleanup, external worker state, platform configs, role rendering, orchestrator routing and the task ledger. Use an isolated profile and fixture chat identity for local CLI tests. The [platform smoke kit](docs/smoke/platform-smoke.md) covers testing the skill on a real runtime.
-
-## Independent behavioral evaluation
-
-The decision fixture is [orchestration_cases.json](tests/orchestration_cases.json): `instructions`, scenario `input` and expected `checks` for the orchestrator-routing and gate cases.
-
-A separate coordinator prepares blind inputs with the exporter, which copies `SKILL.md`, `references`, `scripts`, `agents` and `platforms` and one input file per case, omitting tests, expected checks and published results:
-
-```text
-python scripts/export_evaluation_inputs.py --cases tests/orchestration_cases.json
-```
-
-`--output` must name a new directory outside this repository. Give a fresh evaluator only the exported skill and its inputs, never the checks, the scorer or earlier verdicts; copying files is not a sandbox. Score the returned JSON arrays from the original repository:
-
-```text
-python tests/check_behavioral_results.py --cases tests/orchestration_cases.json path/to/responses.json
-```
-
-The checker exits 0 when every case is present and passes, 1 on decision failures. Read the rationales too: structured answers can pass while hiding contradictions. For sequential cases, reveal each input only after the previous response.
-
-## Brief for a specialist reviewer
-
-Review the exact branch or commit you were given and record `git rev-parse HEAD` first. A suitable static review request:
-
-> Review this skill at the checked-out commit. Read README.md, SKILL.md, the linked references, scripts, platform configs and tests. Work read-only apart from isolated test artifacts; do not install the skill or change live configuration. Check instruction consistency, guarantee labels (ENFORCED only with a runtime mechanism), installer safety, routing and ownership, review independence and whether tests can pass unsafe decisions. For each finding give severity, file/line evidence, a failure scenario and the smallest correction. Distinguish executed checks from unrun ones and runtime enforcement from instructions.
-
-A static reviewer may read the expected checks; a blind behavioral evaluator must not. See [CONTRIBUTING.md](CONTRIBUTING.md) for maintenance, packaging and the smoke/evaluation workflow.
+- Follow the [contribution workflow](CONTRIBUTING.md) and [runtime-only packaging guide](CONTRIBUTING.md#runtime-only-installation-package). Record the exact commit under review. Local graph files and test artifacts stay out of runtime packages.
+- Use the [behavioral fixture](tests/orchestration_cases_v2.json), [input exporter](scripts/export_evaluation_inputs.py) and [results checker](tests/check_behavioral_results.py) for blind evaluations. Keep expected results and earlier verdicts with the coordinator. [Evaluation workflow](CONTRIBUTING.md#runtime-smoke-tests-and-behavioral-evaluation-outside-ci)
+- See the [role catalog](agents/roles/roles.json), [governance defaults](references/governance-defaults.json), [optional task ledger](references/task-ledger.md) and its [helper CLI](scripts/task_ledger.py) for operational contracts. The platform adapter files define native paths and capability mappings. [Claude Code](platforms/claude-code.json), [Codex](platforms/codex.json), [Antigravity](platforms/antigravity.json)

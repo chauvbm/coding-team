@@ -1,9 +1,11 @@
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -103,6 +105,27 @@ class StorageTests(unittest.TestCase):
                 raise RuntimeError('fixture')
         with ct_storage.locked(self.state, timeout=.1):
             pass
+
+    def test_lock_rejects_a_reparse_entry_before_opening_it(self):
+        lock_file = self.state.with_name(self.state.name + '.lock')
+        lock_file.parent.mkdir()
+        lock_file.touch()
+        lstat = Path.lstat
+
+        def inspect(path):
+            if path == lock_file:
+                return SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x400)
+            return lstat(path)
+
+        with mock.patch.object(Path, 'lstat', inspect):
+            with self.assertRaises(ct_storage.LinkedPathError):
+                with ct_storage.locked(self.state):
+                    self.fail('work ran with an unsafe lock path')
+        self.assertEqual(lock_file.read_bytes(), b'')
+
+    def test_lock_sidecar_preserves_path_components(self):
+        path = self.root / 'custom state' / '..' / 'policy.json'
+        self.assertEqual(ct_storage.lock_path(path), path.with_name('policy.json.lock'))
 
     def make_link(self, link, real):
         """Junction on Windows (no privilege needed), symlink elsewhere; skip if neither works."""

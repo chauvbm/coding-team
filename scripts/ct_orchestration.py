@@ -230,6 +230,18 @@ def _sdd_blockers(unresolved):
             for item in unresolved]
 
 
+def _unacknowledged_sdd(unresolved, acknowledged):
+    return sorted(set(unresolved).difference(acknowledged))
+
+
+def _require_acknowledged_sdd(task_id, unresolved, acknowledged):
+    missing = _unacknowledged_sdd(unresolved, acknowledged)
+    if missing:
+        raise OrchestrationConflict(
+            'unresolved SDD workspaces block coding-team ownership of %s; use a user-confirmed handoff '
+            'with acknowledged_sdd or archive finished SDD progress' % task_id, missing)
+
+
 # --- public API --------------------------------------------------------------------------------
 
 def status(workspace, task_id: str | None = None) -> dict:
@@ -238,8 +250,7 @@ def status(workspace, task_id: str | None = None) -> dict:
     unresolved = unresolved_sdd_workspaces(workspace)
     record = state['tasks'].get(task_id) if task_id is not None else None
     if record is not None:
-        acknowledged = set(record.get('acknowledged_sdd') or [])
-        unresolved = [item for item in unresolved if item not in acknowledged]
+        unresolved = _unacknowledged_sdd(unresolved, record.get('acknowledged_sdd') or ())
     blockers = _sdd_blockers(unresolved)
     if record is not None:
         blockers.append(_owner_conflict(task_id, record).blockers[0])
@@ -254,28 +265,26 @@ def claim(workspace, task_id, mode, phase, *, session_id: str | None, token: str
     _require_text(phase, 'phase')
     session_id = _clean_session(session_id)
     path = orchestration_file(workspace)
-    unresolved = unresolved_sdd_workspaces(workspace)
     _prepare(path)
     with locked(path):
         state = _load(path)
         current = state['tasks'].get(task_id)
+        if current is not None:
+            if not _is_owner(current, token, session_id):
+                raise _owner_conflict(task_id, current)
+            if current.get('orchestrator') != 'coding-team':
+                blocker = ('task %s is orchestrated by %s; change orchestrator only through handoff'
+                           % (task_id, current.get('orchestrator')))
+                raise OrchestrationConflict(blocker, [blocker])
+        _require_acknowledged_sdd(task_id, unresolved_sdd_workspaces(workspace),
+                                  (current or {}).get('acknowledged_sdd') or ())
         if current is None:
-            if unresolved:
-                raise OrchestrationConflict(
-                    'unresolved SDD workspaces block claiming %s; hand off with acknowledged_sdd first' % task_id,
-                    unresolved)
             new_token = secrets.token_hex(16)
             current = _new_record('coding-team', session_id, new_token)
             current.update(mode=mode, phase=phase)
             state['tasks'][task_id] = current
             _save(path, state)
             return dict(_public(task_id, current), token=new_token)
-        if not _is_owner(current, token, session_id):
-            raise _owner_conflict(task_id, current)
-        if current.get('orchestrator') != 'coding-team':
-            blocker = ('task %s is orchestrated by %s; change orchestrator only through handoff'
-                       % (task_id, current.get('orchestrator')))
-            raise OrchestrationConflict(blocker, [blocker])
         current.update(mode=mode, phase=phase)
         _save(path, state)
         return _public(task_id, current)
@@ -366,7 +375,8 @@ def validate_handoff(record: dict, current: dict | None, unresolved: list[str], 
     if 'token' in record and not isinstance(record['token'], str):
         raise ValueError('handoff field token must be a string')
     known = set(unresolved)
-    for item in _check_list(record, 'acknowledged_sdd', str):
+    requested = _check_list(record, 'acknowledged_sdd', str)
+    for item in requested:
         if item not in known:
             raise ValueError('handoff field acknowledged_sdd lists %s, which is not an unresolved SDD workspace'
                              % item)
@@ -375,13 +385,18 @@ def validate_handoff(record: dict, current: dict | None, unresolved: list[str], 
     if current is None:
         if record.get('user_confirmed') is not True:
             raise ValueError('handoff of a task without an orchestration record requires user_confirmed: true')
-        return
-    if record['from'] != current.get('orchestrator'):
+    elif record['from'] != current.get('orchestrator'):
         blocker = ('handoff from %s does not match the current orchestrator %s'
                    % (record['from'], current.get('orchestrator')))
         raise OrchestrationConflict(blocker, [blocker])
-    if not _is_owner(current, record.get('token'), session_id):
+    elif not _is_owner(current, record.get('token'), session_id):
         raise _owner_conflict(record['task_id'], current)
+
+    previously_acknowledged = set((current or {}).get('acknowledged_sdd') or ())
+    if set(requested).difference(previously_acknowledged) and record.get('user_confirmed') is not True:
+        raise ValueError('new acknowledged_sdd paths require user_confirmed: true')
+    if record['to'] == 'coding-team':
+        _require_acknowledged_sdd(record['task_id'], unresolved, previously_acknowledged.union(requested))
 
 
 def handoff(workspace, record, *, session_id) -> dict:
@@ -392,13 +407,12 @@ def handoff(workspace, record, *, session_id) -> dict:
         raise ValueError('handoff record must be JSON-serializable') from error
     session_id = _clean_session(session_id)
     path = orchestration_file(workspace)
-    unresolved = unresolved_sdd_workspaces(workspace)
     _prepare(path)
     with locked(path):
         state = _load(path)
         task_id = stored.get('task_id') if isinstance(stored, dict) else None
         current = state['tasks'].get(task_id) if isinstance(task_id, str) else None
-        validate_handoff(stored, current, unresolved, session_id=session_id)
+        validate_handoff(stored, current, unresolved_sdd_workspaces(workspace), session_id=session_id)
         stored.pop('token', None)
         new_token = secrets.token_hex(16)
         updated = _new_record(stored['to'], session_id, new_token)
@@ -466,8 +480,12 @@ def route(facts: dict) -> dict:
     def pick(orchestrator, rule, reason):
         return {'orchestrator': orchestrator, 'rule': rule, 'reason': reason}
 
-    if facts['user_choice'] is not None and not facts['safety_forbids_user_choice']:
-        return pick(facts['user_choice'], 0, 'user chose the orchestrator explicitly')
+    choice = facts['user_choice']
+    if choice is not None and not facts['safety_forbids_user_choice']:
+        if not superpowers and choice.startswith('superpowers-'):
+            raise ValueError('requested orchestrator %s is unavailable in this session; '
+                             'enable Superpowers or ask the user for an available choice' % choice)
+        return pick(choice, 0, 'user chose the orchestrator explicitly')
     if facts['level'] == 'L3':
         return pick('coding-team', 1, 'L3: significant security, data-integrity, production or irreversible impact')
     if facts['architecture_dispute']:

@@ -201,7 +201,7 @@ class OrchestrationTests(unittest.TestCase):
     def test_handoff_validation(self):
         progress = make_sdd(self.ws)
         unresolved = [progress]
-        valid = handoff_record(user_confirmed=True)
+        valid = handoff_record(user_confirmed=True, acknowledged_sdd=unresolved)
         orch.validate_handoff(valid, None, unresolved, session_id=None)
 
         def broken(mutate):
@@ -278,6 +278,47 @@ class OrchestrationTests(unittest.TestCase):
         with self.assertRaises(orch.OrchestrationConflict):
             orch.claim(self.ws, 'task-1', 'AUTO', 'gate-2', session_id=None, token=result['token'])
 
+    def test_handoff_into_coding_team_requires_all_unresolved_paths(self):
+        first = make_sdd(self.ws, 'plan-a')
+        second = make_sdd(self.ws, 'plan-b')
+
+        with self.assertRaises(orch.OrchestrationConflict) as caught:
+            orch.handoff(self.ws, handoff_record(user_confirmed=True, acknowledged_sdd=[first]),
+                         session_id='owner')
+
+        self.assertEqual(caught.exception.blockers, [second])
+        self.assertNotIn('task-1', orch.status(self.ws)['tasks'])
+
+    def test_owned_handoff_requires_user_confirmation_of_new_paths(self):
+        first = make_sdd(self.ws, 'plan-a')
+        second = make_sdd(self.ws, 'plan-b')
+        outbound = orch.handoff(
+            self.ws, handoff_record(**{'from': 'leader-direct', 'to': 'superpowers-sdd',
+                                      'user_confirmed': True, 'acknowledged_sdd': [first]}),
+            session_id='owner')
+        back = handoff_record(token=outbound['token'], acknowledged_sdd=[second])
+        with self.assertRaisesRegex(ValueError, 'user_confirmed'):
+            orch.handoff(self.ws, back, session_id=None)
+        self.assertEqual(orch.status(self.ws, 'task-1')['unresolved_sdd'], [second])
+
+        result = orch.handoff(self.ws, dict(back, user_confirmed=True), session_id=None)
+        self.assertEqual(result['acknowledged_sdd'], [first, second])
+
+    def test_owned_claim_holds_for_new_sdd_until_progress_is_archived(self):
+        first = make_sdd(self.ws, 'plan-a')
+        initial = orch.handoff(self.ws, handoff_record(user_confirmed=True, acknowledged_sdd=[first]),
+                               session_id='owner')
+        second = make_sdd(self.ws, 'plan-b')
+        with self.assertRaises(orch.OrchestrationConflict) as caught:
+            orch.claim(self.ws, 'task-1', 'AUTO', 'implementation', session_id=None, token=initial['token'])
+        self.assertEqual(caught.exception.blockers, [second])
+        self.assertIsNone(self.state()['tasks']['task-1']['phase'])
+
+        Path(second).rename(Path(second).with_name('progress.archived.md'))
+        result = orch.claim(self.ws, 'task-1', 'AUTO', 'implementation', session_id=None,
+                            token=initial['token'])
+        self.assertEqual(result['phase'], 'implementation')
+
     def test_sessionless_round_trip_through_sdd(self):
         first = orch.claim(self.ws, 'task-1', 'AUTO', 'gate-1', session_id=None)
         to_sdd = orch.handoff(self.ws, handoff_record(**{'from': 'coding-team', 'to': 'superpowers-sdd',
@@ -342,6 +383,15 @@ class OrchestrationTests(unittest.TestCase):
             orch.claim(self.root / 'wt', 'task-1', 'AUTO', 'gate-1', session_id='A')
         self.assertIn('bare main worktree unsupported', str(caught.exception))
         self.assertFalse(list(self.root.rglob('.coding-team')))
+
+    def test_route_reports_unavailable_explicit_superpowers_choice(self):
+        for choice in ('superpowers-sdd', 'superpowers-dpa', 'superpowers-executing-plans'):
+            with self.subTest(choice=choice):
+                facts = dict(BASE_FACTS, user_choice=choice, superpowers_available=False)
+                with self.assertRaisesRegex(ValueError, choice + '.*unavailable'):
+                    orch.route(facts)
+                forbidden = orch.route(dict(facts, safety_forbids_user_choice=True, level='L3'))
+                self.assertEqual((forbidden['orchestrator'], forbidden['rule']), ('coding-team', 1))
 
     def test_route_order(self):
         def route(**facts):

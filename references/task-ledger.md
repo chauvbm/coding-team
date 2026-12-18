@@ -1,6 +1,6 @@
 # Optional persistent task ledger
 
-Use `scripts/task_ledger.py` for long, resumed, parallel or gated tasks when a prose ledger is too easy to lose. Simple tasks may keep concise prose. This helper stores and checks records; it does not dispatch agents, schedule work, inspect source or run tests. Numeric allowances come from [governance-defaults.json](governance-defaults.json), never a second set of constants.
+Use `<skill dir>/scripts/task_ledger.py` for long, resumed, parallel or gated tasks when a prose ledger is too easy to lose. Simple tasks may keep concise prose. This helper stores and checks records; it does not dispatch agents, schedule work, inspect source or run tests. Numeric allowances come from [governance-defaults.json](governance-defaults.json), never a second set of constants; the revision cap is level-based: L2/L3 allow `2 * revision_cycles[level]` across the task's Spec and Plan (covering both artifacts in one counter) and L0/L1 allow `1 * revision_cycles[level]`, since the ledger does not track artifacts separately.
 
 Ledger roles are logical gate responsibilities and keep their names: `Architect` = `ct-architect`, `Developer` = `ct-developer`, `QA` = `ct-reviewer` (or `ct-reviewer-verify`; both plan `QA` and `FinalQA` review entries come from this role). `ct-researcher`, `ct-test-engineer` and `ct-security` have no ledger role; at L3 the `ct-security` report is a Gate 2 condition checked by QA (see [quality guidance](quality-safety.md)). The ledger format is unchanged. Orchestrator ownership lives in `.coding-team/orchestration.json`, separate from the ledger ([orchestration](orchestration.md)).
 
@@ -9,10 +9,10 @@ Keep real task ledgers outside the public working tree, or under a deliberately 
 ## Commands and results
 
 ```powershell
-python scripts/task_ledger.py init --ledger .task/ledger.json --input baseline.json --reason "record task baseline"
-python scripts/task_ledger.py update --ledger .task/ledger.json --input candidate.json --expected-revision 0 --reason "record independent review"
-python scripts/task_ledger.py check --ledger .task/ledger.json
-python scripts/task_ledger.py check --ledger .task/ledger.json --stage gate
+python <skill dir>/scripts/task_ledger.py init --ledger .task/ledger.json --input baseline.json --reason "record task baseline"
+python <skill dir>/scripts/task_ledger.py update --ledger .task/ledger.json --input candidate.json --expected-revision 0 --reason "record independent review"
+python <skill dir>/scripts/task_ledger.py check --ledger .task/ledger.json
+python <skill dir>/scripts/task_ledger.py check --ledger .task/ledger.json --stage gate
 ```
 
 `init` accepts a document without `revision` or `audit`. It refuses any existing ledger, including a corrupt one. For `update`, read the current document, preserve its helper-managed revision and audit unchanged, edit the intended fields and supply that document as the candidate. The expected revision prevents a stale writer from overwriting another update. The helper increments it and appends the audit event while holding the OS lock.
@@ -27,7 +27,7 @@ For adaptive Spec/Plan work, a `gated: false` baseline with nonempty `required_r
 
 Delivery additionally requires every required work item to be DONE or validly cancelled. Missing `required` means true for legacy items. PENDING/ACTIVE required work holds delivery even when FinalQA approved; it does not block the plan gate. IDs cannot be removed on update and a required item cannot become optional. New audit events retain work-item snapshots, including cancellation claims.
 
-A required CANCELLED item needs `cancellation` with nonempty `reason`, `authority`, current `spec`/`plan`/`snapshot`, and boolean `acceptance_unchanged`. If cancellation changes acceptance, update the baseline version/snapshot and acceptance criteria in the same update and obtain affected reviews again. Legacy cancelled items without that evidence remain HOLD and can be repaired through normal update. These are caller-authored scope/authority claims, not authenticated human permission or proof that an actual writer stopped.
+A required CANCELLED item needs `cancellation` with nonempty `reason`, `authority`, current `spec`/`plan`/`snapshot`, and boolean `acceptance_unchanged`. After advancing any part of that tuple, use `update` to reaffirm the cancellation against the new baseline with the applicable reason and authority. If cancellation changes acceptance, update the baseline version/snapshot and acceptance criteria in the same update and obtain affected reviews again. Legacy cancelled items without that evidence remain HOLD and can be repaired through normal update. These are caller-authored scope/authority claims, not authenticated human permission or proof that an actual writer stopped.
 
 For each scope, current FinalQA rejections remain obligations even when no issue was recorded. Each rejecting reviewer's latest current verdict must directly approve, or a valid controlled successor must provide that verdict within the original deadline and recovery allowance. Another reviewer's approval alone cannot erase the rejection. SelfCheck uses the same latest-current rejection rule. Existing material-issue closure requirements remain separate and mandatory.
 
@@ -52,7 +52,7 @@ Callers cannot supply or reuse a `freshness` field on a new review, and existing
 Generic `update` cannot change STOP_HOLD or PAUSED to another operating state, including changing STOP_HOLD to PAUSED. Record changed conditions and the existing human authority with a dedicated transaction:
 
 ```text
-python scripts/task_ledger.py resume --ledger .task/ledger.json --input resume.json --expected-revision N --reason "record verified conditions for resuming"
+python <skill dir>/scripts/task_ledger.py resume --ledger .task/ledger.json --input resume.json --expected-revision N --reason "record verified conditions for resuming"
 ```
 
 ```json
@@ -76,7 +76,7 @@ The transaction changes only the operating state to ACTIVE, increments the revis
 The earlier distinct-identity release rejected pre-existing gated ledgers whose core representatives shared an identity, preventing ordinary resume. Such structurally valid records can now be read and checked as HOLD; new `init` still refuses duplicate assignments. Normal updates cannot erase their responsibilities. Use the explicit narrow migration:
 
 ```text
-python scripts/task_ledger.py repair-responsibilities --ledger .task/ledger.json --input corrected-reviewers.json --expected-revision N --reason "correct legacy duplicate assignments" --backup .task/ledger-before-repair.json
+python <skill dir>/scripts/task_ledger.py repair-responsibilities --ledger .task/ledger.json --input corrected-reviewers.json --expected-revision N --reason "correct legacy duplicate assignments" --backup .task/ledger-before-repair.json
 ```
 
 The input contains only `spec`, `plan`, `snapshot`, and `required_reviews`. Supply a fresh version/snapshot and the same role/scope responsibilities, correcting reviewer identities while retaining other assignment metadata. This command applies only when the old gated baseline has duplicate core identities and the new assignments are distinct. Other baseline fields, authority, counters, findings, reviews, transfers and old audit entries are retained. New current approvals are required; historical approvals are not copied. Effective transfer collisions can still keep the repaired record HOLD.
@@ -96,15 +96,15 @@ An independent policy, including the legacy missing-field default, cannot be dow
 Prefer these commands for routine records. Each reads the current ledger under its OS lock, applies only the requested change, and uses the same schema, transition, readiness and atomic-write checks as `update`. The caller supplies no audit or full candidate document. Every command requires `--expected-revision` and `--reason`; use the returned `revision` for the next operation. A stale revision is rejected without changing the file. The following commands are alternatives; replace `N` with the actual integer revision, not a shell variable.
 
 ```text
-python scripts/task_ledger.py record-review --ledger .task/ledger.json --input review.json --expected-revision N --reason "record current QA evidence"
-python scripts/task_ledger.py add-issue --ledger .task/ledger.json --input issue.json --expected-revision N --reason "record reproduced defect"
-python scripts/task_ledger.py update-issue --ledger .task/ledger.json --input issue-change.json --expected-revision N --reason "record reassessment"
-python scripts/task_ledger.py consume-budget --ledger .task/ledger.json --counter repairs --phase reserve --expected-revision N --reason "reserve next repair batch"
+python <skill dir>/scripts/task_ledger.py record-review --ledger .task/ledger.json --input review.json --expected-revision N --reason "record current QA evidence"
+python <skill dir>/scripts/task_ledger.py add-issue --ledger .task/ledger.json --input issue.json --expected-revision N --reason "record reproduced defect"
+python <skill dir>/scripts/task_ledger.py update-issue --ledger .task/ledger.json --input issue-change.json --expected-revision N --reason "record reassessment"
+python <skill dir>/scripts/task_ledger.py consume-budget --ledger .task/ledger.json --counter repairs --phase reserve --expected-revision N --reason "reserve next repair batch"
 ```
 
 - `record-review` appends one complete review object using the schema below; IDs remain unique and past verdicts cannot be edited. Optional `verified_at` is accepted. Versions are explicit, never silently filled from the current baseline: a stale approval saves as historical evidence but cannot satisfy readiness.
 - `add-issue` appends one issue object from the schema below, initially OPEN or CONTESTED. `closed_by` is supplied later through `update-issue`.
-- `update-issue` accepts `{"id":"bug1","status":"RESOLVED","closed_by":"qa1"}`. Its optional `append_aliases` and `append_originators` arrays add attribution without replacing prior entries. Only these fields and `id` are accepted. Original severity, scope, closure criteria and statements remain unchanged. Recording RESOLVED does not supply missing independent QA, current evidence or originator confirmations; readiness stays HOLD until all obligations are met.
+- `update-issue` accepts `{"id":"bug1","status":"RESOLVED","closed_by":"qa1"}`. Its optional `append_aliases` and `append_originators` arrays add attribution. The optional `clarify_originator_role` object fills the missing role of one existing originator listed in `baseline.writers`. For example, `{"id":"bug1","clarify_originator_role":{"index":0,"reviewer":"developer-identity","role":"Developer"}}` records the role of the first originator. The zero-based index and reviewer must match the recorded entry. The audit preserves the issue ID, index, reviewer and supplied role. Existing roles and attribution statements remain immutable. Recording RESOLVED or clarifying a role leaves readiness HOLD until the independent QA and originator confirmation requirements are met.
 - `consume-budget` increments cumulative counters. `--counter` is `revisions`, `repairs`, `diagnostics`, `recovery_total`, `defects` or `recoveries`. The last two require a stable `--key`; other counters forbid it. Positive integer `--amount` defaults to 1. `--phase reserve` increases only reserved, `--phase use` only used, and `--phase both` (default) increases both. Use cannot exceed reservation. Reserve before dispatch, then record use; retain reservations on cancellation. A `recoveries` increment also increases `recovery_total` in the same transaction. Do not separately increment the total for that same attempt. A per-defect repair and its task-wide repair batch remain separate records because one batch may address several defects.
 
 Unknown input fields and invalid payloads are rejected without a write. These convenience commands do not authenticate review claims or grant continuation: consumption beyond an allowance can be recorded, but the usual readiness HOLD still applies. For baseline changes, work-item ownership, transfers or continuation records, use the full-document `update`; narrow commands cannot rewrite these fields. Audit storage remains cumulative inside the ledger; these operations reduce caller reconstruction, not audit growth.
@@ -150,7 +150,7 @@ The initial document below deliberately has no approvals and therefore produces 
 
 - Required review: `{"role":"QA","reviewer":"qa-identity","scope":"all"}`. A gated scope also needs Architect and Developer entries, each represented by a different identity. Controlled transfer cannot merge these effective representatives into one person.
 - Review: `{"id":"qa1","reviewer":"qa-identity","role":"FinalQA","scope":"all","spec":"s1","plan":"p1","snapshot":"identified-stable-tree","verdict":"APPROVED","evidence":"specific check/result reference","directly_verified":true,"issues":[]}`. Use `QA` for a plan approval, `FinalQA` for final integrated verification. Rejection uses `REJECTED`. Review IDs are unique; append subsequent verdicts instead of rewriting old ones. The latest applicable verdict controls each responsibility. QA and FinalQA must be outside the recorded writer set; their independence is conservatively task-wide. Architect and Developer may accept the design and later implement it. An original Developer finding may receive their own attributed confirmation after repair, but material closure additionally requires a current independent QA/FinalQA review listing the issue.
-- Issue: `{"id":"bug1","aliases":[],"originators":[{"reviewer":"qa-identity","statement":"original failure and dissent"}],"scope":"all","severity":"MAJOR","status":"OPEN","closure_criteria":"specific repair evidence required"}`. Severity is BLOCKER, MAJOR, MINOR or SUGGESTION; status is OPEN, CONTESTED or RESOLVED. Resolution adds `closed_by` naming a current review explicitly listing this issue. Every original dissenter must directly confirm closure, or have a valid successor do so. An APPROVED summary without those confirmations cannot hide a material issue.
+- Issue: `{"id":"bug1","aliases":[],"originators":[{"reviewer":"developer-identity","role":"Developer","statement":"original failure and dissent"}],"scope":"all","severity":"MAJOR","status":"OPEN","closure_criteria":"specific repair evidence required"}`. Severity is BLOCKER, MAJOR, MINOR or SUGGESTION. Status is OPEN, CONTESTED or RESOLVED. An originator's supplied `role` must be a nonempty string. New originators listed in `baseline.writers` need an explicit role other than QA or FinalQA. Roleless legacy writer originators remain readable and material closure waits for `update-issue` to clarify their roles. For a nonwriter originator without a role, the helper uses the role of the closing review. Resolution adds `closed_by` naming a current review explicitly listing this issue. Every original dissenter must directly confirm closure, or have a valid successor do so.
 - Work item: `{"id":"work1","owner":"developer-identity","status":"ACTIVE","files":["src/example.py"]}`. Other statuses are PENDING, DONE and CANCELLED. Owners of files must be retained in `baseline.writers`. Ownership names explicit files, with one active work item per normalized path. Absolute paths, drive-relative paths, parent traversal, wildcard paths, directories and symlink escapes are rejected. Ownership checks do not acquire filesystem write locks; the coordinator must stop/await a writer before transfer.
 - Counter maps `defects` and `recoveries` map stable defect/role-or-operation IDs to the same `{reserved,used}` shape. Both values are cumulative and never decrease; `used` cannot exceed `reserved`. Reserve before dispatch. Cancellation retains its reservation. The total recovery counters must cover all individual recovery counters. The helper cannot observe whether a dispatch was omitted from the record.
 
@@ -158,7 +158,7 @@ The task identity, root, level, writer attribution, existing scopes, required ga
 
 A material issue's historical `closed_by` approval is insufficient if that closer subsequently rejects the issue. The latest applicable issue-specific verdict must accept it for the closer, every original originator and every reviewer who records a current issue rejection. Responsibilities are distinguished by reviewer and role; an approval in another role does not erase dissent. A valid scoped successor may supply the former reviewer's reassessment, while all original verdicts remain recorded.
 
-Audit entries preserve baseline, counter and issue-disposition history along with the reason and timestamp. The audit lives inside the same JSON document as current state. Same-directory temporary writes, flush/fsync and atomic replace prevent partial state/audit transactions; the existing policy helper supplies the OS lock. Failed writes preserve the previous file and release the lock. This is local process coordination, not a distributed database or tamper-proof log. Direct file modification can bypass the CLI.
+Audit entries preserve baseline, counter and issue-disposition history along with the reason and timestamp. The audit lives inside the same JSON document as current state. Same-directory temporary writes, flush/fsync and atomic replace prevent partial state/audit transactions. The shared storage helper supplies the OS lock. Failed writes preserve the previous file and release the lock. This lock coordinates local processes. Direct file modification can bypass the CLI.
 
 ## Controlled reviewer responsibility transfer
 

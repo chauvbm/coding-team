@@ -9,6 +9,8 @@ from typing import Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ('claude-code', 'codex', 'antigravity')
+# Leader platforms that can run headless external CLI workers (see ct_cli_workers.SUPPORTED_PAIRS).
+EXTERNAL_WORKER_LEADERS = ('codex', 'claude-code')
 ROLES = ('ct-architect', 'ct-researcher', 'ct-developer',
          'ct-test-engineer', 'ct-reviewer', 'ct-security')
 TIERS = ('inherit', 'strong', 'standard', 'light')
@@ -241,7 +243,10 @@ def target_paths(cfg, scope: str, env: Mapping[str, str], home: Path,
 def detect_platform(env: Mapping[str, str]) -> str | None:
     matches = []
     for name in PLATFORMS:
-        cfg = load_platform(name)
+        try:
+            cfg = load_platform(name)
+        except FileNotFoundError:  # A filtered package ships just one adapter.
+            continue
         if any(_env_value(env, key) is not None for key in cfg['detect_env']):
             matches.append(name)
     return matches[0] if len(matches) == 1 else None

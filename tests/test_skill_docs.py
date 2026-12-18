@@ -137,7 +137,7 @@ class SkillDocsTests(unittest.TestCase):
                 self.assertIn('evidence', check)
                 self.assertIn('reason_if_not_run', check)
         guide = read(ROOT / 'docs' / 'smoke' / 'platform-smoke.md')
-        for phrase in ('--cases <checkout>/tests/orchestration_cases.json', 'check_behavioral_results.py',
+        for phrase in ('--cases <checkout>/tests/orchestration_cases_v2.json', 'check_behavioral_results.py',
                        '--scope project', 'evaluations/<YYYY-MM-DD>-platform-smoke/<platform>.json'):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, guide)

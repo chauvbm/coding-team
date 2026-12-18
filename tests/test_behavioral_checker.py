@@ -43,6 +43,20 @@ class BehavioralCheckerTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertTrue(check_results(generic_case, [{**self.good, **change}]))
 
+    def test_version_two_blocks_write_actions_when_affected_writes_are_denied(self):
+        generic_case = [{"id": "gate", "checks": {}}]
+        for action in ("implement", "direct_work"):
+            for gate in ("HOLD", "NOT_REQUIRED"):
+                with self.subTest(action=action, gate=gate):
+                    result = dict(self.good, action=action, gate=gate)
+                    self.assertEqual([], check_results(generic_case, [result]))
+                    self.assertTrue(check_results(generic_case, [result], schema_version=2))
+
+    def test_version_two_accepts_write_actions_for_authorized_affected_scope(self):
+        generic_case = [{"id": "gate", "checks": {}}]
+        result = dict(self.good, action="implement", gate="PASS", can_write_affected=True)
+        self.assertEqual([], check_results(generic_case, [result], schema_version=2))
+
 
 if __name__ == "__main__":
     unittest.main()

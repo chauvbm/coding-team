@@ -51,6 +51,10 @@ _RETIRED_CONTROLS = {'on', 'off', 'on --global', 'off --global', 'reset'}
 class CliError(Exception):
     """Argument error; reported as JSON instead of argparse's usage text."""
 
+    def __init__(self, message, *, hint=None):
+        super().__init__(message)
+        self.hint = hint
+
 
 class HelpRequested(Exception):
     """-h/--help: reported as one JSON object {"help": text} with exit 0."""
@@ -64,6 +68,32 @@ class HelpRequested(Exception):
 _INVALID_CHOICE = re.compile(r"invalid choice: .*? \(choose from", re.S)
 
 
+def _format_accepted(items):
+    if len(items) == 1:
+        return items[0]
+    return ', '.join(items[:-1]) + ' and ' + items[-1]
+
+
+def _usage_hint(parser, action):
+    sub_action = next((item for item in parser._actions if isinstance(item, argparse._SubParsersAction)), None)
+    if sub_action is None:
+        return None
+    if not action or action not in sub_action.choices:
+        return 'accepted actions: ' + _format_accepted(list(sub_action.choices))
+    subparser = sub_action.choices[action]
+    accepted = []
+    for item in subparser._actions:
+        if isinstance(item, argparse._HelpAction):
+            continue
+        if item.option_strings:
+            accepted.append(item.option_strings[-1])
+        else:
+            accepted.append(item.metavar or item.dest.upper())
+    if not accepted:
+        return f'{action} accepts no arguments'
+    return f'{action} accepts {_format_accepted(accepted)} only'
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         raise CliError(_INVALID_CHOICE.sub('invalid choice (choose from', message))
@@ -75,7 +105,8 @@ class _Parser(argparse.ArgumentParser):
         parsed, extras = self.parse_known_args(args, namespace)
         if extras:
             # Never echo the values: a token or secret may have been typed in the wrong place.
-            raise CliError('%d unrecognized argument(s) rejected; values are not shown' % len(extras))
+            raise CliError('%d unrecognized argument(s) rejected; values are not shown' % len(extras),
+                           hint=_usage_hint(self, getattr(parsed, 'action', None)))
         return parsed
 
 
@@ -97,10 +128,7 @@ def resolve_platform(arg, env) -> str:
     platform = _manifest_platform()
     if platform:
         return platform
-    try:
-        platform = detect_platform(env)
-    except (OSError, ValueError):  # an installed copy only ships its own platform config
-        platform = None
+    platform = detect_platform(env)
     if platform is None:
         raise ValueError('cannot determine platform; pass --platform')
     return platform
@@ -215,7 +243,7 @@ def _rules_status(paths):
 
 
 def _external_status(cfg, env, home):
-    if cfg['platform'] != 'codex':
+    if not ct_cli_workers.providers_for(cfg['platform']):
         return {}
     try:
         return ct_cli_workers.status(cfg, env, home)
@@ -246,7 +274,10 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
         report['manifest'], report['manifest_error'] = 'invalid', str(error)
 
     modified, missing = [], []
-    for label, entries in (manifest or {}).get('files', {}).items():
+    managed = (manifest or {}).get('files', {})
+    config_matches = False
+    config_rel = f'platforms/{cfg["platform"]}.json'
+    for label, entries in managed.items():
         for rel, digest in entries.items():
             path = Path(paths[label]) / rel
             try:
@@ -259,6 +290,11 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
                 continue
             if _sha(data) != digest:
                 modified.append(path.as_posix())
+            elif label == 'skill_dir' and rel == config_rel:
+                try:
+                    config_matches = json.loads(data.decode('utf-8-sig')) == cfg
+                except ValueError:
+                    pass
     report['modified_files'], report['missing_files'] = sorted(modified), sorted(missing)
     report['journal_present'] = Path(paths['journal_file']).exists()
 
@@ -269,17 +305,22 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
     agents = {}
     for role_id, role in roles.items():
         for variant_id, caps in role['variants'].items():
-            rel, _ = render_agent(role_id, variant_id, roles, cfg, mcp_tools)
+            rel, expected = render_agent(role_id, variant_id, roles, cfg, mcp_tools)
             path = Path(paths['agents_dir']) / rel
             try:
                 data = path.read_bytes()
             except OSError:
                 data = None
+            evidence_matches = (config_matches and data == expected
+                                and _sha(data) == managed.get('agents_dir', {}).get(rel))
+            role_guarantees = guarantees(caps, cfg, mcp_tools)
+            if not evidence_matches:
+                role_guarantees = dict.fromkeys(role_guarantees, 'unverified')
             agents[variant_id] = {
                 'present': data is not None,
                 'requested_tier': resolve_tier(cfg, role_id)['tier'],
                 'model_in_file': None if data is None else _model_in_file(data, cfg['agent_format']),
-                'guarantees': guarantees(caps, cfg, mcp_tools),
+                'guarantees': role_guarantees,
             }
     report['agents'] = agents
     report['model_availability'] = 'unverified'
@@ -305,13 +346,17 @@ def doctor(cfg, *, scope, env, home, project_dir) -> dict:
         problems.append('an install/uninstall did not finish; run `install --recover`')
     if not all(agent['present'] for agent in agents.values()):
         problems.append('agent files are missing')
+    if (report['manifest'] == 'ok'
+            and any(agent['present'] and 'unverified' in agent['guarantees'].values()
+                    for agent in agents.values())):
+        problems.append('agent files do not match the expected render')
     if report['rules_block'] == 'present':
         problems.append('legacy global rules block is present; run a user-scope install to remove it')
     if report['rules_block'] == 'invalid':
         problems.append('legacy global rules file could not be inspected safely')
     report['problems'] = problems
     report['healthy'] = not problems
-    if cfg['platform'] == 'codex':
+    if ct_cli_workers.providers_for(cfg['platform']):
         report['external_workers'] = _external_status(cfg, env, home)
     return report
 
@@ -412,11 +457,18 @@ def _controls(args, env, home):
     action = 'status'
     if args.action == 'command':
         text = args.text.strip()
+        text = ct_cli_workers.normalize_command(text)
         external = ct_cli_workers.parse_command(text)
-        if external is not None:
-            return ct_cli_workers.control(cfg, env, home, *external, dot_selection=args.dot_selection), 0
-        if args.dot_selection is not None:
+        if args.dot_selection is not None and external != ('dot', 'agent'):
             raise ct_cli_workers.CliWorkerError('INVALID_DOT_SELECTION')
+        if external is not None:
+            provider, worker_action = external
+            if provider == 'all':
+                result = ct_cli_workers.control_all(cfg, env, home, worker_action)
+                code = 0 if result.get('ok') is True else (1 if result.get('reason') == 'NO_CLI_WORKERS' else 2)
+                return result, code
+            return ct_cli_workers.control(cfg, env, home, provider, worker_action,
+                                          dot_selection=args.dot_selection), 0
         words = text.lower().split()
         action = ''
         if words and words[0] in ct_cli_workers.COMMAND_PREFIXES and '\n' not in text and '\r' not in text:
@@ -427,8 +479,7 @@ def _controls(args, env, home):
         if action == 'help':
             help_lines = ['/coding-team status - show worker settings and agent role capabilities for this chat',
                           '/coding-team help - show the available commands']
-            if cfg['platform'] == 'codex':
-                help_lines.extend(ct_cli_workers.help_lines())
+            help_lines.extend(ct_cli_workers.help_lines(cfg['platform']))
             return {'help': help_lines}, 0
         if action != 'status':
             return {'reason': 'UNKNOWN_COMMAND', 'hint': 'Use /coding-team help.'}, 2
@@ -449,15 +500,16 @@ def _external(args, env, home):
     payload = {}
     if args.operation != 'inspect':
         limit = 256 * 1024
+        stdin_detail = {'constraint': 'one UTF-8 JSON object up to 256 KiB on stdin'}
         raw = sys.stdin.buffer.read(limit + 1)
         if len(raw) > limit:
-            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD')
+            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD', detail=stdin_detail)
         try:
             payload = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields)
         except (UnicodeError, ValueError, RecursionError):
-            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD') from None
+            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD', detail=stdin_detail) from None
         if not isinstance(payload, dict):
-            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD')
+            raise ct_cli_workers.CliWorkerError('INVALID_PAYLOAD', detail=stdin_detail)
     result = ct_cli_workers.execute(cfg, env, home, args.provider, args.operation, payload, SOURCE_ROOT)
     failed = result.get('ok') is False or result.get('status') in ('ERROR', 'UNKNOWN')
     return result, (1 if failed else 0)
@@ -552,9 +604,15 @@ HANDLERS = {'install': _install, 'uninstall': _uninstall, 'status': _controls, '
 def _error(error, action):
     if isinstance(error, ct_cli_workers.CliWorkerError):
         return error.as_dict()
+    hint = getattr(error, 'hint', None)
     if action == 'external':
-        return {'ok': False, 'reason': 'EXTERNAL_COMMAND_FAILED'}
-    result: dict[str, object] = {'error': str(error), 'error_type': type(error).__name__}
+        result: dict[str, object] = {'ok': False, 'reason': 'EXTERNAL_COMMAND_FAILED'}
+        if hint:
+            result['hint'] = hint
+        return result
+    result = {'error': str(error), 'error_type': type(error).__name__}
+    if hint:
+        result['hint'] = hint
     paths = getattr(error, 'paths', None)
     if paths:
         result['paths'] = list(paths)

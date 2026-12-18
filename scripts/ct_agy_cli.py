@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 
 import ct_cli_process as process
 
@@ -22,6 +23,25 @@ _CLI_ENVIRONMENT = {
 _PROXY_URLS = {'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'}
 _PROTECTED_READS = ('.agents', '.aws', '.claude', '.codex', '.config/gcloud', '.gemini',
                     '.git-credentials', '.gnupg', '.kube', '.netrc', '.ssh')
+
+
+_SEARCH_TOOL = 'mcp(agy-fast_fast/*)'
+_UNTRUSTED_RESPONSE_LIMIT = 1024 * 1024
+_KEEP_EVENT_KINDS = frozenset({'init', 'result'})
+
+
+def _read_only_allow(rule):
+    return (rule == _SEARCH_TOOL
+            or (rule.startswith('read_file(') and rule.endswith(')') and len(rule) > len('read_file()')))
+
+
+def _keep_event(event):
+    kind = event.get('type', event.get('event'))
+    return isinstance(kind, str) and kind in _KEEP_EVENT_KINDS
+
+
+def _compact_stdout_line(line):
+    return process.compact_json_line(line, _keep_event)
 
 
 class AdapterError(RuntimeError):
@@ -89,14 +109,14 @@ def _child_environment(workspace, env):
     return child
 
 
-def _invocation(executable, workspace, env, argv, stdin=b''):
+def _invocation(executable, workspace, env, argv, stdin=b'', *, stdout_filter=None):
     executable, workspace = Path(executable), Path(workspace)
     if (not executable.is_absolute() or not executable.is_file() or not workspace.is_absolute()
             or not workspace.is_dir() or _inside(executable.resolve(), workspace.resolve())
             or (os.name == 'nt' and executable.suffix.lower() != '.exe')):
         raise AdapterError('INVALID_EXECUTABLE')
     return process.Invocation(executable, tuple(argv), workspace,
-                              _child_environment(workspace.resolve(), env), stdin)
+                              _child_environment(workspace.resolve(), env), stdin, stdout_filter)
 
 
 def _json(payload):
@@ -113,7 +133,9 @@ def _json(payload):
 
 def _probe(executable, workspace, env, argv):
     capture = process.start(_invocation(executable, workspace, env, argv)).wait(_PROBE_TIMEOUT)
-    if (capture.reason != 'EXITED' or capture.returncode != 0 or not capture.stopped
+    if not capture.stopped:
+        raise AdapterError('PROBE_NOT_STOPPED')  # never retried: the first probe may still run
+    if (capture.reason != 'EXITED' or capture.returncode != 0
             or len(capture.stdout) > process.STDOUT_LIMIT):
         raise AdapterError('PROBE_FAILED')
     return capture.stdout.decode('utf-8', errors='strict')
@@ -203,14 +225,27 @@ def _quota(payload, models):
 
 
 def inspect(executable, workspace, env):
-    try:
-        models = _models(_probe(executable, workspace, env, ('models',)))
-    except process.ProcessError as exc:
-        if exc.reason == 'UNSUPPORTED_PLATFORM':
-            raise AdapterError('UNSUPPORTED_PLATFORM') from None
-        raise AdapterError('MODELS_UNAVAILABLE') from None
-    except (AdapterError, UnicodeError, ValueError):
-        raise AdapterError('MODELS_UNAVAILABLE') from None
+    for attempt in range(2):
+        try:
+            models = _models(_probe(executable, workspace, env, ('models',)))
+            break
+        except process.ProcessError as exc:
+            if exc.reason == 'UNSUPPORTED_PLATFORM':
+                raise AdapterError('UNSUPPORTED_PLATFORM') from None
+            if attempt == 0 and getattr(exc, 'stopped', False) is True:
+                time.sleep(1)
+                continue
+            raise AdapterError('MODELS_UNAVAILABLE') from None
+        except AdapterError as exc:
+            if attempt == 0 and exc.reason in ('PROBE_FAILED', 'INVALID_MODEL_CATALOG'):
+                time.sleep(1)
+                continue
+            raise AdapterError('MODELS_UNAVAILABLE') from None
+        except (UnicodeError, ValueError):
+            if attempt == 0:
+                time.sleep(1)
+                continue
+            raise AdapterError('MODELS_UNAVAILABLE') from None
     quota_status, groups = 'UNKNOWN', []
     try:
         payload = _json(_probe(executable, workspace, env,
@@ -225,7 +260,7 @@ def inspect(executable, workspace, env):
             'permission_guarantee': 'ADVISORY', 'read_only_enforced': False}
 
 
-def _settings(home, can_write):
+def _settings(home, can_write, can_shell=False):
     path = Path(home) / '.gemini' / 'antigravity-cli' / 'settings.json'
     permissions = {}
     if path.exists():
@@ -246,7 +281,20 @@ def _settings(home, can_write):
         except (OSError, UnicodeError, ValueError):
             raise AdapterError('PERMISSIONS_UNVERIFIED') from None
     denies = list(permissions.get('deny', []))
-    restrictions = ['command(*)', 'mcp(*)', 'unsandboxed(*)', 'execute_url(*)']
+    allows = list(permissions.get('allow', []))
+    if not can_write:
+        allows = [rule for rule in allows if _read_only_allow(rule)]
+    # agy's built-in read-only search. Other MCP tools need a confirmation print mode refuses.
+    if _SEARCH_TOOL not in allows:
+        allows.append(_SEARCH_TOOL)
+    # Shell roles get the terminal with the user's full rights (user decision 2026-12-03): agy's
+    # --sandbox does not confine command writes, and print mode would refuse every confirmation.
+    # Only writer roles get it: a review role (even ct-reviewer-verify) must not change what it reviews.
+    terminal = can_shell and can_write
+    if terminal and 'command(*)' not in allows:
+        allows.append('command(*)')
+    permissions['allow'] = allows
+    restrictions = ['execute_url(*)'] if terminal else ['command(*)', 'unsandboxed(*)', 'execute_url(*)']
     restrictions.extend('read_file(' + (Path(home) / path).as_posix() + ')' for path in _PROTECTED_READS)
     if not can_write:
         restrictions.append('write_file(*)')
@@ -267,37 +315,49 @@ def prepare(executable, workspace, env, home, *, prompt, model, conversation_id,
         raise AdapterError('INVALID_INVOCATION')
     argv = ['--input-format', 'stream-json', '--output-format', 'stream-json',
             '--model', model, '--print-timeout', f'{timeout:g}s', '--disable-slash-commands', '--sandbox',
-            '--settings', json.dumps(_settings(home, can_write), ensure_ascii=True, separators=(',', ':'))]
+            '--settings', json.dumps(_settings(home, can_write, can_shell), ensure_ascii=True, separators=(',', ':'))]
+    if can_write:
+        # Print mode cannot answer confirmations and agy asks one for every edit_file call.
+        # Other MCP tools, non-workspace file tools and protected file reads stay denied by the settings.
+        argv += ['--mode', 'accept-edits']
     if conversation_id is not None:
         argv += ['--conversation', conversation_id]
-    if can_shell:
-        prompt += '\n\nThis CLI turn has file tools. Report terminal checks for the Leader to run.'
+    if can_shell and can_write:
+        prompt += ('\n\nThis CLI turn can run terminal commands: run the checks yourself and report the '
+                   'exact commands and outputs. Never start another agent or AI CLI.')
+    elif can_shell:
+        prompt += '\n\nThis CLI turn has file tools only. Report terminal checks for the Leader to run.'
     event = {'event': 'user', 'message': {'content': prompt}}
     payload = (json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
-    return _invocation(executable, workspace, env, argv, payload)
+    return _invocation(executable, workspace, env, argv, payload,
+                       stdout_filter=_compact_stdout_line)
 
 
 def _tool_issue(events):
+    """Return (fatal reason or None, counts). A blocked or failed call is the guard working, not a
+    failed turn: the worker can recover, and the Leader verifies the actual changes anyway."""
     nested_tools = {'task', 'spawn_agent', 'invoke_subagent', 'delegate', 'subagent', 'agent'}
+    counts = {'denied': 0, 'failed': 0}
     for event in events:
         if event.get('event') != 'step_update':
             continue
         step = event.get('step_update')
         if not isinstance(step, dict):
-            return 'INVALID_OUTPUT'
+            return 'INVALID_OUTPUT', counts
         subagents = step.get('subagent_info')
         tool = step.get('tool_name', '')
         if (isinstance(subagents, dict) and subagents.get('subagents')
                 or isinstance(tool, str) and tool.casefold() in nested_tools):
-            return 'NESTED_EXECUTION'
+            return 'NESTED_EXECUTION', counts
         info = step.get('tool_info')
         error = info.get('error') if isinstance(info, dict) else None
         if error:
             message = json.dumps(error).casefold()
             if re.search(r'permission[ _-](?:denied|required)|requires approval|tool call denied', message):
-                return 'PERMISSION_DENIED'
-            return 'TOOL_FAILED'
-    return None
+                counts['denied'] += 1
+            else:
+                counts['failed'] += 1
+    return None, counts
 
 
 def decode(capture, *, workspace, model, conversation_id):
@@ -314,7 +374,8 @@ def decode(capture, *, workspace, model, conversation_id):
     try:
         if len(capture.stdout) > process.STDOUT_LIMIT:
             return failed('OUTPUT_LIMIT')
-        events = [_json(line) for line in capture.stdout.decode('utf-8').splitlines() if line.strip()]
+        lines = (line.removesuffix('\r') for line in capture.stdout.decode('utf-8').split('\n'))
+        events = [_json(line) for line in lines if line.strip()]
         if not events or any(not isinstance(event, dict) for event in events):
             return failed('INVALID_OUTPUT')
         def kind(event):
@@ -342,8 +403,14 @@ def decode(capture, *, workspace, model, conversation_id):
         terminal_model = terminal.get('model')
         if any(value is not None and value != model for value in (effective, terminal_model)):
             return failed('MODEL_MISMATCH')
-        issue = _tool_issue(events[1:-1])
+        issue, tool_issues = _tool_issue(events[1:-1])
         if issue:
+            if issue == 'NESTED_EXECUTION':
+                response = terminal.get('response')
+                if isinstance(response, str) and response.strip():
+                    result['response'] = response[:_UNTRUSTED_RESPONSE_LIMIT]
+                result['response_untrusted'] = True
+                result['detail'] = {'rule': 'collab_tool'}
             return failed(issue)
         if capture.returncode != 0:
             return failed('CLI_FAILED')
@@ -354,7 +421,7 @@ def decode(capture, *, workspace, model, conversation_id):
         if not isinstance(response, str) or not response.strip():
             return failed('MISSING_RESPONSE')
         result.update(status='SUCCESS', reason='SUCCESS', effective_model=effective or terminal_model,
-                      conversation_id=sessions[0], response=response)
+                      conversation_id=sessions[0], response=response, tool_issues=tool_issues)
         return result
     except (UnicodeError, ValueError, OSError, TypeError, RecursionError):
         return failed('INVALID_OUTPUT')

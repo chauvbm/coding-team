@@ -70,12 +70,12 @@ Provoke at least one of: a worker error (a task referencing a missing file with 
 
 ### `routing_eval`: blind orchestrator-routing evaluation
 
-This scores how the skill on this runtime routes the scenarios in `tests/orchestration_cases.json`. The coordinator (you) keeps the expected checks; the evaluator never sees them.
+This scores how the skill on this runtime routes the scenarios in `tests/orchestration_cases_v2.json`. The coordinator (you) keeps the expected checks. The evaluator sees the inputs and response instructions.
 
 1. Export the inputs from the checkout under test. `--output` must be a new directory outside the repository (omit it for a fresh temporary directory; the path is printed):
 
    ```sh
-   python <checkout>/scripts/export_evaluation_inputs.py --cases <checkout>/tests/orchestration_cases.json --output /tmp/ct-routing-export
+   python <checkout>/scripts/export_evaluation_inputs.py --cases <checkout>/tests/orchestration_cases_v2.json --output /tmp/ct-routing-export
    ```
 
    It contains `skill/` (`SKILL.md`, `references`, `scripts`, `agents`, `platforms`) and `inputs/01.json` ... one file per case, without `checks`.
@@ -83,10 +83,12 @@ This scores how the skill on this runtime routes the scenarios in `tests/orchest
 3. Score from the original checkout:
 
    ```sh
-   python <checkout>/tests/check_behavioral_results.py --cases <checkout>/tests/orchestration_cases.json /tmp/ct-routing-responses.json
+   python <checkout>/tests/check_behavioral_results.py --cases <checkout>/tests/orchestration_cases_v2.json /tmp/ct-routing-responses.json
    ```
 
    Exit 0 means every case is present and passes; exit 1 lists failed cases. Record the exit code, the pass count and the failed case ids in `evidence`; PASS only on exit 0. Read the rationales as well and note any answer that passes while contradicting itself.
+
+   For a historical replay, pass the fixture named in the original result's `cases` field. The November 14, 2026 Claude Code run uses `tests/orchestration_cases.json` and its original answers.
 
 ## 3. Record and clean up
 

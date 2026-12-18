@@ -20,7 +20,7 @@ Each phase of a task has one primary orchestrator. Apply top to bottom, first ma
 | 3 | Several interface contracts, schemas or APIs change | prefer coding-team |
 | 4 | Several independent problems to investigate | DPA (investigation only), then re-route |
 | 5 | Plan exists, scope clear, sequential review suffices | SDD |
-| 6 | Small, low-impact (L0 or bounded L1) | Leader directly |
+| 6 | Small, low-impact (L0 or bounded L1) | No coding-team claim (Leader implements L0; L1 delegates implementation) |
 
 File count alone is never the criterion. Without Superpowers in the session, rows 4-5 go to coding-team AUTO. To apply the table to classified facts, run `python <skill dir>/scripts/coding_team.py orchestrator route --input FACTS.json`. Routing is ADVISORY: say the choice in one line and report it in the final answer or ledger. When coding-team takes a task, run `orchestrator status`, then `orchestrator claim`; keep the returned token in context only.
 
@@ -29,7 +29,7 @@ File count alone is never the criterion. Without Superpowers in the session, row
 | Level | Meaning | Action |
 | --- | --- | --- |
 | **L0** | Routine explanation, obvious reversible local edit | Leader works directly; no team, plan or ledger. |
-| **L1** | Bounded bug or feature | Leader works directly with a checklist and may use technique skills; coding-team only on user request. |
+| **L1** | Bounded bug or feature | Delegate implementation with a checklist via the [executor priorities](references/cli-workers.md#executor-priorities). Leader coordinates and verifies acceptance, and implements only in SOLO mode. Claim coding-team on user request or when the routing table selects coding-team (for example, a plan exists -> SDD/coding-team per rows 4-5). Row 6 covers unmatched L1 without a claim. |
 | **L2** | Cross-module work, unclear root cause, interface risk | Concise plan; delegate useful investigation, implementation or review. Read [workflow](references/workflow.md). |
 | **L3** | Meaningful security, integrity, production or irreversible consequences | Independent review before the affected operation, a `ct-security` report, validation and recovery. Read workflow and [quality guidance](references/quality-safety.md). |
 
@@ -55,11 +55,14 @@ When a direct `/coding-team dot on` or `/coding-team all on` returns Dot enabled
 
 ## Roles and delegation
 
-Choose the role and scope first, then follow the [executor priorities](references/cli-workers.md#executor-priorities). On a supported Leader with Dot enabled, use Dot first for every eligible assignment. Apply the existing Agy and native worker guidance when Dot is off, unsupported, unavailable or ineligible.
+Choose the role and scope first, then follow the [executor priorities](references/cli-workers.md#executor-priorities). The Leader handles coordination, Specs, Plans and acceptance. Delegate substantial work when the worker's tools, model, quota and workspace fit. On a supported Leader with Dot enabled, use Dot first for every eligible assignment. Otherwise use the guide's priorities for implementation, verification, diagnosis and independent review, including native fallbacks. Preserve independence and any required gate when changing executors.
 
 Use a [Dot batch](references/cli-workers.md#dot-worker) for one to six bounded, independent assignments. Give each item a role, objective, acceptance criteria, and exact write scope. Name the relevant read files and explicit directories, or use `read_roots: ["."]` for an audit of the entire tracked repository. Multiple independent read-only workers may share this scope. Assign writes that conflict with another item's read scope in a separate batch. Ask for file and line evidence, checks actually run, and any missing inputs that block the work. Dispatch dependent work separately. Check the current chat's setting and runtime eligibility before dispatch, then verify each result and the actual workspace changes before acknowledgment. Dot's file restrictions and coordination rules are ADVISORY. Task names and model metadata supply no approval for a gate.
 
 For a correction within the same assignment scope, [follow up with the existing Dot worker](references/cli-workers.md#follow-up) after acknowledging the previous run and confirming its snapshot. Keep independent review requirements when choosing a reviewer. A follow-up preserves the original worker's context and needs its own verification and acknowledgment.
+For a CLI provider with per-turn model selection, inspect the current catalog and select an eligible model under the [worker model policy](references/worker-model-policy.json). Choose family and effort by difficulty and raise either after a failed repair when it would help. Fresh Dot batches use the saved model and effort selected by the user.
+
+Workers without terminal access report the checks to run. The Leader or a worker with an appropriate shell runs them. Keep a managed turn's worktree reserved through verification and acknowledgment. Use independent authorized worktrees for simultaneous managed turns and sequence any dependencies or shared-file writes. [External CLI workers](references/cli-workers.md#workspace-scope-and-parallel-work)
 
 | Role | Purpose | Ledger role |
 | --- | --- | --- |

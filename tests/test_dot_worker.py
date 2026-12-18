@@ -91,6 +91,12 @@ class DotWorkerTests(unittest.TestCase):
     def status(self):
         return workers.status(self.cfg, self.env, self.home)
 
+    def claude_status(self):
+        cfg = load_platform('claude-code', ROOT)
+        env = {'CLAUDE_CODE_SESSION_ID': 'claude-chat',
+               'CLAUDE_CONFIG_DIR': str(self.home / 'claude-profile')}
+        return workers.status(cfg, env, self.home)['agy']
+
     def execute(self, operation, payload):
         return workers.execute(self.cfg, self.env, self.home, 'dot', operation, payload, ROOT)
 
@@ -276,6 +282,16 @@ class DotWorkerTests(unittest.TestCase):
             self.rejected('DOT_CODEX_HOME_INSIDE_WORKSPACE', lambda: self.control('all', 'on'))
         self.assertFalse(self.store.path.exists())
 
+    def test_dot_preflight_failure_keeps_agy_status_and_bulk_off_available(self):
+        with patch.dict(self.env, CODEX_HOME=str(self.workspace / 'profile')):
+            self.assertTrue(self.control('agy', 'on')['enabled'])
+            status = self.status()
+            self.assertTrue(status['agy']['enabled'])
+            self.assertEqual(status['dot']['preflight_error']['reason'], 'DOT_CODEX_HOME_INSIDE_WORKSPACE')
+            result = workers.control_all(self.cfg, self.env, self.home, 'off')
+            self.assertTrue(result['ok'])
+            self.assertFalse(self.status()['agy']['enabled'])
+
     def test_control_is_scoped_and_all_changes_both_providers(self):
         self.assertEqual(workers.parse_command('/coding-team dot on'), ('dot', 'on'))
         self.assertEqual(workers.parse_command('$coding-team dot off'), ('dot', 'off'))
@@ -403,6 +419,7 @@ class DotWorkerTests(unittest.TestCase):
                          ('UNKNOWN', 'unknown', 'DOT_TRANSPORT_INCOMPLETE'))
         self.assertTrue(result['requires_ack'])
         self.assertTrue(self.row()['metadata']['submitted'])
+        self.assertTrue(self.claude_status()['workspace_busy'])
         self.assertNotIn('private transport timeout detail', json.dumps(result))
         self.control('dot', 'off')
         self.rejected('DOT_RUN_NOT_READY_FOR_ACK', self.ack)
@@ -419,6 +436,7 @@ class DotWorkerTests(unittest.TestCase):
         self.assertEqual(receipt['request_id'], result['request_id'])
         self.assertEqual(self.submitted, [result['request_id']])
         self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.assertFalse(self.claude_status()['workspace_busy'])
 
     def test_off_on_during_composition_blocks_send_with_old_epoch(self):
         self.control('dot', 'on')
@@ -436,6 +454,7 @@ class DotWorkerTests(unittest.TestCase):
         self.assertEqual(self.submitted, [])
         self.assertEqual(self.row()['state'], 'NOT_STARTED')
         self.assertFalse(self.status()['dot']['workspace_busy'])
+        self.assertFalse(self.claude_status()['workspace_busy'])
 
     def test_ack_and_reconcile_reject_another_chat_or_workspace(self):
         self.control('dot', 'on')

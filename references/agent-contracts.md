@@ -19,7 +19,7 @@ The old Investigator is `ct-researcher`, Test Engineer is `ct-test-engineer`, QA
 
 ## Actual guarantees
 
-Each rendered agent states four guarantees: `no_file_write`, `write_scope`, `command_limits`, `no_delegate`, each `ENFORCED`, `ADVISORY` or `N/A`. `doctor` reports the same matrix for the installed copy. ENFORCED appears only where a runtime mechanism exists:
+Each rendered agent states four guarantees (`no_file_write`, `write_scope`, `command_limits`, and `no_delegate`) using `ENFORCED`, `ADVISORY`, or `N/A`. `doctor` reports `unverified` if the installed agent or adapter lacks matching manifest and render evidence. The matrix describes the runtime mechanism configured for each role.
 
 - **Claude Code / Antigravity:** read-only roles without shell (`ct-architect`, `ct-researcher`, `ct-reviewer`, `ct-security`) get a tool allowlist with no write, shell or agent tool: `no_file_write` and `no_delegate` are ENFORCED. Granting any MCP tool (for example `install --docs-mcp NAME` on Claude Code) or inheriting MCP lowers both to ADVISORY, because a tool name proves nothing about server behavior.
 - Any role with a shell (`ct-developer`, `ct-test-engineer`, `ct-reviewer-verify`): `no_delegate` is ADVISORY, since a shell can start another AI CLI; `ct-reviewer-verify`'s read-only behavior and command limits are ADVISORY.
@@ -39,7 +39,7 @@ Send a self-contained request containing:
 - Allowed technique skills, by name (for example test-driven-development, systematic-debugging, verification-before-completion, receiving-code-review), and the forbidden ones: coding-team, subagent-driven-development, dispatching-parallel-agents, executing-plans, requesting-code-review.
 - Isolation choice and its reason: current workspace (verifying the working tree including uncommitted changes), a separate worktree (verifying a committed snapshot), or a file-ownership matrix / per-Developer worktree (parallel Developers).
 - Root task mode and any explicit user constraints on delegation.
-- An explicit prohibition on nested delegation (including through a shell) and on policy changes.
+- An explicit prohibition on nested delegation (including through a shell) and on policy changes. The designated Dot coordinator's managed dispatch can start one layer of internal workers under the [Dot worker guide](cli-workers.md#dot-worker).
 
 Use supported structured model/effort fields. If the dispatch needs fresh context, supply the relevant context explicitly. Prompts alone do not configure models or enforce permissions.
 

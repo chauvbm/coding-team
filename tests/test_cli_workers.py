@@ -1,5 +1,5 @@
 """Controller behavior tests; adapter/process doubles avoid real model calls."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import importlib.util
 import json
 import os
@@ -30,6 +30,135 @@ class ControllerContractTests(unittest.TestCase):
 
 
 @unittest.skipIf(workers is None, 'controller not implemented yet')
+class SupportedPairTests(unittest.TestCase):
+    def reason(self, leader, provider):
+        with self.assertRaises(workers.CliWorkerError) as caught:
+            workers.adapter_for(leader, provider)
+        return caught.exception.reason
+
+    def test_codex_and_claude_code_leaders_can_use_agy(self):
+        import ct_agy_cli
+        for leader in ('codex', 'claude-code'):
+            with self.subTest(leader=leader):
+                self.assertIs(workers.adapter_for(leader, 'agy'), ct_agy_cli)
+
+    def test_only_codex_on_windows_can_use_dot(self):
+        import ct_dot_worker
+
+        for platform in ('win32', 'linux', 'darwin'):
+            with self.subTest(platform=platform), mock.patch.object(workers.sys, 'platform', platform):
+                if platform == 'win32':
+                    self.assertIs(workers.adapter_for('codex', 'dot'), ct_dot_worker)
+                    self.assertEqual(workers.providers_for('codex'), ('agy', 'dot'))
+                else:
+                    self.assertEqual(self.reason('codex', 'dot'), 'PAIR_UNSUPPORTED')
+                    self.assertEqual(workers.providers_for('codex'), ('agy',))
+                self.assertEqual(self.reason('claude-code', 'dot'), 'PAIR_UNSUPPORTED')
+                self.assertEqual(self.reason('antigravity', 'dot'), 'PAIR_UNSUPPORTED')
+
+    def test_claude_code_leader_can_use_codex(self):
+        import ct_codex_cli
+        self.assertIs(workers.adapter_for('claude-code', 'codex'), ct_codex_cli)
+        self.assertEqual(workers.providers_for('claude-code'), ('agy', 'codex'))
+
+    def test_self_pairs_are_refused_by_provider_identity(self):
+        for leader, provider in (('codex', 'codex'), ('claude-code', 'claude'), ('antigravity', 'agy')):
+            with self.subTest(leader=leader):
+                self.assertEqual(self.reason(leader, provider), 'SELF_PAIR_UNSUPPORTED')
+
+    def test_unsupported_pairs_never_return_an_adapter(self):
+        for leader, provider in (('codex', 'claude'), ('antigravity', 'codex'), ('antigravity', 'claude')):
+            with self.subTest(leader=leader, provider=provider):
+                self.assertEqual(self.reason(leader, provider), 'PAIR_UNSUPPORTED')
+        self.assertEqual(self.reason('claude-code', 'gemini'), 'UNKNOWN_PROVIDER')
+        self.assertEqual(workers.providers_for('antigravity'), ())
+
+    def test_leader_platforms_match_supported_pairs(self):
+        self.assertEqual(set(ct_platform.EXTERNAL_WORKER_LEADERS),
+                         {leader for leader, _ in workers.SUPPORTED_PAIRS})
+
+    def test_help_names_the_current_leader_pair(self):
+        self.assertIn('Claude Code Leader -> Agy CLI', '\n'.join(workers.help_lines('claude-code')))
+        self.assertIn('Codex Leader -> Agy CLI', '\n'.join(workers.help_lines('codex')))
+        self.assertIn('/coding-team codex on|off', '\n'.join(workers.help_lines('claude-code')))
+        self.assertNotIn('/coding-team codex', '\n'.join(workers.help_lines('codex')))
+
+    def test_bulk_help_lists_the_current_leaders_providers_first(self):
+        codex_providers = 'agy, dot' if sys.platform == 'win32' else 'agy'
+        for leader, providers in (('claude-code', 'agy, codex'), ('codex', codex_providers)):
+            with self.subTest(leader=leader):
+                first_line = workers.help_lines(leader)[0]
+                self.assertTrue(first_line.startswith('/coding-team all on|off '), first_line)
+                self.assertIn(f'({providers})', first_line)
+        self.assertNotIn('/coding-team all', '\n'.join(workers.help_lines('antigravity')))
+
+
+@unittest.skipIf(workers is None, 'controller not implemented yet')
+class BulkControlTests(unittest.TestCase):
+    def test_control_all_rolls_back_when_second_provider_state_write_fails(self):
+        cfg = ct_platform.load_platform('claude-code', ROOT)
+        env = {'CLAUDE_CODE_SESSION_ID': 'leader'}
+        home = Path(self.enterContext(__import__('tempfile').TemporaryDirectory())).resolve()
+        set_activation = workers.Store.set_activation
+
+        def fail_second(store, connection, owner, enabled):
+            if owner[-1] == 'codex':
+                raise workers.StateError('STATE_UNAVAILABLE')
+            return set_activation(store, connection, owner, enabled)
+
+        with (mock.patch.object(workers, 'current_workspace', return_value=home),
+              mock.patch.object(workers.Store, 'set_activation', fail_second)):
+            result = workers.control_all(cfg, env, home, 'on')
+            status = workers.status(cfg, env, home)
+
+        self.assertIs(result['ok'], False)
+        self.assertEqual(result['providers'], ['agy', 'codex'])
+        self.assertEqual({name: entry['reason'] for name, entry in result['results'].items()},
+                         {'agy': 'STATE_UNAVAILABLE', 'codex': 'STATE_UNAVAILABLE'})
+        self.assertFalse(any(entry['enabled'] for entry in status.values()))
+
+    def test_parse_all_command_accepts_mixed_case(self):
+        self.assertEqual(workers.parse_command('/CODING-TEAM AlL oN'), ('all', 'on'))
+        self.assertEqual(workers.parse_command('$coding-team ALL OFF'), ('all', 'off'))
+
+    def test_parse_all_command_rejects_invalid_tokens(self):
+        for text in ('/coding-team all', '/coding-team all toggle', '/coding-team all on extra',
+                     '/coding-team all on off', '"/coding-team all on"'):
+            with self.subTest(text=text):
+                self.assertIsNone(workers.parse_command(text))
+
+    def test_parse_all_command_rejects_newlines(self):
+        for text in ('/coding-team all\non', '/coding-team\r\nall off', '/coding-team all on\n/coding-team help'):
+            with self.subTest(text=text):
+                self.assertIsNone(workers.parse_command(text))
+
+    def test_parse_all_command_ignores_surrounding_whitespace_like_provider_commands(self):
+        for text in ('/coding-team all on\n', '\r\n/coding-team all on'):
+            with self.subTest(text=text):
+                self.assertEqual(workers.parse_command(text), ('all', 'on'))
+                self.assertEqual(workers.parse_command(text.replace('all', 'agy')), ('agy', 'on'))
+
+
+@unittest.skipIf(workers is None, 'controller not implemented yet')
+class LeaseRegistryTests(unittest.TestCase):
+    def test_delete_removes_only_the_owning_stores_row(self):
+        # Review finding 2026-12-03: an ack in profile A deleted profile B's live lease for a reused run ID.
+        home = Path(self.enterContext(__import__('tempfile').TemporaryDirectory()))
+        store_a, store_b = home / 'a' / 'cli-workers.sqlite3', home / 'b' / 'cli-workers.sqlite3'
+        registry = workers._LeaseRegistry(home)
+        with registry.transaction() as connection:
+            connection.execute('INSERT INTO leases VALUES (?,?,?,?)',
+                               ('run-1', 'claude-code', 'd:/ws', os.path.abspath(store_b)))
+        registry.delete('claude-code', 'run-1', store_a)
+        with registry.transaction() as connection:
+            rows = connection.execute('SELECT store_path FROM leases').fetchall()
+        self.assertEqual([row[0] for row in rows], [os.path.abspath(store_b)])
+        registry.delete('claude-code', 'run-1', store_b)
+        with registry.transaction() as connection:
+            self.assertEqual(connection.execute('SELECT COUNT(*) FROM leases').fetchone()[0], 0)
+
+
+@unittest.skipIf(workers is None, 'controller not implemented yet')
 class CliWorkerTests(unittest.TestCase):
     def setUp(self):
         self.base = ROOT / (".cli-test-" + uuid.uuid4().hex)
@@ -49,19 +178,26 @@ class CliWorkerTests(unittest.TestCase):
         mock.patch.object(workers, 'current_workspace', return_value=self.workspace).start()
         mock.patch.object(workers, 'adapter_for', return_value=self.adapter).start()
         mock.patch.object(workers, 'process_start', self.start).start()
+        self.policy = mock.patch.object(workers, '_model_policy', return_value={})
+        self.policy.start()
 
     def enable(self):
         return workers.control(self.cfg, self.env, self.home, 'agy', 'on')
 
-    def inspect(self):
-        return workers.execute(self.cfg, self.env, self.home, 'agy', 'inspect', None, ROOT)
+    def inspect(self, *, source_root=ROOT):
+        return workers.execute(self.cfg, self.env, self.home, 'agy', 'inspect', None, source_root)
 
-    def do_run(self, **updates):
+    def do_run(self, *, source_root=ROOT, **updates):
         payload = {'run_id': 'run-1', 'work_item_id': 'item-1', 'variant': 'ct-developer',
                    'prompt': 'Update assigned file', 'model': 'model-a',
                    'read_paths': ['input.txt'], 'write_paths': ['output.txt']}
         payload.update(updates)
-        return workers.execute(self.cfg, self.env, self.home, 'agy', 'run', payload, ROOT)
+        return workers.execute(self.cfg, self.env, self.home, 'agy', 'run', payload, source_root)
+
+    def copy_role_catalog(self):
+        source = self.base / 'installed-skill'
+        shutil.copytree(ROOT / 'agents' / 'roles', source / 'agents' / 'roles')
+        return source
 
     def ack(self, run_id='run-1', **updates):
         payload = {'run_id': run_id, 'evidence': 'Compared workspace diff and verified output.'}
@@ -73,6 +209,22 @@ class CliWorkerTests(unittest.TestCase):
             action()
         self.assertEqual(caught.exception.reason, reason)
         return caught.exception
+
+    @contextmanager
+    def claude_profile(self, name):
+        cfg = ct_platform.load_platform('claude-code', ROOT)
+        env = dict(self.env, CLAUDE_CODE_SESSION_ID=name, CLAUDE_CONFIG_DIR=str(self.home / name))
+        native_state = ct_platform.target_paths(cfg, 'user', env, self.home, None)['state_file']
+        with mock.patch.object(self, 'cfg', cfg), mock.patch.object(self, 'env', env):
+            yield native_state.with_name('cli-workers.sqlite3')
+
+    def registry_path(self):
+        return self.home / '.coding-team' / 'workspace-leases.sqlite3'
+
+    def leases(self):
+        with closing(sqlite3.connect(self.registry_path().as_uri() + '?mode=ro', uri=True)) as db:
+            return {run_id: Path(store_path) for run_id, store_path in db.execute(
+                'SELECT run_id, store_path FROM leases')}
 
     def test_default_off_and_status_does_not_create_database(self):
         before = set(self.home.iterdir())
@@ -86,7 +238,9 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_fresh_opt_in_runs_without_creating_legacy_policy(self):
         self.enable()
-        self.assertTrue(workers.status(self.cfg, self.env, self.home)['agy']['enabled'])
+        status = workers.status(self.cfg, self.env, self.home)['agy']
+        self.assertTrue(status['enabled'])
+        self.assertFalse(status['workspace_busy'])
         self.assertEqual(self.inspect()['models'][0]['id'], 'model-a')
         self.assertEqual(self.do_run()['status'], 'SUCCESS')
         self.assertFalse(self.state.exists())
@@ -145,7 +299,12 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(result['response'], 'private-response-marker')
         self.assertTrue(result['requires_ack'])
         self.assertEqual(result['baseline']['inputs']['output.txt'], 'ABSENT')
-        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2', work_item_id='item-2'))
+        busy = self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2', work_item_id='item-2')).as_dict()
+        self.assertEqual(busy['detail'], {'holders': [
+            {'source': 'this_store', 'provider': 'agy', 'run_id': 'run-1', 'state': 'NEEDS_ACK', 'same_chat': True},
+        ]})
+        self.assertIn('external ack agy', busy['hint'])
+        self.assertIn('run-1', busy['hint'])
         self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
         self.rejected('RUN_ID_USED', self.do_run)
         self.assertEqual(self.do_run(run_id='run-2', work_item_id='item-2')['status'], 'SUCCESS')
@@ -162,7 +321,9 @@ class CliWorkerTests(unittest.TestCase):
         self.assertFalse(self.adapter.prepared['can_shell'])
         self.env['CODEX_THREAD_ID'] = 'chat-two'
         self.enable()
-        self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2'))
+        busy = self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='run-2')).as_dict()
+        self.assertIs(busy['detail']['holders'][0]['same_chat'], False)
+        self.assertIn('its Leader must acknowledge', busy['hint'])
 
     def test_different_workspace_can_run_while_first_requires_ack(self):
         self.enable()
@@ -182,6 +343,7 @@ class CliWorkerTests(unittest.TestCase):
         status = workers.status(self.cfg, self.env, self.home)['agy']
         self.assertEqual(status['active_runs'], 0)
         self.assertIs(status.get('workspace_busy'), True)
+        self.assertTrue({'detail', 'hint', 'holders'}.isdisjoint(status))
         self.assertNotIn('run-1', json.dumps(status))
         self.assertNotIn('chat-one', json.dumps(status))
         nested = self.workspace / 'nested'
@@ -194,6 +356,220 @@ class CliWorkerTests(unittest.TestCase):
         self.env['CODEX_THREAD_ID'] = 'chat-one'
         self.ack()
         self.assertFalse(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'])
+
+    def test_workspace_reservation_is_shared_by_both_leader_platforms(self):
+        self.env.update(CLAUDE_CODE_SESSION_ID='claude-chat', CLAUDE_CONFIG_DIR=str(self.home / 'claude-profile'),
+                        CODEX_HOME=str(self.home / 'codex-profile'))
+        configs = {name: ct_platform.load_platform(name, ROOT) for name in ('codex', 'claude-code')}
+        source = self.copy_role_catalog()
+        (source / 'platforms').mkdir()
+        for index, (leader, other) in enumerate((('codex', 'claude-code'), ('claude-code', 'codex'))):
+            with self.subTest(leader=leader, other=other):
+                installed_config = source / 'platforms' / f'{leader}.json'
+                shutil.copyfile(ROOT / 'platforms' / installed_config.name, installed_config)
+                self.cfg = configs[other]
+                self.enable()
+                other_run = f'other-run-{index}'
+                self.assertTrue(self.do_run(run_id=other_run)['requires_ack'])
+                self.start.reset_mock()
+
+                self.cfg = configs[leader]
+                self.enable()
+                status = workers.status(self.cfg, self.env, self.home)['agy']
+                self.assertIs(status['workspace_busy'], True)
+                self.assertEqual(status['active_runs'], 0)
+                self.assertTrue({'detail', 'hint', 'holders'}.isdisjoint(status))
+                busy = self.rejected('WORKSPACE_BUSY', self.do_run).as_dict()
+                self.assertEqual(busy['detail'], {'holders': [
+                    {'source': 'other_store', 'platform': other, 'run_id': other_run},
+                ]})
+                self.assertIn('its Leader must acknowledge', busy['hint'])
+                self.rejected('WORKSPACE_BUSY', lambda: self.do_run(source_root=source))
+                self.start.assert_not_called()
+
+                self.cfg = configs[other]
+                self.assertEqual(self.ack(other_run)['status'], 'ACKNOWLEDGED')
+                self.cfg = configs[leader]
+                self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], False)
+                run_id = f'local-run-{index}'
+                self.assertEqual(self.do_run(source_root=source, run_id=run_id)['status'], 'SUCCESS')
+                self.assertEqual(self.ack(run_id)['status'], 'ACKNOWLEDGED')
+                installed_config.unlink()
+
+    def test_dot_and_claude_code_workers_exclude_each_other_until_ack(self):
+        import ct_dot_worker
+
+        self.stub_dot_catalog()
+        self.enterContext(mock.patch.object(workers, 'adapter_for',
+                                             side_effect=lambda leader, provider: ct_dot_worker
+                                             if provider == 'dot' else self.adapter))
+        self.enterContext(mock.patch.object(ct_dot_worker, 'find_executable', return_value=self.home / 'codex.exe'))
+
+        def deliver(executable, prompt, request_id, timeout, response, *, batch_id, authorize_send, **kwargs):
+            with authorize_send():
+                response['delivery'] = 'unknown'
+            return json.dumps({'batch_id': batch_id, 'status': 'ok', 'error': None, 'items': [{
+                'item_id': 'review', 'status': 'ok', 'result': 'reviewed', 'error': None,
+                'task_name': 'dot-reviewer', 'sub_agent': None,
+            }]})
+
+        transport = self.enterContext(mock.patch.object(ct_dot_worker, 'dispatch', side_effect=deliver))
+        self.dot_control('on')
+        picker = self.dot_control('agent')
+        self.dot_control('agent', (picker['selection_id'], '1', '1'))
+
+        def dot_run(run_id):
+            payload = {'run_id': run_id, 'items': [{'item_id': 'review', 'variant': 'ct-reviewer',
+                       'prompt': 'Review input', 'read_paths': ['input.txt'], 'write_paths': []}]}
+            return workers.execute(self.cfg, self.env, self.home, 'dot', 'run', payload, ROOT)
+
+        def dot_ack(run_id):
+            payload = {'run_id': run_id, 'evidence': 'Compared workspace baseline.'}
+            return workers.execute(self.cfg, self.env, self.home, 'dot', 'ack', payload, ROOT)
+
+        with self.claude_profile('shared-claude') as claude_store:
+            self.enable()
+            result = self.do_run(run_id='claude-first')
+            self.assertEqual(result['status'], 'SUCCESS')
+            self.assertTrue(result['requires_ack'])
+        self.assertEqual(self.leases(), {'claude-first': claude_store})
+        self.assertTrue(self.dot_status()['workspace_busy'])
+        self.rejected('WORKSPACE_BUSY', lambda: dot_run('dot-first'))
+        transport.assert_not_called()
+
+        with self.claude_profile('shared-claude'):
+            self.assertEqual(self.ack('claude-first')['status'], 'ACKNOWLEDGED')
+        self.assertFalse(self.dot_status()['workspace_busy'])
+        self.assertEqual(dot_run('dot-first')['status'], 'NEEDS_ACK')
+        self.assertEqual(self.leases(), {'dot-first': self.state.with_name('cli-workers.sqlite3')})
+
+        with self.claude_profile('shared-claude'):
+            self.assertTrue(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'])
+            self.start.reset_mock()
+            self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='claude-second'))
+            self.start.assert_not_called()
+        self.assertEqual(dot_ack('dot-first')['status'], 'ACKNOWLEDGED')
+        self.assertEqual(self.leases(), {})
+        with self.claude_profile('shared-claude'):
+            self.assertFalse(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'])
+            self.assertEqual(self.do_run(run_id='claude-second')['status'], 'SUCCESS')
+            self.assertEqual(self.ack('claude-second')['status'], 'ACKNOWLEDGED')
+
+    def test_corrupt_other_platform_store_blocks_launch(self):
+        self.env['CLAUDE_CODE_SESSION_ID'] = 'claude-chat'
+        other = ct_platform.load_platform('claude-code', ROOT)
+        codex_cfg = self.cfg
+        self.cfg = other
+        self.enable()
+        self.assertTrue(self.do_run(run_id='other-run')['requires_ack'])
+        self.start.reset_mock()
+
+        state = ct_platform.target_paths(other, 'user', self.env, self.home, None)['state_file']
+        database = state.with_name('cli-workers.sqlite3')
+        database.write_bytes(b'not a SQLite database')
+
+        self.cfg = codex_cfg
+        self.enable()
+        self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], True)
+        self.rejected('WORKSPACE_BUSY', self.do_run)
+        self.start.assert_not_called()
+
+    def test_shared_home_blocks_between_distinct_claude_config_roots_until_ack(self):
+        with self.claude_profile('profile-a') as store_a:
+            self.enable()
+            self.assertEqual(self.do_run(run_id='a')['status'], 'SUCCESS')
+        self.assertEqual(self.leases(), {'a': store_a})
+
+        with self.claude_profile('profile-b') as store_b:
+            self.assertNotEqual(store_a, store_b)
+            self.enable()
+            status = workers.status(self.cfg, self.env, self.home)['agy']
+            self.assertIs(status['workspace_busy'], True)
+            self.assertEqual(status['active_runs'], 0)
+            self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='b'))
+        self.assertEqual(self.start.call_count, 1)
+
+        with self.claude_profile('profile-a'):
+            self.assertEqual(self.ack('a')['status'], 'ACKNOWLEDGED')
+        self.assertEqual(self.leases(), {})
+
+        with self.claude_profile('profile-b'):
+            self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], False)
+            self.assertEqual(self.do_run(run_id='b')['status'], 'SUCCESS')
+        self.assertEqual(self.leases(), {'b': store_b})
+
+    def test_next_admission_prunes_stale_lease_rows(self):
+        for stale in ('missing-store', 'missing-run', 'ACKNOWLEDGED', 'NOT_STARTED'):
+            with self.subTest(stale=stale):
+                with self.claude_profile(stale) as store_path:
+                    self.enable()
+                    self.assertEqual(self.do_run(run_id=stale)['status'], 'SUCCESS')
+
+                # Leave the registry row behind, as after an interrupted cleanup.
+                if stale == 'missing-store':
+                    store_path.unlink()
+                else:
+                    with closing(sqlite3.connect(store_path)) as db, db:
+                        if stale == 'missing-run':
+                            db.execute('DELETE FROM runs WHERE run_id=?', (stale,))
+                        else:
+                            db.execute('UPDATE runs SET state=? WHERE run_id=?', (stale, stale))
+                self.assertIn(stale, self.leases())
+
+                with self.claude_profile('replacement'):
+                    self.enable()
+                    self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], False)
+                    self.assertIn(stale, self.leases())
+                    replacement = 'replace-' + stale
+                    self.assertEqual(self.do_run(run_id=replacement)['status'], 'SUCCESS')
+                    self.assertNotIn(stale, self.leases())
+                    self.assertEqual(self.ack(replacement)['status'], 'ACKNOWLEDGED')
+
+    def test_unsupported_peer_store_version_blocks_only_its_workspace(self):
+        with self.claude_profile('profile-a') as store_a:
+            self.enable()
+            self.assertEqual(self.do_run(run_id='a')['status'], 'SUCCESS')
+        with closing(sqlite3.connect(store_a)) as db, db:
+            db.execute('PRAGMA user_version=999')
+
+        with self.claude_profile('profile-b') as store_b:
+            self.enable()
+            self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], True)
+            self.rejected('WORKSPACE_BUSY', lambda: self.do_run(run_id='b'))
+            self.assertEqual(self.start.call_count, 1)
+
+            other = self.base / 'project-extra'
+            other.mkdir()
+            (other / 'input.txt').write_text('other', encoding='utf-8')
+            with mock.patch.object(workers, 'current_workspace', return_value=other):
+                self.enable()
+                self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], False)
+                self.assertEqual(self.do_run(run_id='b')['status'], 'SUCCESS')
+        self.assertEqual(self.leases(), {'a': store_a, 'b': store_b})
+
+    def test_unreadable_peer_profile_with_no_lease_does_not_block(self):
+        peer = self.home / '.claude'
+        peer.mkdir()
+        lstat = Path.lstat
+
+        def deny_peer(path, *args, **kwargs):
+            if path == peer or peer in path.parents:
+                raise PermissionError('peer profile is unreadable')
+            return lstat(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'lstat', deny_peer):
+            self.enable()
+            self.assertIs(workers.status(self.cfg, self.env, self.home)['agy']['workspace_busy'], False)
+            self.assertEqual(self.do_run()['status'], 'SUCCESS')
+
+    def test_ack_commits_when_shared_registry_is_corrupt(self):
+        self.enable()
+        self.assertEqual(self.do_run()['status'], 'SUCCESS')
+        self.registry_path().write_bytes(b'not a SQLite database')
+
+        result = self.ack()
+        self.assertEqual((result['status'], result['requires_ack']), ('ACKNOWLEDGED', False))
+        self.rejected('RUN_ALREADY_ACKNOWLEDGED', self.ack)
 
     def test_lost_commit_confirmation_preserves_run_id_and_workspace_hold(self):
         self.enable()
@@ -332,10 +708,85 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_exhausted_model_rejected_but_unknown_quota_runs(self):
         self.enable()
-        self.adapter.remaining = 0
-        self.rejected('MODEL_QUOTA_EXHAUSTED', self.do_run)
+        catalog, detail = self.exhausted_catalog()
+        with mock.patch.object(self.adapter, 'inspect', return_value=catalog):
+            error = self.rejected('MODEL_QUOTA_EXHAUSTED', self.do_run).as_dict()
+        self.assertEqual(error['detail'], detail)
+        self.assertIs(error['requires_ack'], False)
+        self.start.assert_not_called()
         self.adapter.remaining = None
-        self.assertEqual(self.do_run()['status'], 'SUCCESS')
+        result = self.do_run()
+        self.assertEqual(result['status'], 'SUCCESS')
+        self.assertEqual(result['quota'], {'remaining_fraction': None, 'quota_group': None})
+        self.assertNotIn('quota_warning', result)
+
+    def exhausted_catalog(self):
+        quota_group = 'group-a'
+        reset_time = '2026-12-06T10:00:00Z'
+        catalog = {
+            'models': [{'id': 'model-a', 'label': 'Model A', 'quota_group': quota_group, 'remaining_fraction': 0}],
+            'quota_groups': [{'id': quota_group, 'buckets': [
+                {'remaining_fraction': 0, 'reset_time': '2026-12-06T11:00:00Z'},
+                {'remaining_fraction': 0.5, 'reset_time': '2026-12-06T09:00:00Z'},
+                {'remaining_fraction': 0, 'reset_time': reset_time},
+            ]}],
+        }
+        return catalog, {'quota_group': quota_group, 'reset_time': reset_time}
+
+    def test_cli_failure_rechecks_quota_without_releasing_the_reservation(self):
+        self.enable()
+        exhausted, detail = self.exhausted_catalog()
+        available = dict(exhausted, models=[dict(exhausted['models'][0], remaining_fraction=0.3)])
+        decoded = {'status': 'ERROR', 'reason': 'CLI_FAILED', 'conversation_id': 'observed-session'}
+        cases = (
+            (exhausted, 'MODEL_QUOTA_EXHAUSTED', detail),
+            (RuntimeError('model re-inspect failed'), 'CLI_FAILED', None),
+        )
+        for index, (recheck, reason, expected_detail) in enumerate(cases):
+            run_id = f'quota-recheck-{index}'
+            with self.subTest(reason=reason), \
+                    mock.patch.object(self.adapter, 'inspect', side_effect=[available, recheck]) as inspect, \
+                    mock.patch.object(self.adapter, 'decode', return_value=decoded):
+                result = self.do_run(run_id=run_id)
+                self.assertEqual((result['status'], result['reason']), ('ERROR', reason))
+                self.assertIs(result['requires_ack'], True)
+                self.assertEqual(result['conversation_id'], 'observed-session')
+                self.assertEqual(result.get('detail'), expected_detail)
+                self.assertEqual(result['quota'], {'remaining_fraction': 0.3, 'quota_group': 'group-a'})
+                self.assertEqual(inspect.call_count, 2)
+                self.assertEqual(self.ack(run_id)['status'], 'ACKNOWLEDGED')
+
+    def test_quota_warning_is_present_only_below_threshold(self):
+        self.enable()
+        for index, remaining in enumerate((0.09, 0.1, 0.11)):
+            with self.subTest(remaining=remaining):
+                self.adapter.remaining = remaining
+                run_id = f'quota-warning-{index}'
+                result = self.do_run(run_id=run_id)
+                self.assertEqual(result['status'], 'SUCCESS')
+                self.assertEqual(result['quota']['remaining_fraction'], remaining)
+                if remaining < 0.1:
+                    self.assertIs(result['quota_warning'], True)
+                else:
+                    self.assertNotIn('quota_warning', result)
+                self.ack(run_id)
+
+    def test_invalid_payload_details_identify_bad_or_missing_fields(self):
+        self.enable()
+        cases = (
+            ({'field': 'timeout_seconds', 'constraint': 'number between 1 and 3600'},
+             lambda: self.do_run(timeout_seconds=5400)),
+            ({'field': ['unexpected'], 'constraint': 'unknown field'},
+             lambda: self.do_run(unexpected='private-value')),
+            ({'missing': ['model', 'prompt', 'read_paths', 'variant', 'work_item_id', 'write_paths']},
+             lambda: workers.execute(self.cfg, self.env, self.home, 'agy', 'run', {'run_id': 'run-1'}, ROOT)),
+            ({'required': ['run_id', 'evidence']},
+             lambda: workers.execute(self.cfg, self.env, self.home, 'agy', 'ack', {'run_id': 'run-1'}, ROOT)),
+        )
+        for detail, action in cases:
+            with self.subTest(detail=detail):
+                self.assertEqual(self.rejected('INVALID_PAYLOAD', action).as_dict()['detail'], detail)
+        self.start.assert_not_called()
 
     def test_unknown_model_or_payload_and_untrusted_session_rejected(self):
         self.enable()
@@ -354,6 +805,89 @@ class CliWorkerTests(unittest.TestCase):
                 self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(**payload))
         self.start.assert_not_called()
 
+    def test_reviewers_cannot_request_check_outputs_or_network(self):
+        self.enable()
+        for variant in ('ct-reviewer', 'ct-reviewer-verify'):
+            for options in ({'check_outputs': ['report.txt']}, {'network': True}):
+                with self.subTest(variant=variant, options=options):
+                    self.rejected('INVALID_ASSIGNMENT',
+                                  lambda: self.do_run(variant=variant, write_paths=[], **options))
+        self.assertIsNone(self.adapter.prepared)
+        self.start.assert_not_called()
+
+    def test_prepare_grants_write_access_only_to_writers_with_assigned_writes(self):
+        self.enable()
+        for variant in ('ct-reviewer', 'ct-reviewer-verify', 'ct-security'):
+            with self.subTest(variant=variant):
+                self.assertEqual(self.do_run(run_id=variant, variant=variant, write_paths=[])['status'], 'SUCCESS')
+                self.assertIs(self.adapter.prepared['can_write'], False)
+                self.ack(variant)
+        for variant, write_paths, test_paths in (
+                ('ct-developer', ['output.txt', 'report.txt'], []),
+                ('ct-test-engineer', ['output.txt'], ['output.txt', 'report.txt'])):
+            with self.subTest(variant=variant):
+                self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(
+                    variant=variant, write_paths=[], test_paths=test_paths, check_outputs=['report.txt']))
+                result = self.do_run(run_id=variant, variant=variant, write_paths=write_paths,
+                                     test_paths=test_paths, check_outputs=['report.txt'])
+                self.assertEqual(result['status'], 'SUCCESS')
+                self.assertIs(self.adapter.prepared['can_write'], True)
+                self.assertEqual(result['baseline']['inputs']['report.txt'], 'ABSENT')
+                self.ack(variant)
+
+    def test_check_outputs_outside_writer_scope_are_rejected_before_launch(self):
+        self.enable()
+        for variant, test_paths in (('ct-developer', []), ('ct-test-engineer', ['output.txt'])):
+            with self.subTest(variant=variant):
+                error = self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(
+                    variant=variant, test_paths=test_paths, check_outputs=['output.txt', 'input.txt']))
+                self.assertEqual(error.as_dict()['detail'],
+                                 {'field': 'check_outputs', 'paths': ['input.txt'], 'problem': 'scope'})
+        self.assertIsNone(self.adapter.prepared)
+        self.start.assert_not_called()
+
+    def test_invalid_read_paths_report_path_and_problem_before_launch(self):
+        self.enable()
+        (self.workspace / 'directory').mkdir()
+        for path, problem in (('missing.txt', 'missing'), ('directory', 'not_file'), ('.git/HEAD', 'git_dir')):
+            with self.subTest(path=path):
+                error = self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(read_paths=[path]))
+                self.assertEqual(error.as_dict()['detail'],
+                                 {'field': 'read_paths', 'paths': [path], 'problem': problem})
+        self.start.assert_not_called()
+
+    def test_ack_observes_read_input_deleted_or_replaced_by_directory(self):
+        self.enable()
+        path = self.workspace / 'input.txt'
+        self.do_run()
+        path.unlink()
+        result = self.ack()
+        self.assertEqual((result['status'], result['observed']['inputs']['input.txt']), ('ACKNOWLEDGED', 'ABSENT'))
+        self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(run_id='missing-input'))
+
+        path.write_text('new baseline', encoding='utf-8')
+        self.do_run(run_id='directory-input')
+        path.unlink()
+        path.mkdir()
+        result = self.ack('directory-input')
+        self.assertEqual((result['status'], result['observed']['inputs']['input.txt']), ('ACKNOWLEDGED', 'NOT_FILE'))
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows junctions')
+    def test_ack_observes_read_input_replaced_by_junction(self):
+        self.enable()
+        self.do_run()
+        path = self.workspace / 'input.txt'
+        path.unlink()
+        target = self.base / 'junction-target'
+        target.mkdir()
+        link = subprocess.run(['cmd', '/c', 'mklink', '/J', str(path), str(target)],
+                              capture_output=True, check=False)
+        if link.returncode != 0:
+            self.skipTest('junction creation unavailable')
+        self.addCleanup(path.rmdir)
+        result = self.ack()
+        self.assertEqual((result['status'], result['observed']['inputs']['input.txt']), ('ACKNOWLEDGED', 'LINK'))
+
     def test_linked_file_scope_is_rejected(self):
         target = self.base / 'outside'
         target.write_text('outside')
@@ -370,6 +904,35 @@ class CliWorkerTests(unittest.TestCase):
                       ['Input.txt', 'input.txt'], ['a*/out']):
             with self.subTest(paths=paths):
                 self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(write_paths=paths))
+        self.start.assert_not_called()
+
+    def test_alias_resolving_inside_git_is_rejected_before_launch(self):
+        self.enable()
+        git_dir = self.workspace / '.git'
+        git_dir.mkdir()
+        config = git_dir / 'config'
+        config.write_text('git data', encoding='utf-8')
+        if os.name == 'nt':
+            import ctypes
+
+            short_path = ctypes.create_unicode_buffer(32768)
+            size = ctypes.windll.kernel32.GetShortPathNameW(str(git_dir), short_path, len(short_path))
+            if 0 < size < len(short_path) and Path(short_path.value).name.casefold() != '.git':
+                alias = Path(short_path.value).name + '/config'
+                self.assertEqual((self.workspace / alias).resolve(), config.resolve())
+                self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(read_paths=[alias]))
+                self.start.assert_not_called()
+                return
+
+        alias = self.workspace / 'git-alias'
+        alias.write_text('alias data', encoding='utf-8')
+        resolve = Path.resolve
+
+        def resolve_alias(path, *args, **kwargs):
+            return resolve(config if path == alias else path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'resolve', autospec=True, side_effect=resolve_alias):
+            self.rejected('INVALID_ASSIGNMENT', lambda: self.do_run(read_paths=[alias.name]))
         self.start.assert_not_called()
 
     def test_hardlinked_write_target_rejected(self):
@@ -391,6 +954,8 @@ class CliWorkerTests(unittest.TestCase):
         result = self.do_run()
         self.assertFalse(result['requires_ack'])
         self.assertEqual(result['reason'], 'UNSUPPORTED_PLATFORM')
+        self.rejected('RUN_NOT_STARTED', self.ack)
+        self.assertEqual(self.leases(), {})
         self.start.side_effect = lambda invocation, **kwargs: FakeHandle()
         self.assertEqual(self.do_run(run_id='run-2')['status'], 'SUCCESS')
         self.rejected('RUN_ID_USED', self.do_run)
@@ -510,6 +1075,85 @@ class CliWorkerTests(unittest.TestCase):
         finally:
             if handle is not None:
                 handle.job.close()
+
+    def test_model_policy_refuses_ineligible_model_before_launch(self):
+        self.enable()
+        self.policy.stop()
+        with mock.patch.object(workers, '_model_policy',
+                               return_value={'agy': {'vendors': frozenset({'gemini'}), 'families': None}}):
+            catalog = self.inspect()
+            self.assertEqual((catalog['models'][0]['eligible'], catalog['models'][0]['ineligible_reason']),
+                             (False, 'UNRECOGNIZED_MODEL'))
+            self.rejected('MODEL_NOT_ELIGIBLE', self.do_run)
+        self.start.assert_not_called()
+        self.policy.start()
+
+    def test_inspect_and_run_fail_closed_with_incomplete_installed_model_policy(self):
+        self.enable()
+        self.policy.stop()
+        source = self.copy_role_catalog()
+        (source / 'references').mkdir()
+        path = source / 'references' / 'worker-model-policy.json'
+        policy = {'schema_version': 1, 'providers': {'agy': {'vendors': ['gemini']}}}
+        path.write_text(json.dumps(policy), encoding='utf-8')
+        self.adapter.inspect = mock.Mock(return_value={'models': [{'id': 'gemini-4-hydrogen'}]})
+        self.rejected('MODEL_POLICY_UNAVAILABLE', lambda: self.inspect(source_root=source))
+        self.rejected('MODEL_POLICY_UNAVAILABLE', lambda: self.do_run(source_root=source, model='gemini-4-hydrogen'))
+        self.start.assert_not_called()
+
+    def test_effort_must_be_listed_for_the_model(self):
+        self.enable()
+        self.rejected('EFFORT_UNAVAILABLE', lambda: self.do_run(effort='high'))
+        self.start.assert_not_called()
+        self.rejected('INVALID_PAYLOAD', lambda: self.do_run(effort='bad effort'))
+        self.adapter.efforts = ['low', 'high']
+        self.do_run(effort='high')
+        self.assertEqual(self.adapter.prepared['effort'], 'high')
+
+    def test_no_effort_is_not_forwarded(self):
+        self.enable()
+        self.do_run()
+        self.assertNotIn('effort', self.adapter.prepared)
+        self.assertNotIn('network', self.adapter.prepared)
+
+    def test_network_is_an_explicit_per_turn_grant(self):
+        self.enable()
+        self.rejected('INVALID_PAYLOAD', lambda: self.do_run(network='yes'))
+        self.do_run(network=True)
+        self.assertIs(self.adapter.prepared['network'], True)
+
+    def test_tool_issues_reach_the_leader(self):
+        self.enable()
+        decode = self.adapter.decode
+        self.adapter.decode = lambda result, **kw: dict(decode(result, **kw), tool_issues={'denied': 2, 'failed': 0})
+        self.assertEqual(self.do_run()['tool_issues'], {'denied': 2, 'failed': 0})
+        self.ack()
+        self.adapter.decode = lambda result, **kw: dict(decode(result, **kw), tool_issues={'denied': -1})
+        self.assertEqual(self.do_run(run_id='run-2')['reason'], 'ADAPTER_DECODE_FAILED')
+
+    def test_untrusted_answer_is_forwarded_only_on_error_with_a_boolean_marker(self):
+        self.enable()
+        failed = {'status': 'ERROR', 'reason': 'NESTED_EXECUTION', 'response': 'Final answer',
+                  'response_untrusted': True}
+        succeeded = {'status': 'SUCCESS', 'conversation_id': 'observed-session', 'response': 'Final answer'}
+        rejected = ('ERROR', 'ADAPTER_DECODE_FAILED', None, None)
+        cases = [(failed, ('ERROR', 'NESTED_EXECUTION', 'Final answer', True)),
+                 (dict(succeeded, response_untrusted=False), ('SUCCESS', None, 'Final answer', False)),
+                 (dict(succeeded, response_untrusted=True), rejected)]
+        cases.extend((dict(failed, response_untrusted=value), rejected) for value in (1, 'true', None))
+        for index, (raw, expected) in enumerate(cases):
+            with self.subTest(raw=raw), mock.patch.object(self.adapter, 'decode', return_value=raw):
+                run_id = f'answer-{index}'
+                result = self.do_run(run_id=run_id)
+                self.assertEqual((result['status'], result['reason'], result.get('response'),
+                                  result.get('response_untrusted')), expected)
+                self.ack(run_id)
+
+    def test_adapter_guarantees_are_reported(self):
+        self.enable()
+        self.adapter.guarantees = lambda *, can_write: {'write_scope': 'ENFORCED'}
+        result = self.do_run(write_paths=[], variant='ct-reviewer')
+        self.assertEqual(result['guarantees'], {'write_scope': 'ENFORCED'})
 
     def test_plain_complete_command_grammar(self):
         self.assertEqual(workers.parse_command('/coding-team agy on'), ('agy', 'on'))
@@ -703,6 +1347,7 @@ class FakeAdapter:
         self.remaining = 1.0
         self.decode_error = None
         self.prepared = None
+        self.efforts = None
 
     def find_executable(self, workspace, env, home):
         return home / 'agy.exe'
@@ -711,8 +1356,10 @@ class FakeAdapter:
         self.inspections += 1
         if self.on_inspect:
             self.on_inspect()
-        return {'models': [{'id': 'model-a', 'label': 'Model A', 'quota_group': None,
-                            'remaining_fraction': self.remaining}],
+        model = {'id': 'model-a', 'label': 'Model A', 'quota_group': None, 'remaining_fraction': self.remaining}
+        if self.efforts is not None:
+            model['efforts'] = self.efforts
+        return {'models': [model],
                 'quota_groups': [], 'quota_status': 'KNOWN'}
 
     def prepare(self, executable, workspace, env, home, **kwargs):
@@ -753,6 +1400,7 @@ def crash_supervisor(base):
                'read_paths': ['input.txt'], 'write_paths': ['output.txt']}
     with (mock.patch.object(workers, 'current_workspace', return_value=workspace),
           mock.patch.object(workers, 'adapter_for', return_value=adapter),
+          mock.patch.object(workers, '_model_policy', return_value={}),
           mock.patch.object(adapter, 'prepare', return_value=invocation),
           mock.patch.object(workers, 'process_start', side_effect=start_and_crash)):
         result = workers.execute(cfg, {'CODEX_THREAD_ID': 'chat-one'}, home, 'agy', 'run', payload, ROOT)

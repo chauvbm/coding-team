@@ -17,11 +17,11 @@ Apply top to bottom and stop at the first match. An explicit user choice of orch
 | 3 | The change spans several interface contracts, data schemas or APIs between modules | prefer coding-team |
 | 4 | Several independent problems need investigation | dispatching-parallel-agents (DPA), investigation only; then a handoff point and a fresh pass over this table to pick the implementer |
 | 5 | A plan exists, scope is clear and sequential review after each task is enough | subagent-driven-development (SDD) |
-| 6 | A small, low-impact task (L0 or bounded L1) | Leader works directly and may use technique skills |
+| 6 | A small, low-impact task (L0 or bounded L1) | No coding-team orchestration claim (`leader-direct` in `route`; Leader implements L0, L1 delegates implementation) |
 
-An L2 task that matches no earlier condition goes to coding-team (an unmatched L0/L1 task stays with the Leader, row 6). File count alone is never the criterion. Renaming one symbol across 10 files can still be row 6; fixing authentication in 2 files is still row 1.
+An L2 task that matches no earlier condition goes to coding-team (an unmatched L0/L1 task takes row 6 without a coding-team orchestration claim). File count alone is never the criterion. Renaming one symbol across 10 files can still be row 6; fixing authentication in 2 files is still row 1.
 
-Without Superpowers available in the session, rows 4 and 5 go to coding-team AUTO. The existing modes (AUTO, SOLO, PLAN_ONLY, REVIEW_ONLY, FULL_TEAM, STRICT_MODEL, USER_APPROVAL_REQUIRED) keep their meaning when coding-team orchestrates. AUTO no longer takes L1 by itself: L1 belongs to the Leader working directly unless the user asks for coding-team.
+Without Superpowers available in the session, rows 4 and 5 go to coding-team AUTO. The existing modes (AUTO, SOLO, PLAN_ONLY, REVIEW_ONLY, FULL_TEAM, STRICT_MODEL, USER_APPROVAL_REQUIRED) keep their meaning when coding-team orchestrates. An L1 task claims coding-team on user request or when an earlier routing-table row selects coding-team. Row 6 covers unmatched L1 without a coding-team claim (`leader-direct`). For L1 implementation in row 6, delegate according to the [executor priorities](cli-workers.md#executor-priorities), or implement directly in SOLO.
 
 ### Deterministic `route`
 
@@ -36,6 +36,7 @@ Without Superpowers available in the session, rows 4 and 5 go to coding-team AUT
 - All nine facts are required. `level` is `L0`..`L3`; `user_choice` is null or one of `leader-direct`, `coding-team`, `superpowers-sdd`, `superpowers-dpa`, `superpowers-executing-plans`; `independent_issues` is an integer >= 0; the rest are booleans.
 - Output: `{"orchestrator", "rule", "reason"}`. Rule 0 is the user's choice (skipped when `safety_forbids_user_choice` is true). Rules 1-6 are the table; row 4 needs `independent_issues >= 2`, row 5 needs `has_plan` and `sequential_review_sufficient`. Rule 7 is the fallback: an unmatched L2 goes to coding-team (an unmatched L0/L1 is rule 6).
 - `superpowers_available` is the Leader's judgment from the skills actually listed in this session. `doctor` reports `installed` and `enabled`, but `doctor` cannot know `available_in_session`.
+- An explicit Superpowers choice that is unavailable in the current session returns an error. Enable Superpowers or ask the user to choose an available orchestrator.
 
 ## Skill classes
 
@@ -71,7 +72,8 @@ The handoff record (`--input` JSON) needs every field below; the CLI rejects mis
 Termination evidence is caller-asserted: verify with runtime tools before recording. The CLI cannot see other processes; it stores the claim and returns `termination_evidence: "caller-asserted"`. Check each worker with the runtime's own agent/task listing before writing `terminated: true`.
 
 - Task **with** a record: the caller must be the current owner (token or matching session id, below) and `from` must equal the recorded orchestrator. The result has `from_verified: true`.
-- Task **without** a record (for example SDD, which writes none): `user_confirmed: true` (`--user-confirmed`) is mandatory and the result has `from_verified: false`. A user-confirmed handoff into coding-team is the user's override for the unresolved SDD workspaces it acknowledges; ask the user before running it.
+- Task **without** a record (for example SDD, which writes none): `user_confirmed: true` (`--user-confirmed`) is mandatory and the result has `from_verified: false`.
+- Adding a path to `acknowledged_sdd` requires `user_confirmed: true`, including handoffs by an existing owner. A handoff into coding-team requires every unresolved path to be covered by prior or new acknowledgments.
 - Every handoff result returns the newly issued token for the new owner and increments `generation` when a record existed; the previous owner's token stops working.
 
 ## Ownership state
@@ -90,11 +92,11 @@ If either applies, do not take the task; report it and require a handoff point. 
 ### Owner token and session
 
 - `claim` creates the record with a random `owner_token` and records `owner_session_id` (the trusted chat id from the platform's `chat_id_env` or `--session-id`; null when none exists). The token appears only in the result that creates it (`claim`, `takeover`, `handoff`) and in `orchestration.json`; `status` never shows it (`has_token` only).
-- Updating (`claim` again with new mode/phase), handing off or releasing requires the token, or a non-null `owner_session_id` equal to the current trusted session id. The session match keeps ownership across context compaction.
+- Updating (`claim` again with new mode/phase), handing off or releasing requires the token, or a non-null `owner_session_id` equal to the current trusted session id. The session match keeps ownership across context compaction. If new unresolved SDD progress blocks an owner's update, archive the progress after confirming that SDD has stopped, then retry the update.
 - Keep the token in the Leader's context. Never write it to any other file: not the ledger, a report, a handoff `--input` file or the rules file. Pass it with `--token`.
 - A different session without the token gets HOLD. Nothing expires automatically.
 - `claim` on a record whose orchestrator is not coding-team is refused, even for its owner: change orchestrator only through `handoff`.
-- Recovering a task from a lost session uses `takeover`, which requires `--user-confirmed` from the user's own message and a `--reason`. It issues a new token, increments `generation` and keeps the former owner in `history`.
+- Recovering a task from a lost session uses `takeover`, which requires `--user-confirmed` from the user's own message and a `--reason`. It issues a new token, increments `generation` and keeps the former owner in `history`. A takeover preserves the previous SDD acknowledgments. A subsequent claim must still pass the SDD check.
 - `can_claim` in `status` means "claimable by a new session": it is false whenever a record for the task exists, even when you own it.
 - `release` deletes the record together with its history. Copy anything you still need into the ledger or report first.
 - Limit: the token prevents collisions between sessions that follow this process. It does not stop a process that deliberately reads the file. `--token` also puts the secret in argv, so it can appear in shell history and the process list.

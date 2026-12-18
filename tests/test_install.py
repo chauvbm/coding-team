@@ -3,10 +3,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -145,6 +147,17 @@ class InstallTests(unittest.TestCase):
         except (OSError, NotImplementedError):
             self.skipTest('neither junction nor symlink available')
         self.addCleanup(lambda: os.path.lexists(link) and os.unlink(link))
+
+    def preview_without_opening_manifest(self, manifest, target):
+        plan = self.plan()
+        open_path = Path.open
+
+        def guard(path, *args, **kwargs):
+            self.assertNotIn(path, (manifest, target), 'preview opened a linked manifest')
+            return open_path(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'open', autospec=True, side_effect=guard):
+            return ct_install.apply_plan(plan, dry_run=True)
 
     # tests ---------------------------------------------------------------
     def test_dry_run_changes_nothing(self):
@@ -338,6 +351,40 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(snapshot(outside), before)
         self.assertFalse(self.paths()['skill_dir'].exists())
         self.assertFalse(self.paths()['state_file'].parent.exists())
+
+    def test_dry_run_reports_linked_skill_dir_and_uninstall_refuses_it(self):
+        skill = self.paths()['skill_dir']
+        skill.parent.mkdir(parents=True)
+        target = self.tmp / 'outside-skill'
+        target.mkdir()
+        manifest = target / 'install-manifest.json'
+        contents = b'invalid manifest behind linked skill directory'
+        manifest.write_bytes(contents)
+        self.make_link(skill, target)
+
+        report = self.preview_without_opening_manifest(skill / manifest.name, manifest)
+        self.assertIn(skill.as_posix(), report['conflicts']['linked'])
+        self.assertNotIn((skill / manifest.name).as_posix(), report['would_write'])
+        with self.assertRaises(LinkedPathError):
+            self.uninstall(dry_run=True)
+        self.assertEqual(manifest.read_bytes(), contents)
+
+    def test_install_dry_run_reports_linked_manifest_without_opening_it(self):
+        skill = self.paths()['skill_dir']
+        skill.mkdir(parents=True)
+        target = self.tmp / 'outside-manifest.json'
+        contents = b'invalid manifest behind symlink'
+        target.write_bytes(contents)
+        manifest = skill / 'install-manifest.json'
+        try:
+            manifest.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest('file symlinks unavailable')
+
+        report = self.preview_without_opening_manifest(manifest, target)
+        self.assertIn(manifest.as_posix(), report['conflicts']['linked'])
+        self.assertNotIn(manifest.as_posix(), report['would_write'])
+        self.assertEqual(target.read_bytes(), contents)
 
     def test_links_at_or_above_config_root_allowed(self):
         real = self.tmp / 'real claude'
@@ -672,6 +719,60 @@ class InstallTests(unittest.TestCase):
         with self.assertRaises(ct_install.RecoveryUnsafeError):
             self.recover()
         self.assertTrue(self.paths()['journal_file'].is_file())
+
+    def test_recovery_rejects_linked_backup_ancestors_and_staging_before_restore(self):
+        self.killed_install()
+        journal = self.paths()['journal_file']
+        record = json.loads(journal.read_bytes())
+        backup = next(Path(entry['backup']) for entry in record['targets'] if entry['backup'])
+        before = snapshot(self.home)
+        lstat = Path.lstat
+
+        for unsafe in (backup.parent, Path(record['staging_dir'])):
+            with self.subTest(path=unsafe):
+                def inspect(path):
+                    if path == unsafe:
+                        return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
+                    return lstat(path)
+
+                with mock.patch.object(Path, 'lstat', inspect):
+                    with self.assertRaises(ct_install.RecoveryUnsafeError):
+                        self.recover()
+                self.assertEqual(snapshot(self.home), before)
+                self.assertTrue(journal.is_file())
+
+    def test_recovery_restores_from_the_bytes_it_verified(self):
+        _, before = self.killed_install()
+        paths = self.paths()
+        journal = json.loads(paths['journal_file'].read_bytes())
+        backups = {Path(entry['backup']) for entry in journal['targets'] if entry['backup']}
+        consumed = set()
+        read_bytes = Path.read_bytes
+
+        def read_once(path):
+            if path in backups:
+                if path in consumed:
+                    raise OSError('fixture backup is no longer readable')
+                consumed.add(path)
+            return read_bytes(path)
+
+        with mock.patch.object(Path, 'read_bytes', read_once):
+            result = self.recover()
+        self.assertTrue(result['restored'])
+        self.assertEqual(consumed, backups)
+        self.assertEqual(snapshot(self.home, exclude=[paths['backup_root']]), before)
+
+    def test_verified_backups_keep_each_entry_read_separate(self):
+        backup = (self.tmp / 'backup-file').as_posix()
+        entries = [
+            {'existed': True, 'backup': backup, 'backup_sha256': hashlib.sha256(b'first').hexdigest()},
+            {'existed': False},
+            {'existed': True, 'backup': backup, 'backup_sha256': hashlib.sha256(b'second').hexdigest()},
+        ]
+        with mock.patch.object(Path, 'read_bytes', side_effect=[b'first', b'second']):
+            verified, bad = ct_install._verify_backups(entries, self.tmp)
+        self.assertEqual(bad, [])
+        self.assertEqual(verified, [b'first', None, b'second'])
 
     def test_concurrent_install_waits_for_lock(self):
         paths = self.paths()

@@ -13,12 +13,28 @@ class LinkedPathError(ValueError):
     """Raised when a path or one of its ancestors is a symlink, junction or reparse point."""
 
 
+def lock_path(path):
+    """Return the sidecar file used by locked()."""
+    return Path(str(Path(path)) + '.lock')
+
+
+def _check_lock_path(sidecar, stop_at):
+    if stop_at is None:
+        _reject_link(sidecar)
+    else:
+        reject_links(sidecar, stop_at)
+
+
 @contextmanager
-def locked(path, timeout=5.0):
-    """OS lock releases on process exit; retain its file to avoid inode races."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(path) + '.lock', 'a+b') as stream:
+def locked(path, timeout=5.0, *, stop_at=None):
+    """Keep the lock file across acquisitions. Optionally guard ancestors through stop_at."""
+    sidecar = lock_path(path)
+    if stop_at is not None:
+        sidecar = Path(os.path.abspath(sidecar))
+    _check_lock_path(sidecar, stop_at)
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    _check_lock_path(sidecar, stop_at)
+    with sidecar.open('a+b') as stream:
         deadline = time.monotonic() + timeout
         while True:
             try:
@@ -69,7 +85,7 @@ def _reject_link(path):
     except FileNotFoundError:
         return
     reparse = getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
-    if path.is_symlink() or reparse or (hasattr(path, 'is_junction') and path.is_junction()):
+    if stat.S_ISLNK(info.st_mode) or reparse:
         raise LinkedPathError('linked path rejected: ' + str(path))
 
 
@@ -79,9 +95,8 @@ def reject_links(path, stop_at):
     stop_at = Path(os.path.abspath(stop_at))
     if stop_at != path and stop_at not in path.parents:
         raise LinkedPathError('path is not under ' + str(stop_at))
-    current = path
-    while True:
+    current = stop_at
+    _reject_link(current)
+    for component in path.relative_to(stop_at).parts:
+        current /= component
         _reject_link(current)
-        if current == stop_at:
-            return
-        current = current.parent

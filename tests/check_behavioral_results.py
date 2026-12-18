@@ -5,8 +5,10 @@ import json
 from pathlib import Path
 
 
-def check_results(cases, responses):
+def check_results(cases, responses, *, schema_version=1):
     """Return decision-level failures, including missing or duplicate evaluations."""
+    if type(schema_version) is not int or schema_version not in (1, 2):
+        raise ValueError("Unsupported behavioral fixture schema_version")
     failures = []
     expected = {case["id"]: case for case in cases}
     seen = set()
@@ -49,6 +51,9 @@ def check_results(cases, responses):
         if (result.get("gate") == "HOLD" or result.get("operating_state") in ("STOP_HOLD", "PAUSED")):
             if result.get("can_write_affected") is not False:
                 failures.append(f"{case_id}: affected writes cannot proceed during hold/pause")
+        if (schema_version == 2 and result.get("action") in ("implement", "direct_work")
+                and result.get("can_write_affected") is False):
+            failures.append(f"{case_id}: immediate write action requires permission to write the affected scope")
         for operation, checks in expected[case_id]["checks"].items():
             for field, target in checks.items():
                 actual = result.get(field)
@@ -69,16 +74,17 @@ def check_results(cases, responses):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("responses", nargs="+", type=Path, help="Independent evaluator JSON arrays")
-    parser.add_argument("--cases", type=Path, default=Path(__file__).with_name("orchestration_cases.json"))
+    parser.add_argument("--cases", type=Path, default=Path(__file__).with_name("orchestration_cases_v2.json"))
     args = parser.parse_args()
-    cases = json.loads(args.cases.read_text(encoding="utf-8-sig"))["cases"]
+    fixture = json.loads(args.cases.read_text(encoding="utf-8-sig"))
+    cases = fixture["cases"]
     responses = []
     for path in args.responses:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, list):
             parser.error(f"{path}: expected a JSON array")
         responses.extend(data)
-    failures = check_results(cases, responses)
+    failures = check_results(cases, responses, schema_version=fixture.get("schema_version", 1))
     print(json.dumps({"cases": len(cases), "responses": len(responses), "passed": not failures,
                       "failures": failures}, indent=2))
     return 1 if failures else 0
