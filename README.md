@@ -55,7 +55,7 @@ On Windows, open your project in Codex and send `/coding-team agy on` in the Lea
 
 #### Dot worker
 
-When the Codex desktop app leads on Windows, send `/coding-team dot on` to enable Dot for that chat and workspace. Choose a model and then a reasoning effort. If the native picker closes without a reply, the Leader posts the numbered list in chat within about 30 seconds of opening it. Dot needs a saved pair before it can start a fresh batch. `/coding-team dot agent` opens the picker again and `/coding-team dot off` stops new Dot batches. [Dot worker picker](references/control-policy.md#dot-worker-picker)
+When the Codex desktop app leads on Windows, send `/coding-team dot on` to enable Dot for that chat and workspace. When either setting is missing, the Leader posts numbered choices before opening each native picker. If it closes, reply in chat with a number from the current step. Dot needs a saved model and effort before it can start a fresh batch. `/coding-team dot agent` opens the picker again and `/coding-team dot off` stops new Dot batches. [Dot worker picker](references/control-policy.md#dot-worker-picker)
 
 Dot is the first choice for eligible delegated assignments. It coordinates batches of up to six independent coding, testing or review assignments through the official Codex CLI's `/dot` interface. The Leader verifies changes before releasing the workspace. Follow-ups use the existing worker and its original configuration. [Dot worker guide](references/cli-workers.md#dot-worker)
 
