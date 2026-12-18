@@ -1,14 +1,17 @@
 """Policy storage and controls regression tests; all writes use temporary fixtures."""
+import errno
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -245,6 +248,94 @@ class PolicyTests(unittest.TestCase):
                     policy.install_global_instructions(agents, self.root, self.state)
                 self.assertEqual(agents.read_bytes(), original)
 
+    def test_bootstrap_refuses_windows_reparse_metadata_before_read(self):
+        agents = self.root / 'AGENTS.md'
+        original = b'benign fixture'
+        metadata = SimpleNamespace(st_mode=stat.S_IFREG,
+                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        for dangling in (False, True):
+            with self.subTest(dangling=dangling):
+                if dangling:
+                    agents.unlink()
+                else:
+                    agents.write_bytes(original)
+                with mock.patch.object(Path, 'lstat', autospec=True, return_value=metadata) as lstat, \
+                        mock.patch.object(Path, 'read_bytes', return_value=original) as read, \
+                        mock.patch.object(policy.os, 'replace') as replace:
+                    with self.assertRaisesRegex(ValueError, 'symlink or reparse point'):
+                        policy.install_global_instructions(agents, self.root, self.state)
+                lstat.assert_called_once_with(agents)
+                read.assert_not_called()
+                replace.assert_not_called()
+                self.assertFalse(agents.with_suffix('.md.lock').exists())
+                self.assertEqual(agents.read_bytes() if agents.exists() else None, None if dangling else original)
+
+    def test_bootstrap_rechecks_target_before_replacing(self):
+        agents = self.root / 'AGENTS.md'
+        original = b'benign fixture'
+        agents.write_bytes(original)
+        metadata = SimpleNamespace(st_mode=stat.S_IFREG,
+                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        original_metadata = agents.lstat()
+        with mock.patch.object(Path, 'lstat', side_effect=[original_metadata, original_metadata, metadata]), \
+                mock.patch.object(policy.os, 'replace') as replace:
+            with self.assertRaisesRegex(ValueError, 'symlink or reparse point'):
+                policy.install_global_instructions(agents, self.root, self.state)
+        replace.assert_not_called()
+        self.assertEqual(agents.read_bytes(), original)
+        self.assertEqual(list(self.root.glob('.*.tmp')), [])
+
+    def test_bootstrap_refuses_real_live_and_dangling_links(self):
+        agents = self.root / 'AGENTS.md'
+        target = self.root / 'target.md'
+        original = b'benign fixture'
+        target.write_bytes(original)
+        try:
+            agents.symlink_to(target)
+        except NotImplementedError as error:
+            self.skipTest(f'file symlinks unsupported: {error}')
+        except OSError as error:
+            if (error.errno in (errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+                    or getattr(error, 'winerror', None) == 1314):
+                self.skipTest(f'file symlinks unavailable: {error}')
+            raise
+        link_target = agents.readlink()
+        for dangling in (False, True):
+            with self.subTest(dangling=dangling):
+                if dangling:
+                    target.unlink()
+                result = self.cli('install-global-instructions', '--agents', str(agents), '--skill', str(self.root))
+                self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+                response = json.loads(result.stdout)
+                self.assertFalse(response['automatic_use_allowed'])
+                self.assertIn('symlink or reparse point', response['error'])
+                self.assertTrue(agents.is_symlink())
+                self.assertEqual(agents.readlink(), link_target)
+                self.assertEqual(target.read_bytes() if target.exists() else None, None if dangling else original)
+
+    @unittest.skipUnless(os.name == 'nt', 'directory junctions are Windows-specific')
+    def test_bootstrap_refuses_real_windows_junction(self):
+        shell = shutil.which('powershell') or shutil.which('pwsh')
+        if shell is None:
+            self.skipTest('PowerShell unavailable for junction fixture')
+        agents = self.root / 'AGENTS.md'
+        target = self.root / 'directory'
+        target.mkdir()
+        marker = target / 'marker.txt'
+        marker.write_bytes(b'benign fixture')
+        command = (f'New-Item -ItemType Junction -Path . -Name AGENTS.md '
+                   f'-Target {policy.shell_argument(target)} -ErrorAction Stop | Out-Null')
+        created = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', command],
+                                 cwd=self.root, capture_output=True, text=True, timeout=15)
+        if created.returncode:
+            self.skipTest(f'junction fixture unavailable: {created.stderr.strip()}')
+        self.addCleanup(agents.rmdir)
+        result = self.cli('install-global-instructions', '--agents', str(agents), '--skill', str(self.root))
+        self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+        self.assertIn('symlink or reparse point', json.loads(result.stdout)['error'])
+        self.assertTrue(agents.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        self.assertEqual(marker.read_bytes(), b'benign fixture')
+
     def test_atomic_replace_failure_preserves_original_and_cleans_temp(self):
         self.initialize()
         before = self.state.read_bytes()
@@ -259,11 +350,92 @@ class PolicyTests(unittest.TestCase):
     def test_atomic_fsync_failure_preserves_original_and_cleans_temp(self):
         self.initialize()
         before = self.state.read_bytes()
-        with mock.patch.object(policy.os, 'fsync', side_effect=OSError('fixture fsync failure')):
+        with mock.patch.object(policy.os, 'fsync', side_effect=OSError(errno.EINVAL, 'fixture file sync failure')):
             with self.assertRaises(OSError):
                 policy.atomic_write(self.state, b'replacement')
         self.assertEqual(self.state.read_bytes(), before)
         self.assertEqual(list(self.state.parent.glob('.*.tmp')), [])
+
+    @staticmethod
+    def fake_directory_io():
+        directory_fd = object()
+        fake_os = mock.Mock(wraps=os)
+        fake_os.name = 'posix'
+        fake_os.O_RDONLY = os.O_RDONLY
+        fake_os.O_DIRECTORY = getattr(os, 'O_DIRECTORY', 0x10000)
+        fake_os.open.return_value = directory_fd
+        fake_os.close.return_value = None
+        return fake_os, directory_fd
+
+    def test_atomic_syncs_parent_after_file_flush_fsync_and_replace(self):
+        self.initialize()
+        fake_os, directory_fd = self.fake_directory_io()
+        payload = b'replacement'
+
+        def sync(fd):
+            if fd is directory_fd:
+                self.assertEqual(self.state.read_bytes(), payload)
+            else:
+                self.assertEqual(os.fstat(fd).st_size, len(payload))
+                os.fsync(fd)
+
+        fake_os.fsync.side_effect = sync
+        with mock.patch.object(policy, 'os', fake_os):
+            policy.atomic_write(self.state, payload)
+        file_fd = fake_os.fdopen.call_args.args[0]
+        temporary = fake_os.replace.call_args.args[0]
+        actions = [call for call in fake_os.mock_calls if call[0] in {'fsync', 'replace', 'open', 'close'}]
+        self.assertEqual(actions, [
+            mock.call.fsync(file_fd), mock.call.replace(temporary, self.state),
+            mock.call.open(self.state.parent, fake_os.O_RDONLY | fake_os.O_DIRECTORY),
+            mock.call.fsync(directory_fd), mock.call.close(directory_fd),
+        ])
+        self.assertEqual(list(self.state.parent.glob('.*.tmp')), [])
+
+    def test_atomic_skips_directory_sync_on_windows(self):
+        fake_os, _ = self.fake_directory_io()
+        fake_os.name = 'nt'
+        with mock.patch.object(policy, 'os', fake_os):
+            policy.atomic_write(self.state, b'replacement')
+        self.assertEqual(self.state.read_bytes(), b'replacement')
+        fake_os.fsync.assert_called_once()
+        fake_os.open.assert_not_called()
+        fake_os.close.assert_not_called()
+
+    def test_atomic_ignores_only_unsupported_directory_fsync(self):
+        for code in {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}:
+            with self.subTest(errno=code):
+                fake_os, directory_fd = self.fake_directory_io()
+                fake_os.fsync.side_effect = [None, OSError(code, 'fixture unsupported directory fsync')]
+                with mock.patch.object(policy, 'os', fake_os):
+                    policy.atomic_write(self.state, b'replacement')
+                self.assertEqual(self.state.read_bytes(), b'replacement')
+                self.assertEqual(list(self.state.parent.glob('.*.tmp')), [])
+                fake_os.close.assert_called_once_with(directory_fd)
+
+    def test_atomic_directory_io_failure_reports_replacement_not_rollback(self):
+        self.initialize()
+        for operation, code in [('open', errno.EACCES), ('fsync', errno.EIO), ('close', errno.EIO)]:
+            with self.subTest(operation=operation):
+                self.state.write_bytes(b'before')
+                fake_os, directory_fd = self.fake_directory_io()
+                error = OSError(code, 'fixture directory I/O failure')
+                fake_os.fsync.return_value = None
+                if operation == 'fsync':
+                    fake_os.fsync.side_effect = [None, error]
+                else:
+                    getattr(fake_os, operation).side_effect = error
+                with mock.patch.object(policy, 'os', fake_os):
+                    with self.assertRaisesRegex(policy.PostReplaceDurabilityError, 'replacement took effect') as raised:
+                        policy.atomic_write(self.state, b'replacement')
+                self.assertIs(raised.exception.__cause__, error)
+                self.assertEqual(raised.exception.errno, code)
+                self.assertEqual(self.state.read_bytes(), b'replacement')
+                self.assertEqual(list(self.state.parent.glob('.*.tmp')), [])
+                if operation == 'open':
+                    fake_os.close.assert_not_called()
+                else:
+                    fake_os.close.assert_called_once_with(directory_fd)
 
     def start_lock_holder(self):
         ready = self.root / 'lock-ready'

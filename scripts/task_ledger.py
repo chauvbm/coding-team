@@ -575,7 +575,10 @@ def repair_responsibilities(path, payload, expected_revision, reason, backup):
         backup = Path(backup)
         require(backup.resolve() != Path(path).resolve(), 'backup cannot replace ledger')
         backup.parent.mkdir(parents=True, exist_ok=True)
-        with backup.open('xb') as stream:
+        # Request owner-only permissions at creation, not after the file is visible.
+        binary = getattr(os, 'O_BINARY', 0)
+        with open(backup, 'xb',
+                  opener=lambda name, flags: os.open(name, flags | binary, 0o600)) as stream:
             stream.write(original)
             stream.flush()
             os.fsync(stream.fileno())

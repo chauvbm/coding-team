@@ -4,10 +4,12 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
 import shlex
+import stat
 import sys
 import tempfile
 import time
@@ -83,7 +85,25 @@ def locked(path, timeout=5.0):
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def atomic_write(path, payload):
+class PostReplaceDurabilityError(OSError):
+    """The replacement took effect, but its directory entry was not confirmed durable."""
+
+
+def _sync_parent_directory(parent):
+    if os.name != 'posix':
+        return
+    fd = os.open(parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(fd)
+    except OSError as error:
+        # Some POSIX filesystems do not implement fsync on directories.
+        if error.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, payload, *, before_replace=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.tmp', dir=path.parent)
@@ -92,7 +112,18 @@ def atomic_write(path, payload):
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_replace is not None:
+            before_replace(path)
         os.replace(temporary, path)
+        try:
+            _sync_parent_directory(path.parent)
+        except OSError as error:
+            raise PostReplaceDurabilityError(
+                error.errno,
+                f'replacement took effect, but parent directory sync failed (durability unconfirmed): '
+                f'{error.strerror or error}',
+                path,
+            ) from error
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -168,7 +199,23 @@ def shell_argument(value):
     return shlex.quote(str(value))
 
 
+def _agents_path_exists(path):
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (stat.S_ISLNK(metadata.st_mode)
+            or getattr(metadata, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError('refusing symlink or reparse point at AGENTS.md')
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError('AGENTS.md must be a regular file')
+    return True
+
+
 def install_global_instructions(agents_path, skill_dir, state_path):
+    agents_path = Path(agents_path)
+    # Refuse links before even creating a lock file beside the input.
+    _agents_path_exists(agents_path)
     skill_dir = Path(skill_dir).resolve()
     helper = shell_argument((skill_dir / 'scripts/coding_team_policy.py').as_posix())
     reference = (skill_dir / 'references/control-policy.md').as_posix()
@@ -193,9 +240,8 @@ When the Leader chooses a spec and plan or adopts an existing pair, honor the us
 
 The Leader personally drafts and revises both the spec and plan. Select independent reviewers based on each artifact's needs. Base review decisions on the original user requirements, resolve material findings, and have reviewers reassess the actual revised version. After independent review clears the spec, obtain explicit user approval of the spec before preparing or validating the plan. Apply the same independent review and revision process to the plan against the approved spec and original user requirements. Once the plan clears review, obtain explicit user approval of the plan before coding-team implementation.
 {END}'''.encode('utf-8')
-    agents_path = Path(agents_path)
     with locked(agents_path):
-        original = agents_path.read_bytes() if agents_path.exists() else b''
+        original = agents_path.read_bytes() if _agents_path_exists(agents_path) else b''
         start, end = START.encode(), END.encode()
         if original.count(start) != original.count(end) or original.count(start) > 1:
             raise ValueError('malformed or duplicate coding-team policy block in AGENTS.md')
@@ -207,7 +253,7 @@ The Leader personally drafts and revises both the spec and plan. Select independ
         else:
             updated = original + (b'' if not original else b'\n' if original.endswith(b'\n') else b'\n\n') + block + b'\n'
         if updated != original:
-            atomic_write(agents_path, updated)
+            atomic_write(agents_path, updated, before_replace=_agents_path_exists)
 
 
 def main():

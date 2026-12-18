@@ -2,7 +2,9 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -300,6 +302,37 @@ class LedgerTests(unittest.TestCase):
                 ledger.repair_responsibilities(self.path, payload, revision, 'invalid migration', backup)
             self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(backup.read_text(), 'preserve')
+
+    def test_migration_backup_requests_exclusive_private_binary_creation(self):
+        self.legacy_duplicate()
+        before = b'\r\n' + self.path.read_bytes() + b'\n'
+        self.path.write_bytes(before)
+        backup = self.root / 'backup.json'
+
+        with mock.patch.object(os, 'open', wraps=os.open) as fd_open:
+            ledger.repair_responsibilities(self.path, self.repair_payload(), 0, 'repair', backup)
+
+        calls = [call.args for call in fd_open.call_args_list
+                 if isinstance(call.args[0], (str, bytes, os.PathLike))
+                 and Path(os.fsdecode(call.args[0])) == backup]
+        self.assertEqual(len(calls), 1)
+        _, flags, mode = calls[0]
+        required = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+        self.assertEqual(flags & required, required)
+        self.assertFalse(flags & os.O_TRUNC)
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(backup.read_bytes(), before)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX permission bits')
+    def test_migration_backup_is_private_under_permissive_umask(self):
+        self.legacy_duplicate()
+        backup = self.root / 'backup.json'
+        previous = os.umask(0)
+        try:
+            ledger.repair_responsibilities(self.path, self.repair_payload(), 0, 'repair', backup)
+        finally:
+            os.umask(previous)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
 
     def test_migration_atomic_failure_keeps_original_and_exact_backup(self):
         self.legacy_duplicate()
