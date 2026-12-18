@@ -222,23 +222,10 @@ def _dir_allowed(directory, paths):
     return any(_inside(directory, r) or _inside(r, directory) for r in roots)
 
 
-def _rules_without(original, *, legacy_uninstall=False):
-    """On direct legacy uninstall, also undo separators inserted by the old installer."""
-    found = ct_rules._markers(original)
-    if not found:
-        return original
-    before, after = original[:found[0]], original[found[1]:]
-    if legacy_uninstall and after in (b'', b'\n'):
-        after = b''
-        if before.endswith(b'\n'):
-            before = before[:-1]
-    return before + after
-
-
 def _rules_upgrade_target(path):
     original = _read(path)
     if original is not None:
-        updated = _rules_without(original)
+        updated = ct_rules.without_legacy_block(original)
         if updated != original:
             return _Target(path, updated, original, f'rules/{path.name}')
     return None
@@ -786,7 +773,7 @@ def uninstall(cfg, *, scope, env, home, project_dir=None, dry_run=False, remove_
             rules_path = Path(paths['global_rules_file'])
             _check_links([rules_path], paths)
             old = _read(rules_path)
-            new = _rules_without(old, legacy_uninstall=True) if old is not None else old
+            new = ct_rules.without_legacy_block(old, legacy_uninstall=True) if old is not None else old
             if new != old:
                 rules_removed = True
                 if new == b'' and manifest.get('rules_file_created'):

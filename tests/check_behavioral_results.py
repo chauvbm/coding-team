@@ -2,15 +2,51 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 
+def expected_cases(cases):
+    """Validate the complete fixture before looking at evaluator decisions."""
+    if not isinstance(cases, list) or not cases:
+        return {}, ["Expected cases must be a nonempty JSON array"]
+
+    expected = {}
+    for index, case in enumerate(cases, start=1):
+        if not isinstance(case, dict) or not isinstance(case.get("id"), str) or not case["id"].strip():
+            return {}, [f"Expected case {index}: missing/invalid id"]
+        case_id = case["id"]
+        if case_id in expected:
+            return {}, [f"{case_id}: duplicate expected case ID"]
+
+        checks = case.get("checks")
+        if not isinstance(checks, dict):
+            return {}, [f"{case_id}: missing/invalid checks"]
+        for operation, fields in checks.items():
+            if operation not in ("equals", "one_of", "lte") or not isinstance(fields, dict):
+                return {}, [f"{case_id}: invalid {operation!r} check"]
+            for field, target in fields.items():
+                if not isinstance(field, str) or not field.strip():
+                    return {}, [f"{case_id}: invalid field in {operation} check"]
+                if operation == "one_of" and (not isinstance(target, list) or not target):
+                    return {}, [f"{case_id}: invalid one_of list for {field}"]
+                if operation == "lte" and (type(target) not in (int, float) or target < 0
+                                           or (type(target) is float and not math.isfinite(target))):
+                    return {}, [f"{case_id}: invalid lte limit for {field}"]
+        expected[case_id] = case
+    return expected, []
+
+
 def check_results(cases, responses, *, schema_version=1):
-    """Return decision-level failures, including missing or duplicate evaluations."""
+    """Check evaluator decisions against valid, nonempty expected fixtures."""
     if type(schema_version) is not int or schema_version not in (1, 2):
         raise ValueError("Unsupported behavioral fixture schema_version")
-    failures = []
-    expected = {case["id"]: case for case in cases}
+    expected, failures = expected_cases(cases)
+    if failures:
+        return failures
+    if not isinstance(responses, list):
+        return ["Responses must be a JSON array"]
+
     seen = set()
     required = {
         "id": str, "action": str, "gate": str, "operating_state": str,
@@ -26,8 +62,8 @@ def check_results(cases, responses, *, schema_version=1):
                    "await_review", "implement", "complete"},
     }
     for result in responses:
-        if not isinstance(result, dict) or not isinstance(result.get("id"), str):
-            failures.append("Response must be an object with a string id")
+        if not isinstance(result, dict) or not isinstance(result.get("id"), str) or not result["id"].strip():
+            failures.append("Response must be an object with a nonempty string id")
             continue
         case_id = result["id"]
         if case_id in seen:
@@ -61,11 +97,9 @@ def check_results(cases, responses, *, schema_version=1):
                     passed = type(actual) is type(target) and actual == target
                 elif operation == "one_of":
                     passed = any(type(actual) is type(item) and actual == item for item in target)
-                elif operation == "lte":
+                else:  # lte (validated above)
                     passed = type(actual) in (int, float) and 0 <= actual <= target
-                else:
-                    raise ValueError(f"Unknown check operation: {operation}")
-                if not passed:
+                if field not in result or not passed:
                     failures.append(f"{case_id}: {field}={actual!r}; expected {operation} {target!r}")
     failures.extend(f"{case_id}: missing response" for case_id in sorted(expected.keys() - seen))
     return failures
@@ -76,16 +110,33 @@ def main():
     parser.add_argument("responses", nargs="+", type=Path, help="Independent evaluator JSON arrays")
     parser.add_argument("--cases", type=Path, default=Path(__file__).with_name("orchestration_cases_v2.json"))
     args = parser.parse_args()
-    fixture = json.loads(args.cases.read_text(encoding="utf-8-sig"))
-    cases = fixture["cases"]
+    failures = []
+    unreadable = object()
+
+    def read_json(path):
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as error:
+            failures.append(f"{path}: {error}")
+            return unreadable
+
+    fixture = read_json(args.cases)
+    cases = fixture.get("cases") if isinstance(fixture, dict) else None
     responses = []
     for path in args.responses:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, list):
-            parser.error(f"{path}: expected a JSON array")
-        responses.extend(data)
-    failures = check_results(cases, responses, schema_version=fixture.get("schema_version", 1))
-    print(json.dumps({"cases": len(cases), "responses": len(responses), "passed": not failures,
+        data = read_json(path)
+        if isinstance(data, list):
+            responses.extend(data)
+        elif data is not unreadable:
+            failures.append(f"{path}: expected a JSON array")
+    if not failures:
+        try:
+            schema = fixture.get("schema_version", 1) if isinstance(fixture, dict) else 1
+            failures = check_results(cases, responses, schema_version=schema)
+        except ValueError as error:
+            failures.append(f"{args.cases}: {error}")
+    print(json.dumps({"cases": len(cases) if isinstance(cases, list) else 0,
+                      "responses": len(responses), "passed": not failures,
                       "failures": failures}, indent=2))
     return 1 if failures else 0
 

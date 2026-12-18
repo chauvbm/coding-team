@@ -1,3 +1,4 @@
+import codecs
 import hashlib
 import json
 import os
@@ -110,6 +111,22 @@ class IntegrationInstallTests(unittest.TestCase):
                 self.assertEqual(rules.read_bytes(), prefix + suffix)
                 self.uninstall(platform)
                 self.assertEqual(rules.read_bytes(), prefix + suffix)
+
+    def test_user_upgrade_removes_wide_legacy_block_and_preserves_other_rules(self):
+        for platform in ct_platform.PLATFORMS:
+            with self.subTest(platform=platform):
+                self.fresh_home(platform)
+                rules = self.paths(platform)['global_rules_file']
+                rules.parent.mkdir(parents=True)
+                before = codecs.BOM_UTF16_LE + '# H\u01b0\u1edbng d\u1eabn\r\n'.encode('utf-16-le')
+                block = f'{ct_rules.START}\r\nlegacy\r\n{ct_rules.END}'.encode('utf-16-le')
+                after = '\r\n<!-- personal rules -->\r\n'.encode('utf-16-le')
+                rules.write_bytes(before + block + after)
+                upgraded = self.install(platform)
+                self.assertTrue(upgraded['rules_removed'])
+                self.assertEqual(rules.read_bytes(), before + after)
+                self.assertFalse(self.install(platform)['rules_removed'])
+                self.assertEqual(rules.read_bytes(), before + after)
 
     def test_project_and_user_installs_coexist(self):
         for name in ct_platform.PLATFORMS:
