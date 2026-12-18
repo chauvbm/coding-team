@@ -12,6 +12,8 @@ L0 needs no formal plan. L1 usually needs a checklist and is handled by the Lead
 
 Confirm the required skills and agent tools are available in the current session. Use `orchestrator claim` when Coding Team owns coordination for the task. A standalone chat control ends after reporting or changing the requested setting.
 
+The Leader coordinates work and handles small, quick tasks directly. Delegate substantial investigation, implementation, testing, review and repair to eligible workers unless the user explicitly selects SOLO. Choose a role for each assignment and follow the [executor priorities](cli-workers.md#executor-priorities).
+
 - Use `ct-architect` for uncertain architecture, interfaces or root cause.
 - Use `ct-developer` for a bounded implementation, or feasibility review before substantial work; name a `focus` for a specific expertise.
 - Use `ct-reviewer` for behavioral coverage and independent review of the actual result; use `ct-reviewer-verify` when the review must run checks.
@@ -32,13 +34,13 @@ For durable accounting across handoffs or compaction, see the [optional task led
 
 Use `max_subagents` from [governance defaults](governance-defaults.json) for native dispatch, constrained by actual native capacity, active agents and user limits. Select CLI workers from providers enabled in the current chat and workspace. Start only ready work items with distinct objectives and safe scopes. Record ID, owner, dependencies, file ownership, snapshot, status and acceptance evidence. Gate dependent work on accepted inputs. Keep capacity for independent QA and sequence roles when capacity is smaller.
 
-Leader first integrates completed branches and resolves interface mismatches, then identifies a stable snapshot for `ct-test-engineer` and `ct-reviewer`. A reviewer can examine an already stable independent portion while other portions progress, but their verdict covers only that snapshot/scope. Changes afterward require affected checks again. Finish with independent review and meaningful checks of the integrated delivered state, not just separate branch reports.
+The Leader coordinates branch integration, assigns substantial interface repairs where needed, and identifies the resulting stable snapshot for `ct-test-engineer` and `ct-reviewer`. A reviewer can examine a stable independent portion while other work progresses. The verdict covers that snapshot and scope. Rerun affected checks after subsequent changes. The Leader assesses independent review and test evidence for the integrated result, runs any quick acceptance checks, and handles authorized commits and pushes.
 
 ## Scope and handoff
 
 Inspect uncommitted and untracked files if Git is available. Preserve them in any review snapshot. If there is no Git repository, record the relevant file baseline without assuming a clean state.
 
-Give each writer exclusive ownership of its assigned files. Before Leader takeover, stop or await the original writer, inspect partial output and transfer ownership explicitly. Do not run tests against files that are actively changing.
+Give each writer exclusive ownership of its assigned files. Before reassigning the work, stop or await the original writer, inspect partial output and transfer ownership explicitly. Run tests on a stable snapshot.
 
 Choose isolation by purpose, never by role name, and state the choice and reason in the handoff:
 

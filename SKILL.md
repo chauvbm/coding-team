@@ -5,7 +5,7 @@ description: "Use for complex coding work that needs a Spec, Plan, coordinated d
 
 # Coding Team
 
-Use the smallest amount of coordination that improves the result. Leader owns scope, integration, verification and the final answer. Follow higher-priority instructions, project rules and the user's authorization; this skill adds no permissions.
+Use the smallest amount of coordination that improves the result. On every platform, the Leader coordinates work, integrates results, verifies evidence, owns authorized commits and pushes, and reports the outcome. Handle quick, small tasks directly. Delegate substantial investigation, implementation, testing, review and repairs unless the user selects SOLO. Follow higher-priority instructions, project rules and the user's authorization. This skill adds no permissions.
 
 When complex work needs a formal Spec or Plan, or adopts one, apply [adaptive planning](references/adaptive-planning.md) before drafting or presenting it. Leader personally writes and revises both. For each artifact, require current agreement from at least two distinct independent subagents selected for its actual review questions. Eligible external CLI workers can review. Leader approves each artifact and proceeds when it fits authorized scope and architecture. Ask for user approval for a new scope expansion or major architecture change, or when the user explicitly requires it. Approve the Spec before drafting the Plan and the Plan before implementation. Small, clear work can use direct work or a checklist. Adaptive planning uses flexible reviewer roles. Runtime enforcement is ADVISORY.
 
@@ -53,16 +53,9 @@ Use Coding Team when the host makes the skill available and the task calls for t
 
 ## Roles and delegation
 
-Choose the role and work item first. Prefer an opted-in Agy CLI worker when its tools, model, quota and workspace fit the assignment:
+Choose the role and scope first, then follow the [executor priorities](references/cli-workers.md#executor-priorities). On a supported Leader with Dot enabled, use Dot first for every eligible assignment. Apply the existing Agy and native worker guidance when Dot is off, unsupported, unavailable or ineligible.
 
-- Visual UI design and implementation, including layout, typography and responsive behavior.
-- Bounded routine file work, including codebase exploration, summaries of supplied docs, test drafting and analysis of captured test output.
-
-Consider Agy alongside native workers for demanding work such as architecture analysis, diagnosis from evidence, complex implementation and independent review. Choose by the assignment's quality needs and required tools. Before each Agy turn, inspect current models and quota and select the exact model for the work. Favor an economical model that meets the quality needs of routine work.
-
-The Leader or a native worker runs terminal and browser checks. A native subagent can take the work when Agy is unsuitable or unavailable and the worktree is free. Verify scope and reconcile the result before reusing the worktree. [External CLI workers](references/cli-workers.md)
-
-Consider an enabled [Dot worker](references/cli-workers.md#dot-worker) for one to six bounded, independent assignments, including code changes and reviews. Give each item a role, objective, acceptance criteria, and exact write scope. Name the relevant read files and explicit directories, or use `read_roots: ["."]` for an audit of the entire tracked repository. Multiple independent read-only workers may share this scope. Assign writes that conflict with another item's read scope in a separate batch. Ask for file and line evidence, checks actually run, and any missing inputs that block the work. Dispatch dependent work separately. Check the current chat's setting and runtime eligibility before dispatch, then verify each result and the actual workspace changes before acknowledgment. Dot's file restrictions and coordination rules are ADVISORY. Task names and model metadata supply no approval for a gate.
+Use a [Dot batch](references/cli-workers.md#dot-worker) for one to six bounded, independent assignments. Give each item a role, objective, acceptance criteria, and exact write scope. Name the relevant read files and explicit directories, or use `read_roots: ["."]` for an audit of the entire tracked repository. Multiple independent read-only workers may share this scope. Assign writes that conflict with another item's read scope in a separate batch. Ask for file and line evidence, checks actually run, and any missing inputs that block the work. Dispatch dependent work separately. Check the current chat's setting and runtime eligibility before dispatch, then verify each result and the actual workspace changes before acknowledgment. Dot's file restrictions and coordination rules are ADVISORY. Task names and model metadata supply no approval for a gate.
 
 For a correction within the same assignment scope, [follow up with the existing Dot worker](references/cli-workers.md#follow-up) after acknowledging the previous run and confirming its snapshot. Keep independent review requirements when choosing a reviewer. A follow-up preserves the original worker's context and needs its own verification and acknowledgment.
 
@@ -89,4 +82,4 @@ Keep cumulative counters and findings across workers, retries and compaction; do
 
 ## Verify and finish
 
-Preserve workspace changes. Verify the stable integrated result, including uncommitted and untracked files. Without agents, continue feasible authorized work only where required independent review or gates do not block it. Self-review is never independent QA. Never fabricate participation, consensus, model metadata or results. Report actual checks, outcomes, effective models (or `unverified`) and limits in the user's language. Skill rules are behavioral guidance, not runtime locks.
+Preserve workspace changes. Verify the stable integrated result, including uncommitted and untracked files. If no eligible worker can take a substantial assignment, report the block and continue unaffected work. In user-selected SOLO, continue feasible authorized work where review requirements and gates permit. Self-review is never independent QA. Never fabricate participation, consensus, model metadata or results. Report actual checks, outcomes, effective models (or `unverified`) and limits in the user's language. Skill rules are behavioral guidance, not runtime locks.

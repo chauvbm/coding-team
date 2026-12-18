@@ -2,13 +2,21 @@
 
 On Windows, a Codex Leader can use two managed worker routes, Antigravity CLI (`agy`) and Dot (`dot`). Coding Team runs the installed official CLI using its current sign-in and permissions. The Leader owns the assignment, integration and verification.
 
+## Executor priorities
+
+Choose the role and scope before choosing a worker. When the Leader is the Codex desktop app on Windows and Dot is ON for the current chat and workspace, use [Dot](#dot-worker) first for each eligible delegated assignment. This includes investigation, implementation, review, repair and terminal, browser or desktop UI checks when the internal worker has the required tools and authorization. Keep user-selected modes, exact model pins, role boundaries, independent reviews and gates in force.
+
+For an eligible Codex Leader, check `/coding-team status` to confirm Dot is ON before [inspecting Dot](#inspect-and-dispatch). Inspection confirms executable discovery. Account, room and tool access can still block the run. A definite inability to start or perform the assignment allows fallback once the workspace is free. If delivery or completion is uncertain, keep the reservation and reconcile the original run. Verify and acknowledge any terminal result that requires acknowledgment before reassigning affected work. Independent work can continue on an authorized free scope.
+
+Apply the following guidance when Dot is off, unsupported, unavailable or ineligible. Prefer an opted-in [Agy worker](#agy-worker) for visual UI design and implementation or bounded routine file work when its tools, model, quota and workspace fit. For demanding architecture, diagnosis, implementation or review, compare Agy and native workers by the assignment's quality and tool needs. Use a native worker when an external worker is unavailable or unsuitable and the workspace is free. Report the concrete reason for falling back from enabled Dot. These priorities are ADVISORY.
+
 ## Activate in the Leader chat
 
 1. Open the project in Codex with Coding Team installed. Use the prerequisites for [Agy](#agy-worker) or [Dot](#dot-worker).
-2. Send `/coding-team agy on` or `/coding-team dot on` to give the Leader the option to use that provider. Each setting defaults to OFF for the actual Codex chat and canonical workspace. Use `/coding-team all on` to opt into both in one operation.
+2. Send `/coding-team agy on` or `/coding-team dot on` to enable the provider according to the [executor priorities](#executor-priorities). Each setting defaults to OFF for the actual Codex chat and canonical workspace. Use `/coding-team all on` to opt into both in one operation.
 3. Send `/coding-team agy off` or `/coding-team dot off` to stop new starts for that provider, or `/coding-team all off` to stop both in one operation. Existing turns can finish and be acknowledged. Use `/coding-team status` to inspect settings and `/coding-team help` to list controls.
 
-The Leader runs the installed `command` entry for these controls using the current runtime chat identity. Only a direct user request authorizes an opt-in change. Turning a provider on gives the Leader a choice of executor for future assignments.
+The Leader runs the installed `command` entry for these controls using the current runtime chat identity. Only a direct user request authorizes an opt-in change.
 
 ## Agy worker
 
@@ -18,8 +26,8 @@ The official `agy` CLI must be available and authenticated on the same machine. 
 
 Use the installed `coding_team.py` with the workspace selected as the tool's working directory. The examples use `python` as shorthand for the interpreter needed by your installation.
 
-1. Select the role and scope, then apply the [executor priorities](../SKILL.md#roles-and-delegation). Check the workspace before delegating. Keep a single writer for a workspace occupied by a CLI turn, including work by the Leader and native agents. Use independent authorized worktrees for simultaneous CLI turns. The runner checks Agy opt-in again at launch and reserves the workspace through acknowledgment.
-2. Use `python <skill-dir>/scripts/coding_team.py external inspect agy --platform codex`. Choose a model ID from the returned catalog using the work's difficulty, the available quota groups and the user's preferences. Make a fresh selection each turn. The runtime refuses an ID that disappeared or has exhausted known quota. An unknown quota leaves availability unverified. If usable models are unavailable, check the workspace before transferring the assignment to a native agent.
+1. Select the role and scope, then apply the [executor priorities](#executor-priorities). Check the workspace before delegating. Keep a single writer for a workspace occupied by a CLI turn, including work by the Leader and native agents. Use independent authorized worktrees for simultaneous CLI turns. The runner checks Agy opt-in again at launch and reserves the workspace through acknowledgment.
+2. Use `python <skill-dir>/scripts/coding_team.py external inspect agy --platform codex`. Choose a model ID from the returned catalog using the work's difficulty, the available quota groups and the user's preferences. Favor an economical model that meets the quality needs of routine work. Make a fresh selection each turn. The runtime refuses an ID that disappeared or has exhausted known quota. An unknown quota leaves availability unverified. If usable models are unavailable, check the workspace before transferring the assignment to a native agent.
 3. Use `python <skill-dir>/scripts/coding_team.py external run agy --platform codex` with one UTF-8 JSON object on standard input. Use a unique `run_id` for each turn and preserve the `work_item_id` for related turns. Pass the original user requirements and exact artifact or baseline in the assignment when asking for review. The runner checks the model and quota again, then returns one JSON result.
 
 ```json
@@ -37,7 +45,7 @@ Use the installed `coding_team.py` with the workspace selected as the tool's wor
 
 Give writing roles explicit relative file paths. For `ct-test-engineer`, provide `test_paths` covering the assigned writes. Use `check_outputs` for any approved output of a verification role. Treat runtime results as worker evidence. Check scope, actual changes and tests before accepting the work. Report the effective model only when it is observed from the runtime. Keep a captured result with your normal planning record when you need it across context changes.
 
-Agy turns use file tools for reading and editing. Give the worker the relevant files, documentation or excerpts, and any captured output it needs to reason from. The Leader or a native worker runs required terminal and browser checks. The job holds ownership until the actor checks the actual file changes and the runner confirms process quiescence.
+Agy turns use file tools for reading and editing. Give the worker the relevant files, documentation or excerpts, and any captured output it needs to reason from. Assign substantial checks that require tools Agy lacks through the [executor priorities](#executor-priorities). The Leader can run quick confirmation checks. The job holds ownership until the actor checks the actual file changes and the runner confirms process quiescence.
 
 ### Acknowledge and continue
 

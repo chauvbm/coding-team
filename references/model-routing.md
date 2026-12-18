@@ -1,6 +1,6 @@
 # Model routing
 
-Read before delegation or when STRICT_MODEL applies. The Leader stays on the current chat configuration.
+Read before delegation or when STRICT_MODEL applies. The Leader stays on the current chat configuration. Apply the [executor priorities](cli-workers.md#executor-priorities) among providers that can honor the assignment's required model and effort.
 
 ## Three concepts
 
@@ -33,7 +33,7 @@ Priority, highest first:
 2. A Leader choice for this specific task, with a stated reason.
 3. The role's Preferred Tier.
 
-The Leader may raise or lower the tier by difficulty: lighter for bounded investigation or mechanical work, stronger for hard design, debugging, security, integrity or concurrency risk. Escalation rule: when a `ct-developer` fix fails after one repair round, the next repair attempt uses a higher tier. Raise effort for a concrete unresolved reasoning problem; tool or credential failure alone is not a reason to select a stronger model. Skip delegation when direct work is more efficient.
+Where tier selection is available, the Leader may use a lighter tier for bounded investigation or mechanical work and a stronger tier for hard design, debugging, security, integrity or concurrency risk. For those providers, raise the tier on the next attempt when a `ct-developer` fix fails after one repair round. Base effort increases on concrete unresolved reasoning problems.
 
 Pass model and effort through the platform's structured dispatch fields. Naming a model in a prompt does not select it. Do not edit runtime or global configuration to make a preference work.
 

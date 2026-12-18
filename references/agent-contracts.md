@@ -1,6 +1,6 @@
 # Delegation contracts
 
-Read before spawning. Resolve model and tier with [model routing](model-routing.md). Use the platform's actual native subagent API with the installed role agents; do not invent parameters or substitute user-visible chat creation.
+Read before spawning. Resolve model and tier with [model routing](model-routing.md). Dispatch native workers through the platform's subagent API with the installed role agents. Dispatch [external CLI workers](cli-workers.md) through their managed adapter. Use supported parameters and reserve user-visible chats for user interaction.
 
 ## Roles
 

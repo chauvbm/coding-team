@@ -2,7 +2,7 @@
 
 Repository: [chauvbm/coding-team](https://github.com/chauvbm/coding-team).
 
-A skill for proportionate delegation, coordinated implementation and independent verification on three coding-agent platforms: **Claude Code**, **Codex** and **Antigravity**. The Leader (the main chat agent) picks the smallest useful workflow, dispatches role-scoped native subagents (`ct-architect`, `ct-researcher`, `ct-developer`, `ct-test-engineer`, `ct-reviewer` / `ct-reviewer-verify`, `ct-security`) and owns integration and the final result. Small tasks stay with the Leader; substantial work gets bounded workers within the host's actual capacity and the [governance defaults](references/governance-defaults.json). When Superpowers is installed, coding-team routes each task phase to exactly one orchestrator.
+Coding Team coordinates role-scoped implementation and independent verification on **Claude Code**, **Codex** and **Antigravity**. The Leader (the main chat agent) coordinates the work, authors any required Spec and Plan, integrates and verifies results, handles authorized commits and pushes, and completes small, quick tasks directly. The Leader delegates substantial investigation, implementation, testing, review and repair to eligible workers under the [executor priorities](references/cli-workers.md#executor-priorities) and [governance defaults](references/governance-defaults.json). When Superpowers is installed, coding-team routes each task phase to exactly one orchestrator.
 
 This README is a guide for users, maintainers and reviewers. [SKILL.md](SKILL.md) is the operational entrypoint and its linked references define the workflow; the README adds no authority, approvals or competing rules. Licensed under [MIT](LICENSE).
 
@@ -51,11 +51,11 @@ On Codex the commands also accept the `$coding-team` prefix. The installed metad
 
 #### Antigravity CLI worker
 
-On Windows, open your project in Codex and send `/coding-team agy on` in the Leader chat with the official `agy` CLI installed and authenticated. This opt-in is OFF by default and belongs to that chat and workspace. When useful, the Leader checks the available models and quota, chooses a model, starts a headless turn in the workspace, and reviews the result. A follow-up can resume the exact CLI conversation. Use `/coding-team agy off` to stop new turns and `/coding-team status` to inspect your settings. [CLI worker guide](references/cli-workers.md)
+On Windows, open your project in Codex and send `/coding-team agy on` in the Leader chat with the official `agy` CLI installed and authenticated. This opt-in is OFF by default and belongs to that chat and workspace. When the [executor priorities](references/cli-workers.md#executor-priorities) select Agy, the Leader checks the available models and quota, chooses a model, starts a headless turn in the workspace, and reviews the result. A follow-up can resume the exact CLI conversation. Use `/coding-team agy off` to stop new turns and `/coding-team status` to inspect your settings. [CLI worker guide](references/cli-workers.md)
 
 #### Dot worker
 
-In a Windows Codex Leader chat, send `/coding-team dot on` to enable Dot for that chat and workspace. Dot only coordinates. Its internal workers can carry out batches of up to six independent coding, testing, or review assignments. Coding Team uses the official Codex CLI's `/dot` interface through `uv`. The Leader checks the results against the assigned files and verifies changes before releasing the workspace. A follow-up can send corrections to existing Dot workers within their acknowledged scope and snapshot. Use `/coding-team dot off` to stop new Dot batches. [Dot worker guide](references/cli-workers.md#dot-worker)
+When the Codex desktop app leads on Windows, send `/coding-team dot on` to make Dot the first choice for every eligible delegated assignment in that chat and workspace. Agy and native workers remain available through the [fallback rules](references/cli-workers.md#executor-priorities). Dot coordinates batches of up to six independent coding, testing or review assignments for its internal workers. Coding Team uses the official Codex CLI's `/dot` interface through `uv`. The Leader checks the results against the assigned files and verifies changes before releasing the workspace. A follow-up can send corrections to existing Dot workers within their acknowledged scope and snapshot. Use `/coding-team dot off` to stop new Dot batches. [Dot worker guide](references/cli-workers.md#dot-worker)
 
 ### Antigravity
 
