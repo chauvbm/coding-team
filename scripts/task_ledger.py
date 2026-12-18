@@ -83,13 +83,19 @@ def has_audit_baseline(baseline):
             and all(nonempty(writer) for writer in baseline['writers']))
 
 
-def has_review_context(baseline):
-    if not has_audit_baseline(baseline):
-        return False
+def historical_final_role(baseline):
+    """Translate policy without depending on writer or recovery records."""
     policy = verification_policy(baseline)
-    return (policy == 'independent_final_qa'
-            or (policy == 'self_check' and baseline.get('gated', False) is False
-                and baseline.get('required_reviews', []) == []))
+    if policy == 'independent_final_qa':
+        return 'FinalQA'
+    if (policy == 'self_check' and baseline.get('gated', False) is False
+            and baseline.get('required_reviews', []) == []):
+        return 'SelfCheck'
+    return None
+
+
+def has_review_context(baseline):
+    return has_audit_baseline(baseline) and historical_final_role(baseline) is not None
 
 
 def current(record, baseline):
@@ -577,7 +583,7 @@ def final_duty(record, person):
     return record[person], record['role'], record['scope']
 
 
-def audited_final_transfers(state, authority):
+def audited_final_transfers(state, authority, checkpoints):
     """Prove a bounded handoff followed an outstanding final duty, not a baseline."""
     duties = {r['id']: final_duty(r, 'reviewer') for r in state['reviews']
               if r['role'] in FINAL_ROLES and r['verdict'] == 'REJECTED'}
@@ -597,7 +603,7 @@ def audited_final_transfers(state, authority):
             if audited_review_context(entry) is None:
                 break
             if not current(prior['baseline'], next_baseline):
-                if not any(duties[item_id] == duty for item_id in entry.get('final_dissent_carried', [])):
+                if not any(duties[item_id] == duty for item_id in checkpoints.get(entry['revision'], ())):
                     break  # No demonstrated carry, or the obligation was already resolved.
                 # The outgoing revision must already prove the used attempt and
                 # original deadline; the incoming revision cannot authorize it.
@@ -727,30 +733,49 @@ def outstanding_final_dissent(reviews, pending, authority, is_bound, carried_tra
     return pending
 
 
-def legacy_final_dissent(state, limits, authority, by_baseline):
+def audited_final_history(state):
+    """Resolve an exact tuple's role only if its prior policy records agree."""
+    rejections = {r['id']: r for r in state['reviews']
+                  if r['role'] in FINAL_ROLES and r['verdict'] == 'REJECTED'}
+    roles, checkpoints = {}, {}
+    for entry in state['audit']:
+        if 'final_dissent_carried' in entry:
+            # A checkpoint is derived evidence, not a new source of duties.
+            # Check the rejection's outgoing tuple, not the incoming policy.
+            checkpoints[entry['revision']] = [item_id for item_id in entry['final_dissent_carried']
+                if roles.get(baseline_key(rejections[item_id])) in (None, rejections[item_id]['role'])]
+        baseline = entry.get('baseline')
+        if has_baseline_tuple(baseline):
+            key = baseline_key(baseline)
+            role = historical_final_role(baseline)
+            if roles.setdefault(key, role) != role:
+                roles[key] = None
+    return roles, checkpoints
+
+
+def legacy_final_dissent(state, limits, authority, by_baseline, known_roles, audit, *, unobserved=None):
     # Old rollovers lack live content observations; replay known baselines
     # with the evidence that was recorded, without modifying the legacy log.
     past = {}
     current_key = baseline_key(authority.baseline)
-    known_tuples = {current_key}
     missing_tuple = False
-    for entry in state['audit']:
+    for entry in audit:
         baseline = entry.get('baseline')
         if not has_baseline_tuple(baseline):
             missing_tuple = True
             continue
         key = baseline_key(baseline)
-        known_tuples.add(key)
         context = audited_review_context(entry)
-        if context is not None and key != current_key:
+        if context is not None and key != current_key and known_roles[key] is not None:
             past[key] = (baseline, *context)
     pending = {}
     for key, reviews in by_baseline.items():
         # Only a missing tuple can make a rejection for an unseen tuple plausible.
-        if key == current_key or (key not in known_tuples and not missing_tuple):
+        if key == current_key or (key not in known_roles and not missing_tuple):
             continue
+        role = known_roles.get(key)
         for index, review in reviews:
-            if review['verdict'] != 'REJECTED':
+            if review['verdict'] != 'REJECTED' or role not in (None, review['role']):
                 continue
             recorded = authority.review_events.get(review['id'])
             if key not in past or (recorded is not None and audited_review_context(recorded) is None):
@@ -762,8 +787,36 @@ def legacy_final_dissent(state, limits, authority, by_baseline):
         historical = ReviewAuthority(baseline, state['transfers'], counters, deadlines, limits,
                                      authority.review_events, authority.transfer_events, authority.later_baselines)
         pending = outstanding_final_dissent(by_baseline.get(key, ()), pending, historical,
-                                            lambda review: 'freshness' in review)
+                                            lambda review: key != unobserved and 'freshness' in review)
     return pending
+
+
+def displaced_final_dissent(state, limits, authority, by_baseline, checkpoints, carried_ids):
+    # A legacy checkpoint kept only the latest rejection per duty. A wrong-role
+    # record could have replaced an earlier genuine rejection for the same duty.
+    first, latest = next(iter(checkpoints)), next(reversed(checkpoints))
+    audit = state['audit']
+    dropped = set(audit[first]['final_dissent_carried']).intersection(audit[latest]['final_dissent_carried'])
+    dropped.difference_update(carried_ids)
+    if not dropped:
+        return {}
+    cutoffs = {final_duty(r, 'reviewer'): index for index, r in enumerate(state['reviews']) if r['id'] in dropped}
+    relevant = {}
+    for key, reviews in by_baseline.items():
+        for index, review in reviews:
+            cutoff = cutoffs.get(final_duty(review, 'reviewer'))
+            recorded = authority.review_events.get(review['id'])
+            if cutoff is not None and (recorded is None or recorded['revision'] < first):
+                if index < cutoff or (review['verdict'] == 'APPROVED' and recorded is not None):
+                    relevant.setdefault(key, []).append((index, review))
+    if not relevant:
+        return {}
+    prefix = audit[:first]
+    prior_roles, _ = audited_final_history({**state, 'audit': prefix})
+    outgoing = prefix[-1].get('baseline') if prefix else None
+    # Do not claim to know the outgoing file observation of an old rollover.
+    unobserved = baseline_key(outgoing) if has_baseline_tuple(outgoing) else None
+    return legacy_final_dissent(state, limits, authority, relevant, prior_roles, prefix, unobserved=unobserved)
 
 
 def review_authority(state, limits, *, incoming=None):
@@ -783,17 +836,18 @@ def final_dissent(state, limits, authority, is_fresh):
     for index, review in enumerate(state['reviews']):
         if review['role'] in FINAL_ROLES and authority.applicable_review(review):
             by_baseline.setdefault(baseline_key(review), []).append((index, review))
-    checkpoint = next((event['final_dissent_carried'] for event in reversed(state['audit'])
-                       if 'final_dissent_carried' in event), None)
+    known_roles, checkpoints = audited_final_history(state)
+    checkpoint = next(reversed(checkpoints.values()), None)
     if checkpoint is None:
-        pending = legacy_final_dissent(state, limits, authority, by_baseline)
+        pending = legacy_final_dissent(state, limits, authority, by_baseline, known_roles, state['audit'])
     else:
         carried_ids = set(checkpoint)
-        pending = {(r['reviewer'], r['role'], r['scope']): index for index, r in enumerate(state['reviews'])
-                   if r['id'] in carried_ids}
+        pending = displaced_final_dissent(state, limits, authority, by_baseline, checkpoints, carried_ids)
+        pending.update({final_duty(r, 'reviewer'): index for index, r in enumerate(state['reviews'])
+                        if r['id'] in carried_ids})
     current_reviews = by_baseline.get(baseline_key(authority.baseline), ())
     return outstanding_final_dissent(current_reviews, pending, authority, is_fresh,
-                                     audited_final_transfers(state, authority))
+                                     audited_final_transfers(state, authority, checkpoints))
 
 
 def fresh_binding(review, observed):
@@ -810,9 +864,8 @@ def applicable_issue_reviews(issue, authority, reviews, reopened):
 
 
 def inferred_originator_roles(reviewer, scope, eligible, authority):
-    return {r['role'] for r in eligible if r['reviewer'] == reviewer or
-            (r['reviewer'] == authority.responsible(reviewer, r['role'], scope)
-             and authority.review_terms_apply(r))}
+    return {r['role'] for r in eligible if authority.review_terms_apply(r)
+            and r['reviewer'] in (reviewer, authority.responsible(reviewer, r['role'], scope))}
 
 
 def readiness(state, ledger_path=None):

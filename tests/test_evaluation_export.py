@@ -85,6 +85,7 @@ class ExportTests(unittest.TestCase):
         shutil.copy2(exporter.__file__, script)
         shutil.copy2(runtime_resources.__file__, script.with_name('runtime_resources.py'))
         launcher = textwrap.dedent("""
+            from io import RawIOBase, TextIOWrapper
             import os, runpy, sys
             from pathlib import Path
 
@@ -102,6 +103,17 @@ class ExportTests(unittest.TestCase):
                     def flush(self):
                         pass
                 sys.stderr = RejectingStderr()
+            elif stderr_mode == 'rejecting_raw':
+                class RejectingRawStderr(RawIOBase):
+                    write_attempts = 0
+                    def writable(self):
+                        return True
+                    def write(self, data):
+                        self.write_attempts += 1
+                        raise RuntimeError('injected raw stderr failure')
+                original_stderr = sys.stderr
+                raw_stderr = RejectingRawStderr()
+                sys.stderr = TextIOWrapper(raw_stderr, encoding='utf-8', write_through=True)
 
             def publish(staging, destination):
                 if phase == 'before':
@@ -123,10 +135,16 @@ class ExportTests(unittest.TestCase):
 
             Path.rename, os.rmdir = publish, fail_cleanup
             sys.argv = sys.argv[1:]
-            runpy.run_path(sys.argv[0], run_name='__main__')
+            try:
+                runpy.run_path(sys.argv[0], run_name='__main__')
+            finally:
+                if stderr_mode == 'rejecting_raw':
+                    sys.stderr = original_stderr
+                    assert raw_stderr.write_attempts == 1
         """)
         env = {**os.environ, 'PYTHONUTF8': '0', 'PYTHONIOENCODING': 'cp1252', 'PYTHONUNBUFFERED': ''}
-        cases = [(phase, 'captured') for phase in ('before', 'compete', 'after')]
+        cases = [(phase, mode) for mode in ('captured', 'rejecting_raw')
+                 for phase in ('before', 'compete', 'after')]
         other_modes = ('broken_pipe', 'closed', 'missing', 'rejecting', 'unbuffered')
         cases.extend((phase, mode) for mode in other_modes
                      for phase in ('before', 'after'))

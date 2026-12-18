@@ -162,9 +162,35 @@ def diagnostic_log():
 
 def forward_diagnostics(*logs, console_encoding=None):
     # Disk-backed streams avoid pipe EOF waits if a worker leaves descendants.
-    # Preserve raw diagnostic bytes unless writing to a text-only stream or Windows console.
-    target = getattr(sys.stderr, 'buffer', None)
-    encoding = console_encoding or ('utf-8' if target is None else None)
+    stderr = sys.stderr
+    if stderr is None:
+        return
+    buffer = getattr(stderr, 'buffer', None)
+    # Do not enqueue bytes in real stderr: CPython retries a failed buffered
+    # flush at shutdown and can replace the scorer's exit code with 120.
+    raw = getattr(buffer, 'raw', buffer) if stderr is sys.__stderr__ else None
+    encoding = console_encoding or ('utf-8' if buffer is None else None)
+    target = raw if raw is not None else (stderr if encoding else buffer)
+    encoder = (codecs.getincrementalencoder(stderr.encoding)(errors=stderr.errors)
+               if raw is not None and encoding else None)
+
+    def emit(data):
+        try:
+            if data and encoder is not None:
+                data = encoder.encode(data.replace('\n', '\r\n') if os.name == 'nt' else data)
+            if raw is not None and isinstance(data, bytes):
+                data = memoryview(data)
+            while data:
+                written = target.write(data)
+                if written is None and target is stderr:
+                    return True  # A text adapter may report errors without returning a count.
+                if not written:
+                    return False
+                data = data[written:]
+            return True
+        except (OSError, ValueError):  # Closed or unwritable diagnostic sink.
+            return False
+
     for log in logs:
         remaining = os.fstat(log.fileno()).st_size
         log.seek(0)
@@ -173,14 +199,16 @@ def forward_diagnostics(*logs, console_encoding=None):
             chunk = log.read(min(remaining, 64 * 1024))
             if not chunk:
                 break
-            if decoder is None:
-                target.write(chunk)
-            else:
-                sys.stderr.write(decoder.decode(chunk))
+            if not emit(decoder.decode(chunk) if decoder else chunk):
+                return
             remaining -= len(chunk)
-        if decoder is not None:
-            sys.stderr.write(decoder.decode(b'', final=True))
-    sys.stderr.flush()
+        if decoder is not None and not emit(decoder.decode(b'', final=True)):
+            return
+    if raw is None:
+        try:
+            stderr.flush()
+        except (OSError, ValueError):
+            pass
 
 
 def worker(args, mode):
@@ -203,7 +231,11 @@ def run_worker(args, mode):
             if args.acceptance is not None:
                 command += ['--acceptance', str(args.acceptance.resolve())]
             # Redirecting a Windows console stream to a file changes Python's default encoding.
-            console_encoding = sys.stderr.encoding if os.name == 'nt' and sys.stderr.isatty() else None
+            stderr_stream = sys.stderr
+            console_encoding = (getattr(stderr_stream, 'encoding', None)
+                                if os.name == 'nt' and stderr_stream is not None
+                                and not getattr(stderr_stream, 'closed', False)
+                                and stderr_stream.isatty() else None)
             env = dict(os.environ, PYTHONIOENCODING=console_encoding) if console_encoding else None
             try:
                 run = subprocess.run(command, stdout=stdout, stderr=stderr, env=env, timeout=60)

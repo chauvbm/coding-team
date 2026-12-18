@@ -24,7 +24,7 @@ def replay(workspace):
 
 
 class CrossModuleBenchmarkTests(unittest.TestCase):
-    def run_standalone(self, benchmark, fixture, *, simulate=None):
+    def run_standalone(self, benchmark, fixture, *, simulate=None, close_stderr=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             runner = root / 'score.py'
@@ -49,13 +49,36 @@ class CrossModuleBenchmarkTests(unittest.TestCase):
                     sys.argv = sys.argv[3:]
                     real_run = subprocess.run
                     held_writers = []
+                    minimal_stderr = scenario in ('text_stderr', 'text_tty_stderr')
+                    original_stderr = sys.stderr
+
+                    if minimal_stderr:
+                        class TextSink:
+                            def isatty(self):
+                                return scenario == 'text_tty_stderr'
+
+                            def write(self, data):
+                                original_stderr.write(data)
+
+                            def flush(self):
+                                original_stderr.write('fixture sink flushed\\n')
+                                original_stderr.flush()
+
+                        sys.stderr = TextSink()
 
                     def run(command, **kwargs):
+                        if minimal_stderr:
+                            return real_run(command, **kwargs)
                         if scenario == 'timeout':
                             expected = {'coding-pilot': 60, 'repository-maintenance': 120,
                                         'external-sources': 45, 'cross-module': 45}
                             assert kwargs['timeout'] == expected[benchmark]
                             return real_run(command, **{**kwargs, 'timeout': 2})
+                        if scenario == 'short_stderr_writes':
+                            raw = getattr(sys.stderr.buffer, 'raw', sys.stderr.buffer)
+                            raw_write = raw.write
+                            raw.write = lambda data: raw_write(data[:3])
+                            return real_run(command, **kwargs)
                         if scenario == 'spawn':
                             raise OSError('injected worker launch failure')
                         if scenario == 'writer_offset':
@@ -85,6 +108,7 @@ class CrossModuleBenchmarkTests(unittest.TestCase):
                     try:
                         runpy.run_path(sys.argv[0], run_name='__main__')
                     finally:
+                        sys.stderr = original_stderr
                         try:
                             for fd in held_writers:
                                 assert os.lseek(fd, 0, os.SEEK_CUR) == 3, 'writer offset changed'
@@ -94,7 +118,16 @@ class CrossModuleBenchmarkTests(unittest.TestCase):
                     """)
                 command += ['-c', bootstrap, simulate, benchmark]
             env = dict(os.environ, PYTHONUTF8='0', PYTHONIOENCODING='utf-8')
-            return subprocess.run(command + args, capture_output=True, env=env, timeout=7)
+            if not close_stderr:
+                return subprocess.run(command + args, capture_output=True, env=env, timeout=7)
+            reader, writer = os.pipe()
+            try:
+                # No read handle is open when the CLI forwards to its ordinary stderr.
+                os.close(reader)
+                return subprocess.run(command + args, stdout=subprocess.PIPE, stderr=writer,
+                                      env=env, timeout=7)
+            finally:
+                os.close(writer)
 
     def test_noisy_acceptance_preserves_cli_json(self):
         published = ast.parse((RECORD / 'acceptance.py').read_text(encoding='utf-8'))
@@ -142,6 +175,109 @@ class CrossModuleBenchmarkTests(unittest.TestCase):
                     self.assertEqual(diagnostic.splitlines()[-2:],
                                      [f'cross native {stream}: \u1ec7', f'cross child {stream}: \u1ec7'])
                 self.assertEqual(run.stderr, b'')
+
+    def test_diagnostic_short_writes_preserve_raw_bytes(self):
+        fixture = """\
+            import os
+            os.write(1, b'stdout: \\xff')
+            os.write(2, b'stderr: \\xe1\\xbb\\x87')
+            """
+        for benchmark in ('coding-pilot', 'external-sources', 'repository-maintenance'):
+            with self.subTest(benchmark=benchmark):
+                run = self.run_standalone(benchmark, fixture, simulate='short_stderr_writes')
+                self.assertIs(json.loads(run.stdout)['accepted'], False)
+                self.assertEqual(run.returncode, 1)
+                self.assertEqual(run.stderr, b'stdout: \xffstderr: \xe1\xbb\x87')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows stderr selection regression')
+    def test_minimal_text_stderr_receives_both_logs_and_flush(self):
+        fixture = """\
+            import os, unittest
+
+            os.write(1, 'fixture stdout: \u1ec7\\n'.encode())
+            os.write(2, 'fixture stderr: \u1ec7\\n'.encode())
+
+            class Task1(unittest.TestCase):
+                def test_refusal(self):
+                    self.fail('fixture refusal')
+            """
+        for benchmark in ('coding-pilot', 'external-sources', 'repository-maintenance'):
+            for simulate in ('text_stderr', 'text_tty_stderr'):
+                with self.subTest(benchmark=benchmark, simulate=simulate):
+                    run = self.run_standalone(benchmark, fixture, simulate=simulate)
+                    payload = json.loads(run.stdout)
+                    self.assertEqual(run.returncode, 1, payload)
+                    self.assertEqual(payload['tests_run'], 1)
+                    self.assertIn('fixture refusal', payload['failures'][0]['detail'])
+                    self.assertEqual(run.stderr.decode('utf-8').splitlines(),
+                                     ['fixture stdout: \u1ec7', 'fixture stderr: \u1ec7', 'fixture sink flushed'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows closed stderr pipe regression')
+    def test_closed_stderr_preserves_worker_refusal_and_timeout(self):
+        fixture = """\
+            import os, time, unittest
+
+            os.write(2, b'optional worker diagnostic\\n')
+            {pause}
+
+            class Task1(unittest.TestCase):
+                def test_pass(self):
+                    pass
+
+                def test_refusal(self):
+                    self.fail('fixture refusal: \u1ec7')
+            """
+        for benchmark in ('coding-pilot', 'external-sources', 'repository-maintenance'):
+            for simulate in (None, 'timeout'):
+                with self.subTest(benchmark=benchmark, simulate=simulate):
+                    source = fixture.format(pause='time.sleep(9)' if simulate else '')
+                    run = self.run_standalone(benchmark, source, simulate=simulate, close_stderr=True)
+                    payload = json.loads(run.stdout)
+                    self.assertIs(payload['accepted'], False)
+                    if simulate == 'timeout':
+                        self.assertEqual(run.returncode, 2, payload)
+                        self.assertRegex(payload['execution_error'], 'timed out|exceeded')
+                    else:
+                        self.assertEqual(run.returncode, 1, payload)
+                        self.assertEqual(payload['tests_run'], 2)
+                        self.assertNotIn('execution_error', payload)
+                        self.assertIn('fixture refusal: \u1ec7', payload['failures'][0]['detail'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows closed stderr pipe regression')
+    def test_closed_stderr_preserves_published_acceptance(self):
+        cases = (('coding-pilot', 'acceptance/test_contract.py', 36),
+                 ('external-sources', 'acceptance.py', 18),
+                 ('repository-maintenance', 'acceptance.py', 15))
+        diagnostic = b"\nimport os\nos.write(2, b'published acceptance diagnostic\\n')\n"
+        for benchmark, fixture, count in cases:
+            with self.subTest(benchmark=benchmark), tempfile.TemporaryDirectory() as temporary:
+                source = RECORD.parent / benchmark
+                root = Path(temporary)
+                runner = root / 'score.py'
+                runner.write_bytes((source / 'score.py').read_bytes())
+                acceptance = root / fixture
+                acceptance.parent.mkdir(parents=True, exist_ok=True)
+                acceptance.write_bytes((source / fixture).read_bytes() + diagnostic)
+                if benchmark == 'repository-maintenance':
+                    live = Path('acceptance-live.py')
+                    (root / live).write_bytes((source / live).read_bytes())
+                args = [sys.executable, '-B', str(runner), '--workspace', str(source / 'results/full_team')]
+                reader, writer = os.pipe()
+                try:
+                    os.close(reader)
+                    run = subprocess.run(args, stdout=subprocess.PIPE, stderr=writer,
+                                         env=dict(os.environ, PYTHONIOENCODING='utf-8'), timeout=60)
+                finally:
+                    os.close(writer)
+                payload = json.loads(run.stdout)
+                self.assertEqual(run.returncode, 0, payload)
+                self.assertNotIn('execution_error', payload)
+                self.assertEqual(payload['tests_run'], count)
+                if benchmark == 'repository-maintenance':
+                    self.assertTrue(payload['passed_available_checks'])
+                    self.assertEqual(payload['accepted'], payload['skipped'] == 0)
+                else:
+                    self.assertTrue(payload['accepted'])
 
     def test_worker_transport_errors_never_accept(self):
         for benchmark in ('coding-pilot', 'repository-maintenance', 'external-sources', 'cross-module'):

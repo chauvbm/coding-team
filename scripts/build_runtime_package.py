@@ -66,25 +66,22 @@ def source_revision(root):
 
 
 def _warn_cleanup(path, error):
-    stderr = sys.stderr
-    if stderr is None:
-        return
-    message = f'warning: could not remove staging path {path}: {error}'
-    if isinstance(stderr, TextIOWrapper):
-        try:
+    try:
+        stderr = sys.stderr
+        if stderr is None:
+            return
+        message = f'warning: could not remove staging path {path}: {error}'
+        if isinstance(stderr, TextIOWrapper):
             buffer = stderr.buffer
             raw = getattr(buffer, 'raw', buffer)
             if isinstance(raw, RawIOBase):
                 # Leave no pending bytes for interpreter shutdown to retry on a broken pipe.
                 raw.write((message + os.linesep).encode('utf-8', 'backslashreplace'))
-        except (OSError, ValueError):
-            pass
-    else:
-        try:
+        else:
             stderr.write(message + '\n')
-        except Exception:
-            # A caller-provided diagnostic stream must not decide the result.
-            pass
+    except Exception:
+        # Diagnostic failures must not change the publication outcome.
+        pass
 
 
 def build_package(source_root=ROOT, output=None):
