@@ -2,6 +2,7 @@
 
 _CODEX_ONLY = frozenset({
     'references/dot-batch-prompt.md',
+    'references/dot-followup-prompt.md',
     'scripts/ct_dot_batch.py',
     'scripts/ct_dot_review.py',
     'scripts/ct_dot_worker.py',

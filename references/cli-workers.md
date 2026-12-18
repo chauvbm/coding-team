@@ -116,9 +116,9 @@ To audit the entire repository, give each independent worker a separate question
 }
 ```
 
-Give each file one writer and dispatch dependent work separately. Items can share read scope. An item's write or output path conflicts with another item's read root even when the path does not exist yet. With a full-repository reader, any other item's assigned write or output conflicts. That reader's own explicitly assigned writes remain subject to its role's exact path limits. Leave Git changes unstaged before dispatch. Assign writes in a Git workspace with no pre-existing tracked or untracked edits. If the Codex CLI asks whether it can trust the workspace, the run stops before submitting to Dot. The file allowlists and role instructions are ADVISORY for Dot's connected-computer tools. While the batch holds the workspace, keep the Leader and other workers from writing to it. Coding Team reserves the workspace and serializes Dot batches in the current Codex profile until acknowledgment. Coordinate other Codex profiles or manual use of the same Dot room separately.
+Give each file one writer and dispatch dependent work separately. Items can share read scope. An item's write or output path conflicts with another item's read root even when the path does not exist yet. With a full-repository reader, any other item's assigned write or output conflicts. That reader's own explicitly assigned writes remain subject to its role's exact path limits. Leave Git changes unstaged before dispatch. Assign fresh writing runs in a Git workspace with no pre-existing tracked or untracked edits. If the Codex CLI asks whether it can trust the workspace, the run stops before submitting to Dot. The file allowlists and role instructions are ADVISORY for Dot's connected-computer tools. While the batch holds the workspace, keep the Leader and other workers from writing to it. Coding Team reserves the workspace and serializes Dot batches in the current Codex profile until acknowledgment. Coordinate other Codex profiles or manual use of the same Dot room separately.
 
-The [Dot prompt](dot-batch-prompt.md) starts a fresh turn and instructs Dot to perform coordination only. Dot forwards each item to a fresh internal worker using model `gpt-6.2-sol` and reasoning effort `ultra`. Workers neither delegate nor post to the room. Dot starts workers in parallel when slots are available and queues other items for later waves. A later wave follows the same result rules. Dot retries a launch rejected for lack of slots only after the tool confirms that it did not start. If the tool may have accepted a launch, Dot tracks the existing attempt.
+For a fresh run without `resume_run_id`, the [Dot prompt](dot-batch-prompt.md) starts a fresh turn and instructs Dot to perform coordination only. Dot forwards each item to a fresh internal worker using model `gpt-6.2-sol` and reasoning effort `ultra`. Workers neither delegate nor post to the room. Dot starts workers in parallel when slots are available and queues other items for later waves. A later wave follows the same result rules. Dot retries a launch rejected for lack of slots only after the tool confirms that it did not start. If the tool may have accepted a launch, Dot tracks the existing attempt.
 
 ### Verify, reconcile and acknowledge
 
@@ -128,7 +128,7 @@ The full per-file fingerprint is retained in local state and the returned JSON b
 
 Every item includes `task_name` and `sub_agent`, which may be `null`. `task_name` is the exact nonblank name from the matched dispatch receipt. `sub_agent` records `model`, `reasoning_effort`, and `source`. Source `dot_report` represents both effective values reported by Dot's internal tool for the matched run. When either is unavailable, source `dot_dispatch_request` represents the pair actually submitted in the accepted launch. The effective settings remain unverified in that case. `execution_evidence` summarizes the task names Dot reported. The terminal has no independent trace that establishes worker identity or effective model settings. This metadata supplies no approval for a gate.
 
-If delivery or completion is uncertain, reconcile the original run through a read-only lookup of its existing response. Supply the original `run_id` and `items` in a UTF-8 JSON object on standard input. The normalized declaration must match the original digest. Reconciliation uses the read scope frozen at reservation and performs no new discovery. You may set `timeout_seconds` for the lookup. Reconciliation still works when Dot is OFF and sends no new batch.
+If delivery or completion is uncertain, reconcile the original run through a read-only lookup of its existing response. Supply the original `run_id`, `items`, and `resume_run_id` when present in a UTF-8 JSON object on standard input. The normalized declaration must match the original digest. Reconciliation uses the read scope frozen at reservation and performs no new discovery. You may set `timeout_seconds` for the lookup. Reconciliation still works when Dot is OFF and sends no new batch.
 
 ```powershell
 uv run --script '<skill-dir>/scripts/coding_team.py' external reconcile dot --platform codex
@@ -146,3 +146,31 @@ python -B '<skill-dir>/scripts/coding_team.py' external ack dot --platform codex
   "evidence": "Compared the workspace to the recorded baseline. Only src/units.py changed, the diff matches the assignment, and the unit tests passed."
 }
 ```
+
+### Follow-up
+
+To ask an existing worker for a correction, use `external run dot` with a new unique `run_id` and top-level `resume_run_id` identifying the acknowledged previous batch. Select one or more independent items from that batch. Keep the same `item_id`, role variant, and exact `read_paths`, `read_roots`, `write_paths`, `test_paths`, and `check_outputs` declarations for each selected item. The new `prompt` describes the correction or clarification. It may use the context retained by the original internal worker.
+
+```json
+{
+  "run_id": "config-work-2",
+  "resume_run_id": "config-work-1",
+  "items": [
+    {
+      "item_id": "normalize-units",
+      "variant": "ct-developer",
+      "prompt": "Adjust the previous change to handle whitespace-only units too. Report the updated behavior and the checks you performed.",
+      "read_paths": ["src/units.py"],
+      "write_paths": ["src/units.py"]
+    }
+  ]
+}
+```
+
+The controller automatically selects a separate English follow-up prompt. Dot uses `collaboration.followup_task` with each stored exact `task_name`, giving the original worker access to the context it retains. The worker reports any necessary earlier detail that is no longer available so the Leader can provide it explicitly. Dot must report unavailable or uncertain continuation as an error and must not create a replacement worker. Prompt and receipt metadata remain advisory evidence of worker identity.
+
+Continue the chain with the same Dot account and room that launched the original worker. A different account has its own workers. If you switch accounts, start a fresh run there.
+
+The controller checks the acknowledged parent snapshot against the current Git-visible status and file hashes, along with the declared scope. Previously acknowledged unstaged changes can remain in the workspace for the correction, so staging or committing them is unnecessary. A changed snapshot or scope is rejected. Each submitted continuation consumes its predecessor item. Use the new acknowledged run as the next predecessor. A definite pre-submit failure allows a new run ID with the same predecessor. Disjoint items from an earlier batch remain eligible while that batch's acknowledged snapshot is still current. Correct several independent items together if their writes will change the shared snapshot. Unselected sibling files remain protected in a continued chain. Runs from before follow-up support without saved worker identities, and reported task names associated with different initial batches in the same profile, cannot be resumed. Coding Team retains technical metadata in its local state, with no stored worker prompts or results.
+
+Verify and acknowledge the follow-up as a separate run. If delivery is uncertain, reconcile that run with its original input, including `resume_run_id`. Preserve the workspace reservation while its outcome is unknown.

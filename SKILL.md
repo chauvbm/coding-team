@@ -64,6 +64,8 @@ The Leader or a native worker runs terminal and browser checks. A native subagen
 
 Consider an enabled [Dot worker](references/cli-workers.md#dot-worker) for one to six bounded, independent assignments, including code changes and reviews. Give each item a role, objective, acceptance criteria, and exact write scope. Name the relevant read files and explicit directories, or use `read_roots: ["."]` for an audit of the entire tracked repository. Multiple independent read-only workers may share this scope. Assign writes that conflict with another item's read scope in a separate batch. Ask for file and line evidence, checks actually run, and any missing inputs that block the work. Dispatch dependent work separately. Check the current chat's setting and runtime eligibility before dispatch, then verify each result and the actual workspace changes before acknowledgment. Dot's file restrictions and coordination rules are ADVISORY. Task names and model metadata supply no approval for a gate.
 
+For a correction within the same assignment scope, [follow up with the existing Dot worker](references/cli-workers.md#follow-up) after acknowledging the previous run and confirming its snapshot. Keep independent review requirements when choosing a reviewer. A follow-up preserves the original worker's context and needs its own verification and acknowledgment.
+
 | Role | Purpose | Ledger role |
 | --- | --- | --- |
 | `ct-architect` | Read-only design, interfaces, file-ownership matrix | Architect |

@@ -14,7 +14,7 @@ import ct_cli_workers as workers
 import ct_storage
 from ct_cli_worker_state import StateError
 from ct_dot_batch import (BatchError, REASONING_EFFORT, WORKER_MODEL, parse_batch_reply, render_batch_prompt,
-                          summarize_batch_execution)
+                          parse_followup_reply, render_followup_prompt, summarize_batch_execution)
 from ct_dot_review import ReviewError, dispatch
 
 
@@ -47,9 +47,12 @@ def find_executable(workspace, env, home):
 
 def _assignment(payload, workspace, source_root):
     if (not isinstance(payload, dict) or not {'run_id', 'items'} <= payload.keys()
-            or payload.keys() - {'run_id', 'items', 'timeout_seconds'}
+            or payload.keys() - {'run_id', 'items', 'timeout_seconds', 'resume_run_id'}
             or not workers._identifier(payload['run_id'])
             or not isinstance(payload['items'], list) or not 1 <= len(payload['items']) <= 6):
+        raise workers.CliWorkerError('INVALID_PAYLOAD')
+    resume_run_id = payload.get('resume_run_id')
+    if 'resume_run_id' in payload and (not workers._identifier(resume_run_id) or resume_run_id == payload['run_id']):
         raise workers.CliWorkerError('INVALID_PAYLOAD')
     timeout = payload.get('timeout_seconds', 600)
     if type(timeout) is not int or not 1 <= timeout <= 600:
@@ -58,7 +61,7 @@ def _assignment(payload, workspace, source_root):
     used_ids, prior_access, prior_writes, prior_roots = set(), set(), set(), set()
     read_roots = set()
     scope = {key: set() for key in _PATH_FIELDS}
-    items, canonical = [], []
+    items, canonical, contracts = [], [], {}
     for item in payload['items']:
         if (not isinstance(item, dict) or not _REQUIRED_FIELDS <= item.keys()
                 or item.keys() - _ITEM_FIELDS or not workers._identifier(item['item_id'])
@@ -88,18 +91,22 @@ def _assignment(payload, workspace, source_root):
         if roots:
             paths['read_roots'] = roots
         contract = {'workspace': workspace.as_posix(), 'variant': assignment['variant'], **paths}
+        contracts[item_id] = {'variant': assignment['variant'],
+                              **{key: sorted(assignment[key]) for key in _PATH_FIELDS},
+                              'read_roots': sorted(roots)}
         canonical.append({'item_id': item_id, 'variant': assignment['variant'], 'prompt': assignment['prompt'], **paths})
         task = ('Work from the absolute workspace in Scope. Follow the role capabilities and use only the declared '
                 'read and write scope.\nCapabilities: '
                 + ', '.join(caps) + '\nScope: ' + json.dumps(contract, ensure_ascii=False)
                 + '\nTask:\n' + assignment['prompt'])
         items.append({'item_id': item_id, 'prompt': task})
-    payload_hash = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode('ascii')).hexdigest()
+    bound = canonical if resume_run_id is None else {'resume_run_id': resume_run_id, 'items': canonical}
+    payload_hash = hashlib.sha256(json.dumps(bound, sort_keys=True).encode('ascii')).hexdigest()
     for key in _PATH_FIELDS:
         if key != 'read_paths':
             workers._paths(sorted(scope[key]))
     return ({'batch_id': payload['run_id'], 'items': items},
-            {key: sorted(paths) for key, paths in scope.items()}, sorted(read_roots), payload_hash, timeout)
+            {key: sorted(paths) for key, paths in scope.items()}, sorted(read_roots), payload_hash, timeout, contracts)
 
 
 def _writes_in_roots(writes, roots):
@@ -194,6 +201,11 @@ def _unassigned_changes(workspace, entries, allowed):
     return changes
 
 
+def _filter_changes(changes, allowed):
+    return {entry: digest for entry, digest in changes.items()
+            if not (entry[:3] in (' M ', ' D ', '?? ', '!! ') and entry[3:] in allowed)}
+
+
 def _reserved_metadata(row):
     metadata = row['metadata']
     if not isinstance(metadata, dict) or type(metadata.get('submitted')) is not bool:
@@ -208,6 +220,58 @@ def _owned_run(store, connection, run_id, owner):
     if tuple(row[key] for key in ('platform', 'chat', 'workspace', 'provider')) != owner:
         raise workers.CliWorkerError('RUN_OWNER_MISMATCH')
     return row
+
+
+def _resume_context(store, connection, owner, predecessor, contracts):
+    parent = _owned_run(store, connection, predecessor, owner)
+    if parent['state'] != 'ACKNOWLEDGED' or not parent['stopped']:
+        raise workers.CliWorkerError('DOT_RESUME_NOT_ACKNOWLEDGED')
+    metadata = _reserved_metadata(parent)
+    previous_contracts, previous_items, ack = (metadata.get('item_contracts'), metadata.get('dot_items'), metadata.get('ack'))
+    if (not metadata['submitted'] or not isinstance(previous_contracts, dict) or not isinstance(previous_items, dict)
+            or not isinstance(ack, dict) or not isinstance(ack.get('git_changes'), dict)):
+        raise workers.CliWorkerError('DOT_RESUME_UNAVAILABLE')
+    continuations = {}
+    for item_id, contract in contracts.items():
+        if previous_contracts.get(item_id) != contract:
+            raise workers.CliWorkerError('DOT_RESUME_SCOPE_MISMATCH')
+        item = previous_items.get(item_id)
+        if (not isinstance(item, dict) or not isinstance(item.get('task_name'), str) or not item['task_name'].strip()
+                or not workers._identifier(item.get('root_batch_id'))
+                or type(item.get('round')) is not int or item['round'] < 1):
+            raise workers.CliWorkerError('DOT_RESUME_UNAVAILABLE')
+        if store.dot_name_conflict(connection, item['task_name'], item['root_batch_id']):
+            raise workers.CliWorkerError('DOT_RESUME_UNAVAILABLE')
+        continuations[item_id] = {'root_batch_id': item['root_batch_id'], 'previous_batch_id': predecessor,
+                                  'round': item['round'] + 1, 'task_name': item['task_name']}
+    if store.dot_resume_used(connection, owner, predecessor, set(contracts)):
+        raise workers.CliWorkerError('DOT_RESUME_ITEM_USED')
+    # Carry the original batch's entire protected scope through a selected-item chain.
+    inherited = metadata.get('guard', metadata)
+    if not isinstance(inherited, dict):
+        raise StateError('STATE_UNAVAILABLE')
+    guard = {'scope': inherited.get('scope'), 'baseline': ack.get('guard_observed', ack.get('observed'))}
+    for key in ('read_roots', 'declared_reads'):
+        if key in inherited:
+            guard[key] = inherited[key]
+    workers._ack_metadata(json.dumps(guard), read_limit=None)
+    return continuations, guard, ack['git_changes']
+
+
+def _guard_observed(workspace, guard):
+    _check_discovery(workspace, guard, guard['scope'], require_directories=False)
+    return workers._fingerprints(workspace, guard['scope'])
+
+
+def _check_resume_snapshot(workspace, guard, expected_changes):
+    try:
+        observed = _guard_observed(workspace, guard)
+        entries = _git_status(workspace) if (workspace / '.git').exists() or observed['head'] is not None else []
+        if (observed != guard['baseline'] or any(entry[0] not in ' ?!' for entry in entries)
+                or _unassigned_changes(workspace, entries, ()) != expected_changes):
+            raise workers.CliWorkerError('DOT_RESUME_SNAPSHOT_CHANGED')
+    except (workers.CliWorkerError, OSError, ct_storage.LinkedPathError):
+        raise workers.CliWorkerError('DOT_RESUME_SNAPSHOT_CHANGED') from None
 
 
 @contextmanager
@@ -234,26 +298,45 @@ def _authorize_send(store, lock_base, owner, run_id, epoch, workspace):
                 raise workers.CliWorkerError('WORKER_ACTIVATION_CHANGED')
             row = _owned_run(store, connection, run_id, owner)
             metadata = _reserved_metadata(row)
-            if metadata.get('read_roots'):
+            if metadata.get('resume_run_id'):
+                if store.dot_resume_used(connection, owner, metadata['resume_run_id'],
+                                          set(metadata['item_contracts']), except_run=run_id):
+                    raise workers.CliWorkerError('DOT_RESUME_ITEM_USED')
+                _check_resume_snapshot(workspace, metadata['guard'], metadata['all_changes'])
+                if workers._fingerprints(workspace, metadata['scope']) != metadata['baseline']:
+                    raise workers.CliWorkerError('DOT_RESUME_SNAPSHOT_CHANGED')
+            elif metadata.get('read_roots'):
                 scope = metadata['scope']
                 _check_discovery(workspace, metadata, scope)
                 if (workers._fingerprints(workspace, scope) != metadata['baseline']
-                        or _unassigned_changes(workspace, _git_status(workspace), ()) != metadata['unassigned_changes']):
+                        or _unassigned_changes(workspace, _git_status(workspace), ()) != metadata.get('all_changes', metadata['unassigned_changes'])):
                     raise workers.CliWorkerError('DOT_READ_SCOPE_CHANGED')
             store.mark_dot_submitting(connection, run_id)
         yield
 
 
-def _finish(store, run_id, *, confirmed, reason):
+def _finish(store, run_id, *, confirmed, reason, result=None):
     with store.transaction() as connection:
         metadata = _reserved_metadata(store.run(connection, run_id))
         submitted = metadata['submitted']
+        dot_items, names = None, None
+        if result is not None:
+            names = [item['task_name'] for item in result['items'] if item['task_name'] is not None]
+            lineage = metadata.get('continuations', {})
+            dot_items = {}
+            for item in result['items']:
+                name, item_id = item['task_name'], item['item_id']
+                if item['status'] == 'ok' and name and names.count(name) == 1:
+                    prior = lineage.get(item_id, {})
+                    dot_items[item_id] = {'task_name': name, 'root_batch_id': prior.get('root_batch_id', run_id),
+                                          'round': prior.get('round', 1)}
         store.finish(connection, run_id, stopped=confirmed or not submitted,
-                     reason=reason, not_started=not submitted)
+                     reason=reason, not_started=not submitted, dot_items=dot_items, dot_names=names)
     return submitted
 
 
-def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_roots, digest, request_id):
+def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_roots, digest, request_id,
+             contracts, resume_run_id):
     reserved = False
     try:
         with ct_storage.locked(lock_base):
@@ -262,20 +345,33 @@ def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_ro
                     raise workers.CliWorkerError('WORKER_ACTIVATION_CHANGED')
                 if store.provider_busy(connection, 'dot'):
                     raise workers.CliWorkerError('DOT_ROOM_BUSY')
+                if resume_run_id:
+                    continuations, guard, prior_changes = _resume_context(store, connection, owner, resume_run_id, contracts)
+                    _check_resume_snapshot(workspace, guard, prior_changes)
                 declared_reads = scope['read_paths']
-                scope = {**scope, 'read_paths': _expand_read_scope(workspace, read_roots, declared_reads)}
+                scope = {**scope, 'read_paths': _expand_read_scope(workspace, read_roots, declared_reads,
+                                                                 require_directories=resume_run_id is None)}
                 baseline = workers._fingerprints(workspace, scope)
-                entries = _git_status(workspace) if baseline['head'] is not None or read_roots else []
+                entries = _git_status(workspace) if (workspace / '.git').exists() or baseline['head'] is not None else []
                 if any(entry[0] not in ' ?!' for entry in entries):
                     raise workers.CliWorkerError('DOT_REQUIRES_UNSTAGED_WORKSPACE')
-                if (scope['write_paths'] or scope['check_outputs']) and (
+                if not resume_run_id and (scope['write_paths'] or scope['check_outputs']) and (
                         baseline['head'] is None or any(not entry.startswith('!! ') for entry in entries)):
                     raise workers.CliWorkerError('DOT_WRITES_REQUIRE_CLEAN_GIT')
+                changes = _unassigned_changes(workspace, entries, ())
+                if resume_run_id:
+                    expected = guard['baseline']
+                    if (changes != prior_changes or baseline['head'] != expected['head']
+                            or any(expected['inputs'].get(path) != value for path, value in baseline['inputs'].items())):
+                        raise workers.CliWorkerError('DOT_RESUME_SNAPSHOT_CHANGED')
+                allowed = set(scope['write_paths'] + scope['check_outputs'])
                 metadata = {'scope': scope, 'baseline': baseline, 'batch_digest': digest,
-                            'unassigned_changes': _unassigned_changes(workspace, entries, ()),
-                            'request_id': request_id, 'submitted': False}
+                            'unassigned_changes': _filter_changes(changes, allowed), 'all_changes': changes,
+                            'request_id': request_id, 'submitted': False, 'item_contracts': contracts}
                 if read_roots:
                     metadata.update(read_roots=read_roots, declared_reads=declared_reads)
+                if resume_run_id:
+                    metadata.update(resume_run_id=resume_run_id, continuations=continuations, guard=guard)
                 store.reserve(connection, owner, {'run_id': run_id, 'work_item_id': run_id,
                                                   'variant': 'dot-batch', 'model': WORKER_MODEL}, metadata)
                 reserved = True
@@ -294,8 +390,9 @@ def _check_discovery(workspace, metadata, scope, *, require_directories=True):
 
 
 def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root, reconcile):
-    batch, scope, read_roots, digest, timeout = _assignment(payload, workspace, source_root)
+    batch, scope, read_roots, digest, timeout, contracts = _assignment(payload, workspace, source_root)
     run_id = batch['batch_id']
+    resume_run_id = payload.get('resume_run_id')
     if not reconcile:
         # Read activation before creating a run lock or touching CLI dependencies.
         with store.transaction(create=False) as connection:
@@ -320,7 +417,7 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
         else:
             request_id = uuid4().hex[:16]
             try:
-                prompt = render_batch_prompt(batch, request_id)
+                prompt = None if resume_run_id else render_batch_prompt(batch, request_id)
             except BatchError:
                 raise workers.CliWorkerError('DOT_INVALID_BATCH') from None
         try:
@@ -331,7 +428,13 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
             raise
         if not reconcile:
             metadata = _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_roots,
-                                digest, request_id)
+                                digest, request_id, contracts, resume_run_id)
+            if resume_run_id:
+                try:
+                    prompt = render_followup_prompt(batch, request_id, metadata['continuations'])
+                except BatchError:
+                    _finish(store, run_id, confirmed=False, reason='DOT_INVALID_BATCH')
+                    raise workers.CliWorkerError('DOT_INVALID_BATCH') from None
             authorize_send = lambda: _authorize_send(store, lock_base, owner, run_id, initial['epoch'], workspace)
         else:
             authorize_send = None
@@ -345,7 +448,10 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
             try:
                 raw = dispatch(executable, prompt, request_id, timeout, response, workspace=workspace,
                                env=env, batch_id=run_id, reconcile=reconcile, authorize_send=authorize_send)
-                result = parse_batch_reply(raw, batch, allow_legacy_timing=reconcile)
+                if resume_run_id:
+                    result = parse_followup_reply(raw, batch, metadata.get('continuations', {}))
+                else:
+                    result = parse_batch_reply(raw, batch, allow_legacy_timing=reconcile)
             except (ReviewError, BatchError, workers.CliWorkerError, KeyboardInterrupt) as exc:
                 reason = workers._adapter_failure(exc, 'DOT_REPLY_INVALID' if isinstance(exc, BatchError)
                                                   else 'DOT_TRANSPORT_INCOMPLETE')
@@ -356,7 +462,7 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
             confirmed = not any(item['error'] and item['error']['code'] == 'task_state_unknown'
                                 for item in result['items'])
             reason = None if confirmed else 'DOT_ITEM_STATE_UNKNOWN'
-            _finish(store, run_id, confirmed=confirmed, reason=reason)
+            _finish(store, run_id, confirmed=confirmed, reason=reason, result=result)
         except workers._STATE_FAILURES:
             return dict(response, status='UNKNOWN', reason='STATE_UNAVAILABLE', requires_ack=True)
         return dict(response, status='NEEDS_ACK' if confirmed else 'UNKNOWN', reason=reason,
@@ -381,15 +487,28 @@ def _ack(payload, workspace, owner, store):
             _check_discovery(workspace, row['metadata'], scope, require_directories=False)
             observed = workers._fingerprints(workspace, scope)
             allowed = set(scope['write_paths'] + scope['check_outputs'])
-            entries = _git_status(workspace) if observed['head'] is not None or row['metadata'].get('read_roots') else []
+            entries = _git_status(workspace) if (workspace / '.git').exists() or observed['head'] is not None else []
+            changes = _unassigned_changes(workspace, entries, ())
             if (observed['head'] != baseline['head']
-                    or _unassigned_changes(workspace, entries, allowed) != row['metadata'].get('unassigned_changes', {})):
+                    or _filter_changes(changes, allowed) != row['metadata'].get('unassigned_changes', {})):
                 raise workers.CliWorkerError('DOT_OUT_OF_SCOPE_CHANGES')
             if any(observed['inputs'][path] != digest for path, digest in baseline['inputs'].items()
                    if path not in allowed):
                 raise workers.CliWorkerError('DOT_READ_SCOPE_CHANGED')
+            guard_observed = None
+            guard = row['metadata'].get('guard')
+            if guard:
+                try:
+                    guard_observed = _guard_observed(workspace, guard)
+                except (workers.CliWorkerError, OSError, ct_storage.LinkedPathError):
+                    raise workers.CliWorkerError('DOT_OUT_OF_SCOPE_CHANGES') from None
+                if (guard_observed['head'] != guard['baseline']['head']
+                        or any(guard_observed['inputs'][path] != value
+                               for path, value in guard['baseline']['inputs'].items() if path not in allowed)):
+                    raise workers.CliWorkerError('DOT_OUT_OF_SCOPE_CHANGES')
             with store.transaction() as connection:
-                store.acknowledge(connection, run_id, payload['evidence'], observed)
+                store.acknowledge(connection, run_id, payload['evidence'], observed, dot_changes=changes,
+                                  guard_observed=guard_observed)
         except workers.CliWorkerError as exc:
             raise workers.CliWorkerError(exc.reason, run_id=run_id, requires_ack=True) from None
         except workers._STATE_FAILURES:

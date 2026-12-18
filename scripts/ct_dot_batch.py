@@ -9,6 +9,7 @@ MAX_ITEMS = 6
 MAX_INPUT_BYTES = 8 * 1024
 MAX_REPLY_BYTES = 16 * 1024
 TEMPLATE = Path(__file__).resolve().parents[1] / 'references' / 'dot-batch-prompt.md'
+FOLLOWUP_TEMPLATE = TEMPLATE.with_name('dot-followup-prompt.md')
 _PLACEHOLDERS = re.compile(r'\{\{(?:REQUEST_ID|MAX_PARALLEL|BATCH_JSON)\}\}')
 _REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{1,64}')
 _INLINE_ESCAPE = re.compile(r'[<>\x7f-\x9f\u2028\u2029]')
@@ -50,7 +51,8 @@ def _nonblank(value):
 
 
 def _batch_ids(batch):
-    if batch.keys() != {'batch_id', 'items'} or not _nonblank(batch['batch_id']):
+    if (not isinstance(batch, dict) or batch.keys() != {'batch_id', 'items'}
+            or not _nonblank(batch['batch_id'])):
         raise BatchError('Dot batch requires batch_id and items')
     items = batch['items']
     if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
@@ -66,22 +68,52 @@ def _batch_ids(batch):
     return ids
 
 
-def render_batch_prompt(batch: dict, request_id: str) -> str:
+def _render_prompt(data, request_id, item_count, template_path):
     if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
         raise BatchError('invalid Dot batch request ID')
-    item_ids = _batch_ids(batch)
-    inline = json.dumps(batch, ensure_ascii=False, separators=(',', ':'))
+    inline = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
     # Keep tags and terminal control characters in the JSON data layer.
     inline = _INLINE_ESCAPE.sub(lambda match: f'\\u{ord(match[0]):04x}', inline)
     try:
         if len(inline.encode('utf-8')) > MAX_INPUT_BYTES:
             raise BatchError('Dot batch input exceeds the inline limit')
-        template = TEMPLATE.read_text(encoding='utf-8')
+        template = template_path.read_text(encoding='utf-8')
     except (OSError, UnicodeError) as exc:
         raise BatchError('could not encode the Dot batch or read its prompt template') from exc
-    values = {'{{REQUEST_ID}}': request_id, '{{MAX_PARALLEL}}': str(len(item_ids)),
+    values = {'{{REQUEST_ID}}': request_id, '{{MAX_PARALLEL}}': str(item_count),
               '{{BATCH_JSON}}': inline}
     return _PLACEHOLDERS.sub(lambda match: values[match[0]], template)
+
+
+def render_batch_prompt(batch: dict, request_id: str) -> str:
+    return _render_prompt(batch, request_id, len(_batch_ids(batch)), TEMPLATE)
+
+
+def _check_continuations(batch, continuations):
+    item_ids = _batch_ids(batch)
+    if not isinstance(continuations, dict) or continuations.keys() != set(item_ids):
+        raise BatchError('Dot follow-up requires one continuation per item')
+    names = set()
+    for item_id in item_ids:
+        continuation = continuations[item_id]
+        if (not isinstance(continuation, dict)
+                or continuation.keys() != {'root_batch_id', 'previous_batch_id', 'round', 'task_name'}
+                or not _nonblank(continuation['root_batch_id'])
+                or not _nonblank(continuation['previous_batch_id'])
+                or type(continuation['round']) is not int or continuation['round'] < 2
+                or not _nonblank(continuation['task_name'])
+                or continuation['task_name'] != continuation['task_name'].strip()):
+            raise BatchError('invalid Dot follow-up continuation')
+        if continuation['task_name'] in names:
+            raise BatchError('Dot follow-up task names must be unique within a batch')
+        names.add(continuation['task_name'])
+    return item_ids
+
+
+def render_followup_prompt(batch: dict, request_id: str, continuations: dict) -> str:
+    item_ids = _check_continuations(batch, continuations)
+    return _render_prompt({**batch, 'continuations': continuations}, request_id,
+                          len(item_ids), FOLLOWUP_TEMPLATE)
 
 
 def _valid_error(value, codes):
@@ -124,7 +156,39 @@ def summarize_batch_execution(reply: dict) -> dict:
     }
 
 
-def parse_batch_reply(text: str, batch: dict, *, allow_legacy_timing=False) -> dict:
+def _check_followup_item(item, assigned):
+    report = item['continuation']
+    if (not isinstance(report, dict)
+            or report.keys() != {'operation', 'tool_name', 'target', 'accepted'}):
+        raise BatchError('invalid Dot follow-up continuation report')
+    expected_name = assigned['task_name']
+    accepted = report['accepted']
+    no_call = all(value is None for value in report.values())
+    exact_call = (report['operation'] == 'continue'
+                  and report['tool_name'] == 'collaboration.followup_task'
+                  and report['target'] == expected_name
+                  and (accepted is None or type(accepted) is bool))
+    if not (no_call or exact_call):
+        raise BatchError('Dot follow-up report does not identify the assigned continuation')
+    code = item['error']['code'] if item['error'] is not None else None
+    name, agent = item['task_name'], item['sub_agent']
+    if name is not None and name != expected_name:
+        raise BatchError('Dot follow-up reported a different task name')
+    if code in (None, 'task_failed'):
+        if not exact_call or accepted is not True or name != expected_name:
+            raise BatchError('Dot follow-up outcome lacks an accepted continuation')
+    elif code == 'invalid_item':
+        if not no_call:
+            raise BatchError('Dot follow-up invalid item reported a continuation call')
+    elif code == 'task_not_started':
+        if not no_call and accepted is not False:
+            raise BatchError('Dot follow-up has no definite rejection')
+    elif code == 'task_state_unknown':
+        if accepted is False or (accepted is not True and (name is not None or agent is not None)):
+            raise BatchError('Dot follow-up unknown state contradicts its continuation evidence')
+
+
+def _parse_reply(text, batch, *, allow_legacy_timing=False, continuations=None):
     try:
         if len(text) > MAX_REPLY_BYTES or len(text.encode('utf-8')) > MAX_REPLY_BYTES:
             raise BatchError('Dot batch reply exceeds the response limit')
@@ -144,11 +208,14 @@ def parse_batch_reply(text: str, batch: dict, *, allow_legacy_timing=False) -> d
     if len(items) != len(expected_ids):
         raise BatchError('Dot batch reply has the wrong number of items')
     ok = 0
+    fields = {'item_id', 'status', 'result', 'error', 'sub_agent', 'task_name'}
+    if continuations is not None:
+        fields.add('continuation')
     for item_id, item in zip(expected_ids, items, strict=True):
         if allow_legacy_timing and isinstance(item, dict):
             item.pop('timing', None)
         if (not isinstance(item, dict)
-                or item.keys() != {'item_id', 'status', 'result', 'error', 'sub_agent', 'task_name'}
+                or item.keys() != fields
                 or item['item_id'] != item_id):
             raise BatchError('Dot batch reply has unexpected item fields, IDs or order')
         if item['status'] == 'ok' and isinstance(item['result'], str) and item['error'] is None:
@@ -158,7 +225,18 @@ def parse_batch_reply(text: str, batch: dict, *, allow_legacy_timing=False) -> d
             raise BatchError('invalid Dot batch item status, result or error')
         _check_sub_agent(item['sub_agent'], item['error'])
         _check_task_name(item['task_name'], item['error'])
+        if continuations is not None:
+            _check_followup_item(item, continuations[item_id])
     expected_status = 'ok' if ok == len(items) else 'partial' if ok else 'error'
     if status != expected_status:
         raise BatchError('Dot batch status does not agree with the item statuses')
     return body
+
+
+def parse_batch_reply(text: str, batch: dict, *, allow_legacy_timing=False) -> dict:
+    return _parse_reply(text, batch, allow_legacy_timing=allow_legacy_timing)
+
+
+def parse_followup_reply(text: str, batch: dict, continuations: dict) -> dict:
+    _check_continuations(batch, continuations)
+    return _parse_reply(text, batch, continuations=continuations)

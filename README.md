@@ -55,7 +55,7 @@ On Windows, open your project in Codex and send `/coding-team agy on` in the Lea
 
 #### Dot worker
 
-In a Windows Codex Leader chat, send `/coding-team dot on` to enable Dot for that chat and workspace. Dot only coordinates. Its internal workers can carry out batches of up to six independent coding, testing, or review assignments. Coding Team uses the official Codex CLI's `/dot` interface through `uv`. The Leader checks the results against the assigned files and verifies changes before releasing the workspace. Use `/coding-team dot off` to stop new Dot batches. [Dot worker guide](references/cli-workers.md#dot-worker)
+In a Windows Codex Leader chat, send `/coding-team dot on` to enable Dot for that chat and workspace. Dot only coordinates. Its internal workers can carry out batches of up to six independent coding, testing, or review assignments. Coding Team uses the official Codex CLI's `/dot` interface through `uv`. The Leader checks the results against the assigned files and verifies changes before releasing the workspace. A follow-up can send corrections to existing Dot workers within their acknowledged scope and snapshot. Use `/coding-team dot off` to stop new Dot batches. [Dot worker guide](references/cli-workers.md#dot-worker)
 
 ### Antigravity
 

@@ -87,7 +87,7 @@ class RuntimePackageTests(unittest.TestCase):
                     'scripts/ct_agy_cli.py', 'scripts/ct_cli_process.py', 'scripts/ct_roles.py',
                     'references/cli-workers.md', 'agents/roles/roles.json'}
         dot = {'scripts/ct_dot_batch.py', 'scripts/ct_dot_review.py', 'scripts/ct_dot_worker.py',
-               'references/dot-batch-prompt.md'}
+               'references/dot-batch-prompt.md', 'references/dot-followup-prompt.md'}
         for platform in (None, 'codex', 'antigravity', 'claude-code'):
             with self.subTest(platform=platform):
                 root = self.root.parent / ('release-' + (platform or 'all'))

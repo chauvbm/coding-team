@@ -138,18 +138,56 @@ class Store:
         connection.execute('UPDATE runs SET metadata=? WHERE run_id=?',
                            (json.dumps(metadata, sort_keys=True), run_id))
 
-    def finish(self, connection, run_id, *, stopped, reason, conversation_id=None, not_started=False):
+    def dot_resume_used(self, connection, owner, predecessor, item_ids, *, except_run=None):
+        rows = connection.execute('''SELECT run_id,metadata FROM runs WHERE platform=? AND chat=?
+            AND workspace=? AND provider=? AND state!='NOT_STARTED' ''', owner)
+        for row in rows:
+            if row['run_id'] == except_run:
+                continue
+            metadata = json.loads(row['metadata'])
+            if not isinstance(metadata, dict):
+                raise StateError('STATE_UNAVAILABLE')
+            if metadata.get('resume_run_id') == predecessor and metadata.get('submitted') is True:
+                contracts = metadata.get('item_contracts')
+                if not isinstance(contracts, dict):
+                    raise StateError('STATE_UNAVAILABLE')
+                if item_ids.intersection(contracts):
+                    return True
+        return False
+
+    def dot_name_conflict(self, connection, task_name, root_batch_id):
+        rows = connection.execute("SELECT run_id,metadata FROM runs WHERE provider='dot'")
+        for row in rows:
+            if row['run_id'] == root_batch_id:
+                continue
+            metadata = json.loads(row['metadata'])
+            if not isinstance(metadata, dict) or not isinstance(metadata.get('reported_task_names', []), list):
+                raise StateError('STATE_UNAVAILABLE')
+            if not metadata.get('resume_run_id') and task_name in metadata.get('reported_task_names', []):
+                return True
+        return False
+
+    def finish(self, connection, run_id, *, stopped, reason, conversation_id=None, not_started=False,
+               dot_items=None, dot_names=None):
         row = self.run(connection, run_id)
         metadata = row['metadata']
         metadata['reason'] = reason
+        if dot_items is not None:
+            metadata['dot_items'] = dot_items
+        if dot_names is not None:
+            metadata['reported_task_names'] = sorted(set(metadata.get('reported_task_names', [])) | set(dot_names))
         state = 'NOT_STARTED' if not_started else 'NEEDS_ACK' if stopped else 'UNKNOWN'
         connection.execute('UPDATE runs SET state=?,stopped=?,conversation_id=?,metadata=? WHERE run_id=?',
                            (state, int(stopped), conversation_id, json.dumps(metadata, sort_keys=True), run_id))
 
-    def acknowledge(self, connection, run_id, evidence, current):
+    def acknowledge(self, connection, run_id, evidence, current, *, dot_changes=None, guard_observed=None):
         row = self.run(connection, run_id)
         metadata = row['metadata']
         metadata['ack'] = {'evidence': evidence, 'observed': current}
+        if dot_changes is not None:
+            metadata['ack']['git_changes'] = dot_changes
+        if guard_observed is not None:
+            metadata['ack']['guard_observed'] = guard_observed
         conversation_id = row['conversation_id'] if row['stopped'] else None
         connection.execute("""UPDATE runs SET state='ACKNOWLEDGED',stopped=1,
             conversation_id=?,metadata=? WHERE run_id=?""",

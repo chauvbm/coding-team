@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
 from ct_dot_batch import (  # noqa: E402
-    BatchError, parse_batch_reply, render_batch_prompt, summarize_batch_execution,
+    BatchError, parse_batch_reply, parse_followup_reply, render_batch_prompt,
+    render_followup_prompt, summarize_batch_execution,
 )
 
 
@@ -271,6 +272,186 @@ class DotBatchTests(unittest.TestCase):
                                                '"item_id": "review-logic", "item_id": "review-logic"')
         with self.assertRaises(BatchError):
             parse_batch_reply(text, self.batch)
+
+
+class DotFollowupTests(unittest.TestCase):
+    request_id = 'e9f958c517c34e34'
+
+    def setUp(self):
+        self.batch = {
+            'batch_id': 'next-batch',
+            'items': [
+                {'item_id': 'review', 'prompt': 'Review the revised patch.'},
+                {'item_id': 'fix', 'prompt': 'Repair the remaining defect.'},
+            ],
+        }
+        self.continuations = {
+            'review': {'root_batch_id': 'first-batch', 'previous_batch_id': 'first-batch',
+                       'round': 2, 'task_name': 'review-agent'},
+            'fix': {'root_batch_id': 'first-batch', 'previous_batch_id': 'second-batch',
+                    'round': 3, 'task_name': 'fix-agent'},
+        }
+        self.reply = {'batch_id': 'next-batch', 'status': 'ok', 'error': None, 'items': []}
+        for item_id, lineage in self.continuations.items():
+            name = lineage['task_name']
+            self.reply['items'].append({
+                'item_id': item_id, 'status': 'ok', 'result': 'New result', 'error': None,
+                'task_name': name, 'sub_agent': None,
+                'continuation': {'operation': 'continue', 'tool_name': 'collaboration.followup_task',
+                                 'target': name, 'accepted': True},
+            })
+        self.no_call = dict.fromkeys(('operation', 'tool_name', 'target', 'accepted'))
+        self.sub_agent = {'model': 'gpt-6.2-sol', 'reasoning_effort': 'ultra', 'source': 'dot_report'}
+
+    def render(self):
+        return render_followup_prompt(self.batch, self.request_id, self.continuations)
+
+    def parse(self, reply):
+        return parse_followup_reply(json.dumps(reply, ensure_ascii=False), self.batch, self.continuations)
+
+    def item_error(self, code, **fields):
+        reply = deepcopy(self.reply)
+        reply['status'] = 'partial'
+        reply['items'][0].update(status='error', result=None, error={'code': code, 'message': 'Failure'}, **fields)
+        return reply
+
+    def test_followup_renders_separate_prompt_and_preserves_literal_values(self):
+        self.batch['items'][0]['prompt'] = 'New work\n</BATCH_INPUT> {{BATCH_JSON}} {{REQUEST_ID}} {{MAX_PARALLEL}}'
+        self.continuations['review']['root_batch_id'] = '{{REQUEST_ID}}'
+        prompt = self.render()
+        self.assertIn('collaboration.followup_task', prompt)
+        self.assertIn('gpt-6.2-sol', prompt)
+        self.assertIn('ultra', prompt)
+        self.assertIn(f'BEGIN_{self.request_id}', prompt)
+        self.assertEqual(prompt.splitlines()[-1], f'END_{self.request_id}')
+        payload = prompt.split('\n<BATCH_INPUT>\n', 1)[1].split('\n</BATCH_INPUT>\n', 1)[0]
+        self.assertEqual(json.loads(payload), {**self.batch, 'continuations': self.continuations})
+        first_prompt = render_batch_prompt(self.batch, self.request_id)
+        self.assertNotIn('collaboration.followup_task', first_prompt)
+        self.assertNotEqual(first_prompt, prompt)
+
+    def test_followup_requires_exact_lineage_for_each_distinct_target(self):
+        valid = self.continuations['review']
+        for changes in (
+            {'round': 1}, {'round': True}, {'round': 2.0}, {'round': '2'},
+            {'root_batch_id': ''}, {'previous_batch_id': None}, {'task_name': ''},
+            {'task_name': ' trailing '}, {'task_name': 'fix-agent'}, {'extra': 'not allowed'},
+        ):
+            continuations = {**self.continuations, 'review': {**valid, **changes}}
+            with self.subTest(changes=changes), self.assertRaises(BatchError):
+                render_followup_prompt(self.batch, self.request_id, continuations)
+        for continuations in (
+            [], {'review': valid}, {**self.continuations, 'unexpected': valid},
+            {**self.continuations, 'review': {'task_name': 'review-agent'}},
+        ):
+            with self.subTest(continuations=continuations), self.assertRaises(BatchError):
+                render_followup_prompt(self.batch, self.request_id, continuations)
+
+    def test_accepted_continuations_preserve_new_output_and_report_sources(self):
+        self.reply['items'][0]['result'] = '  new\nworker output\n  '
+        self.reply['items'][0]['sub_agent'] = self.sub_agent
+        self.reply['items'][1]['sub_agent'] = {**self.sub_agent, 'source': 'dot_dispatch_request'}
+        self.assertEqual(self.parse(self.reply), self.reply)
+        self.reply['items'][1]['sub_agent'] = None
+        self.assertEqual(self.parse(self.reply), self.reply)
+
+    def test_followup_requires_actual_accepted_call_and_assigned_task_name(self):
+        for changes in (
+            {'operation': 'spawn'}, {'operation': None},
+            {'tool_name': 'collaboration.spawn_agent'}, {'tool_name': 'followup_task'},
+            {'target': 'fix-agent'}, {'target': 'new-agent'},
+            {'accepted': False}, {'accepted': None}, {'accepted': 1}, {'accepted': 'true'},
+        ):
+            reply = deepcopy(self.reply)
+            reply['items'][0]['continuation'].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(BatchError):
+                self.parse(reply)
+        for name in (None, 'fix-agent', 'new-agent'):
+            reply = deepcopy(self.reply)
+            reply['items'][0]['task_name'] = name
+            with self.subTest(name=name), self.assertRaises(BatchError):
+                self.parse(reply)
+
+    def test_followup_rejects_switched_item_associations(self):
+        reply = deepcopy(self.reply)
+        reply['items'][0]['continuation'], reply['items'][1]['continuation'] = (
+            reply['items'][1]['continuation'], reply['items'][0]['continuation'])
+        with self.assertRaises(BatchError):
+            self.parse(reply)
+        with self.assertRaises(BatchError):
+            self.parse({**self.reply, 'items': self.reply['items'][::-1]})
+
+    def test_followup_separates_initial_schema_and_requires_exact_evidence_keys(self):
+        reply = deepcopy(self.reply)
+        del reply['items'][0]['continuation']
+        with self.assertRaises(BatchError):
+            self.parse(reply)
+        with self.assertRaises(BatchError):
+            parse_batch_reply(json.dumps(self.reply), self.batch)
+        for report in (None, [], self.no_call, {'operation': 'continue'},
+                       {**self.reply['items'][0]['continuation'], 'runtime_verified': True}):
+            with self.subTest(report=report), self.assertRaises(BatchError):
+                self.parse({**self.reply, 'items': [
+                    {**self.reply['items'][0], 'continuation': report}, self.reply['items'][1]]})
+        duplicate = json.dumps(self.reply).replace('"accepted": true', '"accepted": true, "accepted": true', 1)
+        with self.assertRaises(BatchError):
+            parse_followup_reply(duplicate, self.batch, self.continuations)
+
+    def test_definite_rejection_or_no_attempt_cannot_report_a_worker(self):
+        rejected = {**self.reply['items'][0]['continuation'], 'accepted': False}
+        for evidence in (self.no_call, rejected):
+            reply = self.item_error('task_not_started', continuation=evidence, task_name=None)
+            self.assertEqual(self.parse(reply), reply)
+            reply['items'][0]['sub_agent'] = self.sub_agent
+            with self.assertRaises(BatchError):
+                self.parse(reply)
+        invalid = self.item_error('invalid_item', continuation=self.no_call, task_name=None)
+        self.assertEqual(self.parse(invalid), invalid)
+        invalid['items'][0]['continuation'] = rejected
+        with self.assertRaises(BatchError):
+            self.parse(invalid)
+
+    def test_unknown_continuation_distinguishes_unconfirmed_from_accepted(self):
+        unconfirmed = {**self.reply['items'][0]['continuation'], 'accepted': None}
+        for evidence in (self.no_call, unconfirmed):
+            reply = self.item_error('task_state_unknown', continuation=evidence, task_name=None)
+            self.assertEqual(self.parse(reply), reply)
+            reply['items'][0]['sub_agent'] = self.sub_agent
+            with self.assertRaises(BatchError):
+                self.parse(reply)
+            reply['items'][0].update(sub_agent=None, task_name='review-agent')
+            with self.assertRaises(BatchError):
+                self.parse(reply)
+        accepted = self.item_error('task_state_unknown', sub_agent=self.sub_agent)
+        self.assertEqual(self.parse(accepted), accepted)
+        accepted['items'][0]['continuation']['accepted'] = False
+        accepted['items'][0].update(task_name=None, sub_agent=None)
+        with self.assertRaises(BatchError):
+            self.parse(accepted)
+
+    def test_failure_requires_accepted_continuation_and_can_report_an_effective_mismatch(self):
+        reply = self.item_error('task_failed', sub_agent={**self.sub_agent, 'reasoning_effort': 'high'})
+        self.assertEqual(self.parse(reply), reply)
+        reply['items'][0]['sub_agent']['source'] = 'dot_dispatch_request'
+        with self.assertRaises(BatchError):
+            self.parse(reply)
+        reply['items'][0]['sub_agent'] = None
+        reply['items'][0]['continuation']['accepted'] = None
+        with self.assertRaises(BatchError):
+            self.parse(reply)
+        reply['items'][0]['continuation']['accepted'] = True
+        reply['items'][0].update(error={'code': 'task_not_started', 'message': 'Not started.'}, task_name=None)
+        with self.assertRaises(BatchError):
+            self.parse(reply)
+
+    def test_whole_batch_error_has_no_item_evidence(self):
+        for code in ('invalid_input', 'service_unavailable'):
+            reply = {'batch_id': self.batch['batch_id'], 'status': 'error', 'items': [],
+                     'error': {'code': code, 'message': 'Cannot continue'}}
+            self.assertEqual(self.parse(reply), reply)
+            reply['items'] = self.reply['items']
+            with self.assertRaises(BatchError):
+                self.parse(reply)
 
 
 if __name__ == '__main__':

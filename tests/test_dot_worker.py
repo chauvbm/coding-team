@@ -83,8 +83,8 @@ class DotWorkerTests(unittest.TestCase):
     def run_dot(self):
         return self.execute('run', self.payload)
 
-    def ack(self):
-        return self.execute('ack', {'run_id': 'dot-run', 'evidence': 'Compared the workspace diff.'})
+    def ack(self, run_id='dot-run'):
+        return self.execute('ack', {'run_id': run_id, 'evidence': 'Compared the workspace diff.'})
 
     def rejected(self, reason, action):
         with self.assertRaises(workers.CliWorkerError) as caught:
@@ -92,9 +92,9 @@ class DotWorkerTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason, reason)
         return caught.exception
 
-    def row(self):
+    def row(self, run_id='dot-run'):
         with self.store.transaction(create=False) as connection:
-            return self.store.run(connection, 'dot-run')
+            return self.store.run(connection, run_id)
 
     def remove_fixture(self):
         def retry_readonly_file(remove, name, exc_info):
@@ -138,6 +138,24 @@ class DotWorkerTests(unittest.TestCase):
     def commit_fixture(self):
         self.git('add', '--', '.')
         self.git('commit', '-qm', 'Test fixture')
+
+    def setup_resume_writer(self):
+        self.git('init', '-q', '--template=')
+        self.put('code.txt', 'initial')
+        self.put('unrelated.txt', 'untouched')
+        self.commit_fixture()
+        self.payload['items'][0].update(variant='ct-developer', read_roots=['.'], write_paths=['code.txt'])
+        self.control('dot', 'on')
+
+    def followup(self, run_id, *, predecessor=None):
+        previous = self.payload['run_id'] if predecessor is None else predecessor
+        self.payload.update(run_id=run_id, resume_run_id=previous)
+        for item in self.payload['items']:
+            item['prompt'] = f'Apply the next change for {run_id}.'
+        for result in self.reply['items']:
+            result['continuation'] = {'operation': 'continue', 'tool_name': 'collaboration.followup_task',
+                                      'target': result['task_name'], 'accepted': True}
+        return self.payload
 
     def test_default_off_blocks_dot_before_executable_or_transport(self):
         self.assertFalse(self.status()['dot']['enabled'])
@@ -640,6 +658,297 @@ class DotWorkerTests(unittest.TestCase):
         self.assertEqual(receipt['request_id'], sent['request_id'])
         self.assertEqual(receipt['baseline'], sent['baseline'])
         self.assertEqual(self.submitted, [sent['request_id']])
+
+    def test_resume_three_rounds_same_worker_changes_same_file_without_commits(self):
+        self.setup_resume_writer()
+        head = self.git('rev-parse', 'HEAD')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.put('code.txt', 'round one')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+        for round_number, run_id in enumerate(('round-two', 'round-three'), start=2):
+            previous = self.payload['run_id']
+            payload = self.followup(run_id)
+            result = self.run_dot()
+            self.assertEqual(result['status'], 'NEEDS_ACK')
+            self.assertEqual(result['batch']['items'][0]['task_name'], 'review-worker')
+            prompt = self.transport.call_args.args[1]
+            self.assertIn('collaboration.followup_task', prompt)
+            inline = prompt.split('\n<BATCH_INPUT>\n', 1)[1].lstrip()
+            assignment, _ = json.JSONDecoder().raw_decode(inline)
+            self.assertEqual(assignment['continuations']['review'], {
+                'root_batch_id': 'dot-run', 'previous_batch_id': previous,
+                'round': round_number, 'task_name': 'review-worker',
+            })
+            self.put('code.txt', f'change {round_number}')
+            self.assertEqual(self.ack(payload['run_id'])['status'], 'ACKNOWLEDGED')
+            self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+        self.assertEqual(len(set(self.submitted)), 3)
+        self.assertEqual((self.workspace / 'code.txt').read_text(encoding='utf-8'), 'change 3')
+
+        stale = self.followup('stale-round', predecessor='dot-run')
+        self.rejected('DOT_RESUME_ITEM_USED', lambda: self.execute('run', stale))
+        self.assertEqual(self.transport.call_count, 3)
+
+    def test_resume_requires_acknowledgment_and_same_owner(self):
+        self.setup_resume_writer()
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.followup('round-two')
+        self.rejected('DOT_ROOM_BUSY', self.run_dot)
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        for owner_change in (patch.dict(self.env, CODEX_THREAD_ID='chat-two'),
+                             patch.object(workers, 'current_workspace', return_value=self.other_workspace)):
+            with owner_change:
+                self.control('dot', 'on')
+                self.rejected('RUN_OWNER_MISMATCH', self.run_dot)
+        self.assertEqual(self.transport.call_count, 1)
+
+    def test_resume_rejects_changed_role_paths_and_root_scope(self):
+        self.setup_resume_writer()
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.followup('round-two')
+        item = self.payload['items'][0]
+        for changed_fields in (
+            {'variant': 'ct-reviewer', 'write_paths': []},
+            {'read_paths': ['input.txt', 'unrelated.txt']},
+            {'write_paths': ['unrelated.txt']},
+            {'read_roots': []},
+            {'item_id': 'different'},
+        ):
+            with self.subTest(changed_fields=changed_fields):
+                changed = {**self.payload, 'items': [{**item, **changed_fields}]}
+                self.rejected('DOT_RESUME_SCOPE_MISMATCH', lambda: self.execute('run', changed))
+        self.assertEqual(self.transport.call_count, 1)
+
+    def test_resume_rejects_changes_since_acknowledgment_including_index_and_head(self):
+        self.setup_resume_writer()
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.put('code.txt', 'reviewed first change')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.followup('round-two')
+        # Same path is writable by the worker, but must still begin from the acknowledged bytes.
+        self.put('code.txt', 'edited after ack')
+        self.rejected('DOT_RESUME_SNAPSHOT_CHANGED', self.run_dot)
+        self.put('code.txt', 'reviewed first change')
+        self.put('unrelated.txt', 'unreviewed collateral')
+        self.rejected('DOT_RESUME_SNAPSHOT_CHANGED', self.run_dot)
+        self.put('unrelated.txt', 'untouched')
+        self.put('untracked.txt', 'unreviewed new path')
+        self.rejected('DOT_RESUME_SNAPSHOT_CHANGED', self.run_dot)
+        (self.workspace / 'untracked.txt').unlink()
+        self.git('add', '--', 'code.txt')
+        self.rejected('DOT_RESUME_SNAPSHOT_CHANGED', self.run_dot)
+        self.git('commit', '-qm', 'Commit after ACK')
+        self.rejected('DOT_RESUME_SNAPSHOT_CHANGED', self.run_dot)
+        self.assertEqual(self.transport.call_count, 1)
+
+    def test_resume_snapshot_is_rechecked_at_submission(self):
+        self.setup_resume_writer()
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.followup('round-two')
+
+        def changed_before_send(*args, **kwargs):
+            self.put('code.txt', 'changed after admission')
+            return self.deliver(*args, **kwargs)
+
+        self.transport.side_effect = changed_before_send
+        result = self.run_dot()
+        self.assertEqual((result['status'], result['delivery'], result['reason']),
+                         ('ERROR', 'not_sent', 'DOT_RESUME_SNAPSHOT_CHANGED'))
+        self.assertFalse(result['requires_ack'])
+        self.assertEqual(self.row('round-two')['state'], 'NOT_STARTED')
+        self.assertEqual(len(self.submitted), 1)
+        self.put('code.txt', 'initial')
+        self.transport.side_effect = self.deliver
+        self.followup('round-retry', predecessor='dot-run')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+
+    def test_resume_requires_successful_distinct_worker_identity(self):
+        self.setup_resume_writer()
+        original_payload = deepcopy(self.payload)
+        original_reply = deepcopy(self.reply)
+        for index, mode in enumerate(('failed', 'null', 'duplicate')):
+            with self.subTest(mode=mode):
+                self.payload = deepcopy(original_payload)
+                self.reply = deepcopy(original_reply)
+                self.payload['run_id'] = f'identity-{index}'
+                if mode == 'failed':
+                    self.reply['status'] = 'error'
+                    self.reply['items'][0].update(status='error', result=None,
+                        error={'code': 'task_failed', 'message': 'Task failed.'})
+                elif mode == 'null':
+                    self.reply['items'][0].update(task_name=None, sub_agent=None)
+                else:
+                    self.payload['items'][0].update(variant='ct-reviewer', write_paths=[])
+                    self.payload['items'].append({**self.payload['items'][0], 'item_id': 'another'})
+                    self.reply['items'].append({**self.reply['items'][0], 'item_id': 'another'})
+                self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+                self.assertEqual(self.ack(self.payload['run_id'])['status'], 'ACKNOWLEDGED')
+                self.followup(f'resume-identity-{index}')
+                self.payload['items'] = self.payload['items'][:1]
+                self.rejected('DOT_RESUME_UNAVAILABLE', self.run_dot)
+                self.assertEqual(self.transport.call_count, index + 1)
+
+    def test_resume_subset_cannot_change_unselected_items_files(self):
+        self.git('init', '-q', '--template=')
+        self.put('first.txt', 'first original')
+        self.put('second.txt', 'second original')
+        self.commit_fixture()
+        first = self.payload['items'][0]
+        first.update(variant='ct-developer', read_paths=[], write_paths=['first.txt'])
+        self.payload['items'].append({**first, 'item_id': 'other', 'write_paths': ['second.txt']})
+        self.reply['items'].append({**self.reply['items'][0], 'item_id': 'other', 'task_name': 'other-worker'})
+        self.control('dot', 'on')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.put('first.txt', 'first reviewed')
+        self.put('second.txt', 'second reviewed')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.payload['items'] = self.payload['items'][:1]
+        self.reply['items'] = self.reply['items'][:1]
+        self.followup('round-two')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.put('first.txt', 'continuation changed first')
+        self.put('second.txt', 'collateral change')
+        self.rejected('DOT_OUT_OF_SCOPE_CHANGES', lambda: self.ack('round-two'))
+        self.assertEqual(self.row('round-two')['state'], 'NEEDS_ACK')
+        self.put('second.txt', 'second reviewed')
+        self.assertEqual(self.ack('round-two')['status'], 'ACKNOWLEDGED')
+
+    def test_resume_inherits_unselected_ignored_read_path_across_rounds(self):
+        self.git('init', '-q', '--template=')
+        self.put('.gitignore', 'private/\n')
+        self.put('first.txt', 'original')
+        self.commit_fixture()
+        private = self.put('private/sibling.txt', 'original ignored input')
+        first = self.payload['items'][0]
+        first.update(variant='ct-developer', read_paths=[], write_paths=['first.txt'])
+        self.payload['items'].append({'item_id': 'other', 'variant': 'ct-reviewer', 'prompt': 'Review.',
+                                      'read_paths': ['private/sibling.txt'], 'write_paths': []})
+        self.reply['items'].append({**self.reply['items'][0], 'item_id': 'other', 'task_name': 'other-worker'})
+        self.control('dot', 'on')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.put('first.txt', 'first reviewed')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.payload['items'] = self.payload['items'][:1]
+        self.reply['items'] = self.reply['items'][:1]
+        self.followup('rejected-round')
+
+        def changed_before_send(*args, **kwargs):
+            private.write_text('changed after admission', encoding='utf-8')
+            return self.deliver(*args, **kwargs)
+
+        self.transport.side_effect = changed_before_send
+        blocked = self.run_dot()
+        self.assertEqual((blocked['status'], blocked['delivery'], blocked['reason']),
+                         ('ERROR', 'not_sent', 'DOT_RESUME_SNAPSHOT_CHANGED'))
+        self.assertEqual(len(self.submitted), 1)
+        private.write_text('original ignored input', encoding='utf-8')
+        self.transport.side_effect = self.deliver
+
+        predecessor = 'dot-run'
+        for run_id in ('round-two', 'round-three'):
+            self.followup(run_id, predecessor=predecessor)
+            result = self.run_dot()
+            self.assertEqual(result['status'], 'NEEDS_ACK')
+            self.assertEqual(result['batch']['items'][0]['task_name'], 'review-worker')
+            self.put('first.txt', f'updated in {run_id}')
+            private.write_text(f'collateral mutation in {run_id}', encoding='utf-8')
+            self.rejected('DOT_OUT_OF_SCOPE_CHANGES', lambda: self.ack(run_id))
+            self.assertEqual(self.row(run_id)['state'], 'NEEDS_ACK')
+            self.assertIn('private/sibling.txt', self.row(run_id)['metadata']['guard']['baseline']['inputs'])
+            private.write_text('original ignored input', encoding='utf-8')
+            self.assertEqual(self.ack(run_id)['status'], 'ACKNOWLEDGED')
+            predecessor = run_id
+
+    def test_legacy_dot_run_still_reconciles_and_acks_but_cannot_resume(self):
+        self.setup_resume_writer()
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        # Simulate state persisted before per-item continuation identity was recorded.
+        with self.store.transaction() as connection:
+            metadata = self.store.run(connection, 'dot-run')['metadata']
+            for key in ('item_contracts', 'dot_items', 'all_changes'):
+                metadata.pop(key, None)
+            connection.execute('UPDATE runs SET metadata=? WHERE run_id=?', (json.dumps(metadata), 'dot-run'))
+        recovered = self.execute('reconcile', self.payload)
+        self.assertEqual(recovered['status'], 'NEEDS_ACK')
+        self.assertEqual(recovered['request_id'], result['request_id'])
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.followup('round-two')
+        self.rejected('DOT_RESUME_UNAVAILABLE', self.run_dot)
+        self.assertEqual(self.submitted, [result['request_id']])
+
+    def test_resume_unknown_delivery_can_reconcile_without_redispatch_while_off(self):
+        self.setup_resume_writer()
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.followup('round-two')
+        self.control('dot', 'off')
+        self.rejected('WORKER_OFF', self.run_dot)
+        self.control('dot', 'on')
+
+        def lose_reply(*args, **kwargs):
+            self.deliver(*args, **kwargs)
+            raise dot.ReviewError('private transport timeout detail')
+
+        self.transport.side_effect = lose_reply
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'UNKNOWN')
+        self.assertTrue(result['requires_ack'])
+        self.control('dot', 'off')
+        self.transport.side_effect = self.deliver
+        changed = {**self.payload, 'resume_run_id': 'not-the-predecessor'}
+        self.rejected('DOT_RECONCILE_ASSIGNMENT_MISMATCH', lambda: self.execute('reconcile', changed))
+        self.put('code.txt', 'continuation changed file')
+        receipt = self.execute('reconcile', self.payload)
+        self.assertEqual(receipt['status'], 'NEEDS_ACK')
+        self.assertEqual(receipt['request_id'], result['request_id'])
+        self.assertEqual(len(self.submitted), 2)
+        self.assertEqual(receipt['batch']['items'][0]['task_name'], 'review-worker')
+        self.assertEqual(self.ack('round-two')['status'], 'ACKNOWLEDGED')
+
+    def test_resume_reply_with_changed_worker_name_keeps_reservation_unknown(self):
+        self.setup_resume_writer()
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.followup('round-two')
+        self.reply['items'][0]['task_name'] = 'unexpected-new-worker'
+        result = self.run_dot()
+        self.assertEqual((result['status'], result['reason']), ('UNKNOWN', 'DOT_REPLY_INVALID'))
+        self.assertTrue(result['requires_ack'])
+        self.rejected('DOT_RUN_NOT_READY_FOR_ACK', lambda: self.ack('round-two'))
+        self.assertEqual(self.row('round-two')['state'], 'UNKNOWN')
+
+    def test_resume_rejects_task_name_reported_by_different_fresh_batches(self):
+        self.control('dot', 'on')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        # A different fresh dispatch returned the same name in the same Dot profile.
+        self.payload['run_id'] = 'another-initial-batch'
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.assertEqual(self.ack('another-initial-batch')['status'], 'ACKNOWLEDGED')
+        for predecessor in ('dot-run', 'another-initial-batch'):
+            with self.subTest(predecessor=predecessor):
+                self.followup('ambiguous-resume', predecessor=predecessor)
+                self.rejected('DOT_RESUME_UNAVAILABLE', self.run_dot)
+        self.assertEqual(len(self.submitted), 2)
+
+    def test_unborn_git_review_resume_checks_untracked_and_staged_changes(self):
+        self.git('init', '-q', '--template=')
+        self.control('dot', 'on')
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        self.assertIsNone(result['baseline']['head'])
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.followup('round-two')
+        self.put('untracked.txt', 'new file')
+        self.rejected('DOT_RESUME_SNAPSHOT_CHANGED', self.run_dot)
+        (self.workspace / 'untracked.txt').unlink()
+        self.git('add', '--', 'input.txt')
+        self.rejected('DOT_RESUME_SNAPSHOT_CHANGED', self.run_dot)
+        self.assertEqual(len(self.submitted), 1)
 
 
 if __name__ == '__main__':
