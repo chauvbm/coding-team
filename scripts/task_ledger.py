@@ -152,15 +152,18 @@ def delivery_declarations(state, ledger_path=None):
     return declared, work
 
 
-def freshness(state, ledger_path=None):
-    """Observe only declared deliverables; no Git, repository or drive-wide scan."""
+def observe_delivery(state, ledger_path=None):
+    """Return the binding and coverage count from one declared-file observation."""
     declared, work = delivery_declarations(state, ledger_path)
     files = []
+    coverage_keys = set()
     for name, path in sorted(declared.items()):
+        coverage_key = (name,)
         try:
             require(stat.S_ISREG(path.stat().st_mode), 'delivery path must be a regular file: ' + name)
             with path.open('rb') as stream:
-                mode = os.fstat(stream.fileno()).st_mode
+                metadata = os.fstat(stream.fileno())
+                mode = metadata.st_mode
                 require(stat.S_ISREG(mode), 'delivery path must be a regular file: ' + name)
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
                 file_type = 'regular'
@@ -168,9 +171,22 @@ def freshness(state, ledger_path=None):
         except FileNotFoundError:
             digest = None  # An intentional deletion is also a content state.
             file_type, executable_bits = 'missing', None
+        else:
+            # Only coverage deduplicates Windows aliases; bindings keep every path.
+            if os.name == 'nt':
+                volume = getattr(metadata, 'st_dev', None)
+                file_id = getattr(metadata, 'st_ino', 0)
+                if volume is not None and file_id:
+                    coverage_key = (volume, file_id)
         files.append({'path': name, 'sha256': digest, 'type': file_type,
                       'executable_bits': executable_bits})
-    return {'files': files, 'work': sorted(work, key=lambda item: item['id'])}
+        coverage_keys.add(coverage_key)
+    return {'files': files, 'work': sorted(work, key=lambda item: item['id'])}, len(coverage_keys)
+
+
+def freshness(state, ledger_path=None):
+    """Observe only declared deliverables; no Git, repository or drive-wide scan."""
+    return observe_delivery(state, ledger_path)[0]
 
 
 def bind_new_reviews(state, start=0, ledger_path=None, *, allow_unbound_rejection=False):
@@ -342,14 +358,16 @@ def same_json(left, right):
     return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
 
 
-def validate_review_write(state, ledger_path, previous):
-    """Only a pure append of direct current rejections may retain unsafe paths."""
+def validate_review_write(state, ledger_path, previous=None):
+    """Preflight declarations unless only direct current rejections are appended."""
     validate(state, inspect_paths=False)
-    start = len(previous['reviews'])
-    appended = state['reviews'][start:]
-    rejection_only = (bool(appended)
-                      and all(direct_final_rejection(r, state['baseline']) for r in appended)
-                      and same_json({**state, 'reviews': state['reviews'][:start]}, previous))
+    rejection_only = False
+    if previous is not None:
+        start = len(previous['reviews'])
+        appended = state['reviews'][start:]
+        rejection_only = (bool(appended)
+                          and all(direct_final_rejection(r, state['baseline']) for r in appended)
+                          and same_json({**state, 'reviews': state['reviews'][:start]}, previous))
     if not rejection_only:
         delivery_declarations(state, ledger_path)
         validate(state)
@@ -591,7 +609,7 @@ def readiness(state, ledger_path=None):
         block(not accepted, 'unresolved material issue: ' + issue_id)
     gate_blockers = list(blockers)
     try:
-        observed = freshness(state, ledger_path)
+        observed, declared_count = observe_delivery(state, ledger_path)
     except (OSError, ValueError) as error:
         observed = None
         block(True, 'cannot verify delivered file freshness: ' + str(error))
@@ -616,9 +634,9 @@ def readiness(state, ledger_path=None):
               'missing or stale final content binding; record-review after verifying declared files: ' + scope)
     for predecessor, _, scope in final_dissent(state, d, authority, fresh_review):
         block(True, 'unresolved final verification rejection: ' + predecessor + '/' + scope)
-    declared_count = (len(observed['files']) if observed is not None else
-                      len({portable_path(value).as_posix() for value in state.get('delivery_files', [])
-                           + [value for item in state['work_items'] for value in item['files']]}))
+    if observed is None:
+        declared_count = len({portable_path(value).as_posix() for value in state.get('delivery_files', [])
+                              + [value for item in state['work_items'] for value in item['files']]})
     coverage = {'scope': 'declared_files_only', 'declared_file_count': declared_count,
                 'status': 'UNAVAILABLE' if observed is None else 'EMPTY' if not declared_count else 'OBSERVED',
                 'posix_executable_bits': os.name == 'posix',
@@ -821,7 +839,7 @@ def initialize(path, candidate, reason='initial baseline'):
         require('audit' not in state and 'revision' not in state, 'init revision/audit are helper-managed')
         state.update(revision=0, audit=[])
         event(state, 'init', reason)
-        validate(state)
+        validate_review_write(state, path)
         validate_new_cancellations(state)
         bind_new_reviews(state, ledger_path=path)
         result = readiness(state, path)

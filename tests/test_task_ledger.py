@@ -1433,6 +1433,78 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(result['file_coverage']['declared_file_count'], 1)
         self.assertTrue(any('stale final content binding' in item for item in result['blockers']))
 
+    @unittest.skipUnless(sys.platform == 'win32', 'native Windows file identity')
+    def test_windows_case_alias_counts_once_without_changing_review_binding(self):
+        delivered = self.root / 'Report.txt'
+        alias = self.root / 'report.txt'
+        data = b'original bytes'
+        delivered.write_bytes(data)
+        if not alias.exists():
+            self.skipTest('fixture directory does not support case aliases')
+        self.assertTrue(delivered.samefile(alias))
+
+        state = self.initial()
+        state['delivery_files'] = [alias.name]
+        state['work_items'] = [{'id': 'job', 'owner': 'writer', 'status': 'DONE',
+                                'files': [delivered.name]}]
+        self.review(state)
+        result = ledger.initialize(self.path, state)
+        self.assertEqual(result['delivery'], 'PASS')
+        self.assertEqual(result['file_coverage']['declared_file_count'], 1)
+        saved = ledger.read_json(self.path)
+        binding = saved['reviews'][0]['freshness']
+        self.assertEqual(set(binding), {'files', 'work'})
+        self.assertEqual([entry['path'] for entry in binding['files']], ['Report.txt', 'report.txt'])
+        self.assertEqual(binding['work'][0]['files'], ['Report.txt'])
+        for entry in binding['files']:
+            self.assertEqual(set(entry), {'path', 'sha256', 'type', 'executable_bits'})
+
+        native_fstat = os.fstat
+        with mock.patch.object(os, 'fstat', side_effect=lambda fd: mock.Mock(
+                st_mode=native_fstat(fd).st_mode, st_ino=0, st_dev=0)):
+            result = ledger.readiness(saved, self.path)
+            self.assertEqual(result['file_coverage']['declared_file_count'], 2)
+            self.assertEqual(result['delivery'], 'PASS')
+
+        replacement = self.root / 'replacement.txt'
+        replacement.write_bytes(data)
+        self.assertFalse(replacement.samefile(delivered))
+        replacement.replace(delivered)
+        result = ledger.readiness(saved, self.path)
+        self.assertEqual(result['file_coverage']['declared_file_count'], 1)
+        self.assertEqual(result['delivery'], 'PASS')  # Same bytes/path, new file identity.
+
+        delivered.rename(self.root / 'moved.txt')
+        result = ledger.readiness(saved, self.path)
+        self.assertEqual(result['file_coverage']['declared_file_count'], 2)  # Both missing.
+        self.assertEqual(result['file_coverage']['status'], 'OBSERVED')
+        self.assertEqual(result['delivery'], 'HOLD')
+        self.assertEqual(ledger.read_json(self.path), saved)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'native Windows case-sensitive names')
+    def test_windows_distinct_case_sensitive_files_count_separately(self):
+        directory = self.root / 'case-sensitive'
+        directory.mkdir()
+        try:
+            enabled = subprocess.run(['fsutil', 'file', 'setCaseSensitiveInfo', str(directory), 'enable'],
+                                     capture_output=True, text=True, timeout=15)
+        except FileNotFoundError:
+            self.skipTest('fsutil unavailable')
+        if enabled.returncode:
+            self.skipTest('fixture case sensitivity unavailable: ' + (enabled.stderr or enabled.stdout).strip())
+        first, second = directory / 'Report.txt', directory / 'report.txt'
+        first.write_bytes(b'identical bytes')
+        with second.open('xb') as stream:
+            stream.write(b'identical bytes')
+        self.assertFalse(first.samefile(second))
+
+        state = self.initial()
+        state['delivery_files'] = [path.relative_to(self.root).as_posix() for path in (first, second)]
+        self.review(state)
+        result = ledger.initialize(self.path, state)
+        self.assertEqual(result['delivery'], 'PASS')
+        self.assertEqual(result['file_coverage']['declared_file_count'], 2)
+
     def test_metadata_binding_requires_reverification_of_older_byte_only_review(self):
         state, _ = self.declared_review(status='DONE')
         binding = state['reviews'][-1]['freshness']['files'][0]
@@ -1680,6 +1752,49 @@ class LedgerTests(unittest.TestCase):
             with self.subTest(filename=filename), self.assertRaises(ValueError):
                 ledger.initialize(self.path, state)
             self.assertFalse(self.path.exists())
+
+    def test_store_declaration_preflight_and_legacy_repair_without_reviews(self):
+        for collection, filename in (('delivery_files', 'ledger.json'), ('work_items', 'ledger.json.lock')):
+            with self.subTest(collection=collection, filename=filename):
+                path = self.root / collection / 'ledger.json'
+                relative = f'{collection}/{filename}'
+                declarations = {collection: [relative] if collection == 'delivery_files' else [
+                    {'id': 'job', 'owner': 'writer', 'status': 'DONE', 'files': [relative]}]}
+                message = 'ledger and lock cannot be delivered files'
+                with self.assertRaisesRegex(ValueError, message):
+                    ledger.initialize(path, {**self.initial(), **declarations})
+                self.assertFalse(path.exists())
+
+                ledger.initialize(path, self.initial())
+                before = path.read_bytes()
+                legacy = {**ledger.read_json(path), **declarations}
+                with self.assertRaisesRegex(ValueError, message):
+                    ledger.update(path, legacy, 0, 'reject invalid declarations without reviews')
+                self.assertEqual(path.read_bytes(), before)
+
+                path.write_text(json.dumps(legacy), encoding='utf-8')
+                checked = subprocess.run([sys.executable, str(HELPER), 'check', '--ledger', str(path)],
+                                         capture_output=True, text=True, timeout=15)
+                self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+                result = json.loads(checked.stdout)
+                self.assertTrue(result['valid'])
+                self.assertEqual(result['delivery'], 'HOLD')
+                self.assertEqual(result['file_coverage']['status'], 'UNAVAILABLE')
+                self.assertTrue(any(message in item for item in result['blockers']))
+
+                repaired = ledger.read_json(path)
+                if collection == 'work_items':
+                    repaired['work_items'][0]['files'] = ['not-created.txt']
+                else:
+                    repaired['delivery_files'] = ['not-created.txt']
+                self.review(repaired)
+                result = ledger.update(path, repaired, 0, 'repair old invalid declaration')
+                self.assertEqual(result['delivery'], 'PASS')
+                self.assertEqual(result['revision'], 1)
+                self.assertEqual(result['file_coverage']['declared_file_count'], 1)
+                saved = ledger.read_json(path)
+                self.assertEqual(saved['audit'][:-1], legacy['audit'])
+                self.assertEqual(saved['reviews'][0]['freshness']['files'][0]['type'], 'missing')
 
     def test_delivery_reparse_point_ancestor_holds_even_without_symlink_flag(self):
         state, _ = self.declared_review(status='DONE')

@@ -10,13 +10,13 @@ This task uses actual unmodified source from coding-team-codex `6055037c`, not n
 
 SOLO used one coder and self-checks. AUTO added independent final QA. FULL_TEAM obtained three independent initial s1/p1 plan verdicts, recorded gate PASS in PLAN.json, then handed separate ledger/export files to two Developers concurrently and reused the independent QA for the stable integrated result. Extra plan/role handoffs count as dispatches, not additional people. The unmodified baseline fails acceptance.
 
-Windows lacked privileges for five actual symlink tests; do not report 15/15 from those local runs. Developer/QA reports separately distinguish native junction probes and simulated symlink metadata. The published-implementation regression requires all 15 tests to pass without skips on non-Windows hosts. A successful replay verifies the frozen implementations, not a new model run.
+In the historical local Windows runs above, the host lacked the privilege to create symlinks: 10 checks passed and five were skipped, not 15/15. Developer/QA reports separately distinguish native junction probes and simulated symlink metadata. CI runs the published-implementation regression on Windows only (`windows-latest`, Python 3.11 and 3.13). A successful replay verifies the frozen implementations, not a new model run.
 
 ```text
 python benchmarks/repository-maintenance/score.py --workspace benchmarks/repository-maintenance/results/full_team
 ```
 
-The scorer requires the exact inventory of 15 frozen test IDs, each run once. `accepted` requires all 15 to succeed. If a published symlink check skips because symlinks are unavailable, the scorer can still exit 0 with `passed_available_checks: true` and `accepted: false`; `coverage_limits` gives the skip detail. Expected failures are reported as failures and give exit 1.
+The scorer requires the exact inventory of 15 frozen test IDs, each run once. If all 15 succeed, it exits 0 with `passed_available_checks: true` and `accepted: true`. On Windows, if the only non-passing outcomes are published symlink checks that skip because symlinks are unavailable, it still exits 0 with `passed_available_checks: true`, but `accepted: false`. For that result, `coverage_limits` lists the skip reasons and `missing_successful_ids` lists the skipped test IDs. Expected failures are reported as failures and give exit 1.
 
 The participants were separate native subagents, given the same baseline and no coordinator acceptance or peer-mode outputs. Isolation was instruction-scoped. Source/script snapshots, author reports, independent QA reports and the full-team plan gate are published; full tool/model transcripts are not. Self-check source files are not bundled. Root recorded delivery and gate observations, but reliable comparative elapsed times, token costs and observed model metadata were unavailable and remain null. No repair was made after hidden acceptance feedback.
 

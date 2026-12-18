@@ -111,11 +111,35 @@ class RepositoryMaintenanceTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), '')
 
     def test_all_frozen_ids_must_succeed_for_acceptance(self):
-        code, result = score_with_published_ids()
-        self.assertEqual(code, 0, result)
-        self.assertEqual(result['tests_run'], 15)
-        self.assertTrue(result['accepted'])
-        self.assertTrue(result['passed_available_checks'])
+        permission_error = 'symlink unavailable: [WinError 1314] A required privilege is not held by the client'
+        denied_links = {
+            'test_broken_link_rejected': r'C:\fixture\skill\scripts\broken',
+            'test_in_root_link_also_rejected': r'C:\fixture\skill\scripts\copy',
+            'test_linked_directory_rejected': r'C:\fixture\skill\references',
+            'test_linked_entry_rejected_before_destination': r'C:\fixture\skill\SKILL.md',
+            'test_nested_outside_link_rejected': r'C:\fixture\skill\scripts\secret.json',
+        }
+        for symlinks_available in (True, False):
+            with self.subTest(symlinks_available=symlinks_available):
+                skip_details = {} if symlinks_available else {
+                    method: f'{permission_error}: {link!r}' for method, link in denied_links.items()
+                }
+                changes = '\n'.join(
+                    f'SafeExport.{method} = unittest.skip({detail!r})(SafeExport.{method})'
+                    for method, detail in skip_details.items()
+                )
+                code, result = score_with_published_ids(changes)
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result['tests_run'], 15)
+                self.assertIs(result['passed_available_checks'], True)
+                self.assertIs(result['accepted'], symlinks_available)
+                self.assertEqual(result['skipped'], 0 if symlinks_available else 5)
+                self.assertEqual(result['coverage_limits'], [
+                    skip_details[method] for method in sorted(skip_details)
+                ])
+                self.assertEqual(result['missing_successful_ids'], [
+                    f'maintenance_acceptance.SafeExport.{method}' for method in sorted(skip_details)
+                ])
 
     def test_fourteen_published_passes_and_one_expected_failure_are_rejected(self):
         code, result = score_with_published_ids('''
