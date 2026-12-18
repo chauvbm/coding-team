@@ -534,6 +534,36 @@ class LedgerTests(unittest.TestCase):
         self.assertIn('missing current applicable approval: FinalQA/all', result['gate_blockers'])
         self.assertIn('unresolved material issue: bug', result['gate_blockers'])
 
+    def test_legacy_handoff_replay_checks_a_linear_number_of_audit_contexts(self):
+        initial = self.initial()
+        self.transfer(initial)
+        initial['review_deadlines']['QA/all']['role'] = initial['transfers'][0]['role'] = 'FinalQA'
+        rejection = self.review(initial, person='original', verdict='REJECTED')
+        self.review(initial, person='independent')
+        ledger.initialize(self.path, initial)
+        state = ledger.read_json(self.path)
+        first = state['audit'][0]
+        count = 80
+        for position in range(1, count):
+            state['baseline'] = dict(first['baseline'], snapshot=f'legacy-{position}')
+            review = self.review(state, person='independent', freshness=state['reviews'][1]['freshness'])
+            state['audit'].append(dict(first, id=f'r{position}', revision=position, action='update',
+                                       baseline=state['baseline'], reviews_appended=[review['id']],
+                                       transfers_appended=[], final_dissent_carried=[rejection['id']]))
+        state['revision'] = count - 1
+        self.path.write_text(json.dumps(state), encoding='utf-8')
+
+        with mock.patch.object(ledger, 'audited_review_context', wraps=ledger.audited_review_context) as context:
+            result = ledger.readiness(state, self.path)
+        self.assertEqual((result['delivery'], result['blockers']),
+                         ('HOLD', ['unresolved final verification rejection: original/all']))
+        self.assertLessEqual(context.call_count, 8 * count)
+
+        successor = self.review(state, person='successor')
+        result = ledger.mutate(self.path, 'record-review', count - 1, 'successor reassesses current duty', successor)
+        self.assertEqual((result['delivery'], result['blockers']), ('PASS', []))
+        self.assertEqual(ledger.read_json(self.path)['audit'][:-1], state['audit'])
+
     def test_original_reviewer_can_resolve_carried_dissent_after_successor_becomes_writer(self):
         state = self.initial()
         rejection = self.review(state, 'FinalQA', 'original', verdict='REJECTED')
@@ -688,7 +718,7 @@ class LedgerTests(unittest.TestCase):
                 else:
                     del entry['baseline']['writers']
                 for entry in legacy['audit']:
-                    for key in ('reviews_appended', 'transfers_appended', 'final_dissent_carried'):
+                    for key in ('reviews_appended', 'transfers_appended', 'final_dissent_carried', 'final_dissent_version'):
                         entry.pop(key, None)
                 self.path.write_text(json.dumps(legacy), encoding='utf-8')
 
@@ -713,7 +743,7 @@ class LedgerTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 legacy = copy.deepcopy(saved)
                 for entry in legacy['audit']:
-                    for key in ('reviews_appended', 'transfers_appended', 'final_dissent_carried'):
+                    for key in ('reviews_appended', 'transfers_appended', 'final_dissent_carried', 'final_dissent_version'):
                         entry.pop(key, None)
                 first = legacy['audit'][0]
                 if bad in ('spec', 'plan', 'snapshot', 'writers'):
@@ -775,7 +805,7 @@ class LedgerTests(unittest.TestCase):
                          'missing deadlines'):
                 with self.subTest(role=role, flaw=flaw):
                     legacy = copy.deepcopy(saved)
-                    del legacy['audit'][1]['final_dissent_carried']
+                    del legacy['audit'][1]['final_dissent_carried'], legacy['audit'][1]['final_dissent_version']
                     old_event = legacy['audit'][0]
                     self.assertIn(rejection['id'], old_event['reviews_appended'])
                     self.assertIn(stale['id'], old_event['reviews_appended'])
@@ -833,6 +863,7 @@ class LedgerTests(unittest.TestCase):
                             del legacy['audit'][0]['review_deadlines']
                         else:
                             legacy['audit'][0]['counters']['recoveries'] = []
+                        del legacy['audit'][1]['final_dissent_version']
                         if checkpoint:
                             legacy['audit'][1]['final_dissent_carried'] = [actual['id'], unrelated['id']]
                         else:
@@ -880,6 +911,8 @@ class LedgerTests(unittest.TestCase):
                 ledger.update(path, state, 1, 'historic rollover')
 
                 legacy = ledger.read_json(path)
+                for entry in legacy['audit'][1:]:
+                    del entry['final_dissent_version']
                 del legacy['audit'][1]['final_dissent_carried'], legacy['audit'][1]['review_deadlines']
                 legacy['audit'][2]['final_dissent_carried'] = [bogus['id']]
                 path.write_text(json.dumps(legacy), encoding='utf-8')
@@ -894,6 +927,503 @@ class LedgerTests(unittest.TestCase):
                 self.assertEqual(current['audit'][:3], legacy['audit'])
                 self.assertEqual(current['audit'][-1]['final_dissent_carried'],
                                  [] if settled else [genuine['id']])
+
+    def assert_legacy_duty_lifecycle(self, path, legacy, rejected):
+        path.write_text(json.dumps(legacy), encoding='utf-8')
+        blocker = 'unresolved final verification rejection: ' + rejected['reviewer'] + '/all'
+        self.assertEqual(ledger.readiness(ledger.read_json(path), path)['blockers'], [blocker])
+        candidate = copy.deepcopy(legacy)
+        candidate['baseline']['snapshot'] = 'recovered'
+        self.review(candidate, person='independent')
+        self.assertEqual(ledger.update(path, candidate, candidate['revision'], 'carry recovered dissent')
+                         ['blockers'], [blocker])
+        rolled = ledger.read_json(path)
+        self.assertTrue(ledger.same_json(rolled['audit'][:-1], legacy['audit']))
+        self.assertTrue(ledger.same_json(rolled['reviews'][:-1], legacy['reviews']))
+        self.assertEqual(rolled['audit'][-1]['final_dissent_carried'], [rejected['id']])
+        fresh = self.review(rolled, rejected['role'], rejected['reviewer'])
+        self.assertEqual(ledger.mutate(path, 'record-review', rolled['revision'], 'direct reassessment', fresh)
+                         ['delivery'], 'PASS')
+        for snapshot in ('settled-1', 'settled-2'):
+            state = ledger.read_json(path)
+            state['baseline']['snapshot'] = snapshot
+            self.review(state, person='independent')
+            self.assertEqual(ledger.update(path, state, state['revision'], 'retain settlement')['delivery'], 'PASS')
+            self.assertEqual(ledger.read_json(path)['audit'][-1]['final_dissent_carried'], [])
+
+    def test_partial_baseline_without_policy_cannot_erase_original_self_check(self):
+        initial = self.initial()
+        initial['baseline']['verification'] = 'self_check'
+        rejected = self.review(initial, 'SelfCheck', 'writer', verdict='REJECTED')
+        ledger.initialize(self.path, initial)
+        for snapshot in ('upgraded', 'advanced'):
+            state = ledger.read_json(self.path)
+            state['baseline'].update(snapshot=snapshot, verification='independent_final_qa')
+            self.review(state, person='independent')
+            ledger.update(self.path, state, state['revision'], 'roll historical duty')
+        saved = ledger.read_json(self.path)
+        for checkpoints in ((), (['review-0'],), ([],), (['review-0'], [])):
+            with self.subTest(checkpoints=checkpoints):
+                legacy = copy.deepcopy(saved)
+                first = legacy['audit'][0]
+                first['baseline'] = {key: first['baseline'][key] for key in ('spec', 'plan', 'snapshot')}
+                del first['reviews_appended'], first['transfers_appended']
+                for index, entry in enumerate(legacy['audit'][1:]):
+                    entry.pop('final_dissent_version', None)
+                    if index < len(checkpoints):
+                        entry['final_dissent_carried'] = checkpoints[index]
+                    else:
+                        entry.pop('final_dissent_carried')
+                self.assert_legacy_duty_lifecycle(self.path, legacy, rejected)
+
+    def test_historical_known_policy_filters_wrong_roles_without_other_context(self):
+        initial = self.initial()
+        self.review(initial, 'SelfCheck', 'unrelated', verdict='REJECTED')
+        self.review(initial, person='independent')
+        ledger.initialize(self.path, initial)
+        state = ledger.read_json(self.path)
+        state['baseline']['snapshot'] = 'advanced'
+        self.review(state, person='independent')
+        ledger.update(self.path, state, 0, 'old rollover')
+        saved = ledger.read_json(self.path)
+        for flaw in ('legacy default', 'missing writers', 'malformed recovery'):
+            with self.subTest(flaw=flaw):
+                legacy = copy.deepcopy(saved)
+                first, second = legacy['audit']
+                second.pop('final_dissent_version', None)
+                second['final_dissent_carried'] = ['review-0']
+                if flaw == 'missing writers':
+                    first['baseline']['verification'] = 'independent_final_qa'
+                    first['baseline'].pop('writers')
+                    del first['reviews_appended'], first['transfers_appended']
+                if flaw == 'malformed recovery':
+                    first['baseline']['verification'] = 'independent_final_qa'
+                    first['counters']['recoveries'] = []
+                self.assertEqual(ledger.readiness(legacy, self.path)['delivery'], 'PASS')
+
+    def test_displaced_dissent_requires_observed_outgoing_file_settlement(self):
+        deliverable = self.root / 'out.txt'
+        for boundary, drift, advanced in ((False, 'changed', False), (False, 'restored', True),
+                                          (False, None, False), (True, None, True)):
+            with self.subTest(boundary=boundary, drift=drift, advanced=advanced):
+                path = self.root / f'displaced-{boundary}-{drift}-{advanced}.json'
+                deliverable.write_bytes(b'approved')
+                initial = self.initial()
+                initial['delivery_files'] = [deliverable.name]
+                initial['baseline']['verification'] = 'self_check'
+                genuine = self.review(initial, 'SelfCheck', 'writer', verdict='REJECTED')
+                self.review(initial, 'SelfCheck', 'writer')
+                self.assertEqual(ledger.initialize(path, initial)['delivery'], 'PASS')
+                if drift:
+                    deliverable.write_bytes(b'changed before rollover')
+                state = ledger.read_json(path)
+                state['baseline'].update(verification='independent_final_qa', snapshot='tree2')
+                bogus = self.review(state, 'SelfCheck', 'writer', verdict='REJECTED')
+                self.review(state, person='independent')
+                ledger.update(path, state, 0, 'upgrade verification')
+                for snapshot in ('tree3', 'tree4') if advanced else ('tree3',):
+                    state = ledger.read_json(path)
+                    state['baseline']['snapshot'] = snapshot
+                    self.review(state, person='independent')
+                    ledger.update(path, state, state['revision'], 'old rollover')
+                legacy = ledger.read_json(path)
+                for entry in legacy['audit']:
+                    entry.pop('final_dissent_version', None)
+                if not boundary:
+                    del legacy['audit'][1]['final_dissent_carried']
+                del legacy['audit'][1]['review_deadlines']
+                legacy['audit'][2]['final_dissent_carried'] = [bogus['id']]
+                if advanced:
+                    legacy['audit'][3]['final_dissent_carried'] = []
+                # Even files which now match the original approval do not prove
+                # what the helper could observe on the old outgoing tuple.
+                if drift == 'restored':
+                    deliverable.write_bytes(b'approved')
+                    path.write_text(json.dumps(legacy), encoding='utf-8')
+                    state = ledger.read_json(path)
+                    fresh = self.review(state, person='independent')
+                    ledger.mutate(path, 'record-review', state['revision'], 'bind live independent QA', fresh)
+                    legacy = ledger.read_json(path)
+                if boundary:
+                    path.write_text(json.dumps(legacy), encoding='utf-8')
+                    self.assertEqual(ledger.readiness(legacy, path)['delivery'], 'PASS')
+                else:
+                    self.assert_legacy_duty_lifecycle(path, legacy, genuine)
+
+    def test_empty_checkpoint_cannot_settle_inherited_unknown_duty_after_file_drift(self):
+        deliverable = self.root / 'result.txt'
+        deliverable.write_bytes(b'approved')
+        initial = self.initial()
+        initial['delivery_files'] = [deliverable.name]
+        initial['baseline']['verification'] = 'self_check'
+        rejection = self.review(initial, 'SelfCheck', 'writer', verdict='REJECTED')
+        ledger.initialize(self.path, initial)
+        state = ledger.read_json(self.path)
+        state['baseline'].update(verification='independent_final_qa', snapshot='tree2')
+        self.review(state, person='independent')
+        self.assertEqual(ledger.update(self.path, state, 0, 'carry into upgraded baseline')['delivery'], 'HOLD')
+
+        state = ledger.read_json(self.path)
+        approval = self.review(state, 'SelfCheck', 'writer')
+        self.assertEqual(ledger.mutate(self.path, 'record-review', 1, 'observe original content', approval)
+                         ['delivery'], 'PASS')
+        deliverable.write_bytes(b'drift before second rollover')
+        state = ledger.read_json(self.path)
+        state['baseline']['snapshot'] = 'tree3'
+        self.review(state, person='independent')
+        self.assertEqual(ledger.update(self.path, state, 2, 'observe drift at rollover')['delivery'], 'HOLD')
+        legacy = ledger.read_json(self.path)
+        self.assertEqual(legacy['audit'][1]['final_dissent_carried'], [rejection['id']])
+        self.assertEqual(legacy['audit'][3]['final_dissent_carried'], [rejection['id']])
+        self.assertIn('freshness', next(r for r in legacy['reviews'] if r['id'] == approval['id']))
+        origin = legacy['audit'][0]
+        origin['baseline'] = {key: origin['baseline'][key] for key in ('spec', 'plan', 'snapshot')}
+        del origin['reviews_appended'], origin['transfers_appended']
+        del legacy['audit'][1]['final_dissent_version'], legacy['audit'][3]['final_dissent_version']
+        legacy['audit'][3]['final_dissent_carried'] = []  # Old helper filtered the inherited rejection.
+        self.assert_legacy_duty_lifecycle(self.path, legacy, rejection)
+
+    def test_filtered_legacy_carry_does_not_prove_settlement_of_the_same_duty(self):
+        deliverable = self.root / 'result.txt'
+        deliverable.write_bytes(b'approved')
+        initial = self.initial()
+        initial['delivery_files'] = [deliverable.name]
+        initial['baseline']['verification'] = 'self_check'
+        rejection = self.review(initial, 'SelfCheck', 'writer', verdict='REJECTED')
+        ledger.initialize(self.path, initial)
+
+        state = ledger.read_json(self.path)
+        state['baseline'].update(verification='independent_final_qa', snapshot='tree2')
+        wrong_role = self.review(state, 'SelfCheck', 'writer', verdict='REJECTED')
+        self.review(state, person='independent')
+        self.assertEqual(ledger.update(self.path, state, 0, 'carry into upgraded baseline')['delivery'], 'HOLD')
+        state = ledger.read_json(self.path)
+        approval = self.review(state, 'SelfCheck', 'writer')
+        self.assertEqual(ledger.mutate(self.path, 'record-review', 1, 'observe original content', approval)
+                         ['delivery'], 'PASS')
+        deliverable.write_bytes(b'drift after approval')
+
+        state = ledger.read_json(self.path)
+        state['baseline']['snapshot'] = 'tree3'
+        self.review(state, person='independent')
+        self.assertEqual(ledger.update(self.path, state, 2, 'observe drift at rollover')['delivery'], 'HOLD')
+        legacy = ledger.read_json(self.path)
+        self.assertEqual(legacy['audit'][1]['final_dissent_carried'], [rejection['id']])
+        self.assertEqual(legacy['audit'][3]['final_dissent_carried'], [rejection['id']])
+        del legacy['audit'][1]['final_dissent_version'], legacy['audit'][3]['final_dissent_version']
+        legacy['audit'][3]['final_dissent_carried'] = [wrong_role['id']]
+        self.path.write_text(json.dumps(legacy), encoding='utf-8')
+
+        check = subprocess.run([sys.executable, str(HELPER), 'check', '--ledger', str(self.path)],
+                               capture_output=True, text=True, timeout=15)
+        self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+        self.assertEqual(json.loads(check.stdout)['blockers'], ['unresolved final verification rejection: writer/all'])
+        self.assert_legacy_duty_lifecycle(self.path, legacy, rejection)
+
+    def test_exact_outgoing_checkpoint_can_settle_legacy_untracked_initial_review(self):
+        deliverable = self.root / 'result.txt'
+        deliverable.write_bytes(b'approved')
+        initial = self.initial()
+        initial['delivery_files'] = [deliverable.name]
+        self.review(initial, person='originator', verdict='REJECTED')
+        self.review(initial, person='originator')
+        self.assertEqual(ledger.initialize(self.path, initial)['delivery'], 'PASS')
+        state = ledger.read_json(self.path)
+        state['baseline']['snapshot'] = 'tree2'
+        self.review(state, person='independent')
+        self.assertEqual(ledger.update(self.path, state, 0, 'observe unchanged outgoing files')['delivery'], 'PASS')
+        legacy = ledger.read_json(self.path)
+        self.assertEqual(legacy['audit'][1]['final_dissent_carried'], [])
+        del legacy['audit'][0]['reviews_appended'], legacy['audit'][0]['transfers_appended']
+        del legacy['audit'][1]['final_dissent_version']
+        self.path.write_text(json.dumps(legacy), encoding='utf-8')
+        self.assertEqual(ledger.readiness(legacy, self.path)['delivery'], 'PASS')
+        # A review-time binding alone cannot settle this real-file duty.
+        del legacy['audit'][1]['final_dissent_carried']
+        self.assertEqual(ledger.readiness(legacy, self.path)['blockers'],
+                         ['unresolved final verification rejection: originator/all'])
+
+    def test_legacy_checkpoint_preserves_rejection_missing_its_append_record(self):
+        state = self.start()
+        state['baseline']['snapshot'] = 'tree2'
+        self.review(state, person='independent')
+        ledger.update(self.path, state, 0, 'introduce a managed tuple')
+
+        state = ledger.read_json(self.path)
+        rejection = self.review(state, person='originator', verdict='REJECTED')
+        ledger.mutate(self.path, 'record-review', 1, 'record the actual rejection', rejection)
+        state = ledger.read_json(self.path)
+        state['baseline']['snapshot'] = 'tree3'
+        self.review(state, person='independent')
+        ledger.update(self.path, state, 2, 'carry the actual rejection')
+        legacy = ledger.read_json(self.path)
+        self.assertEqual(legacy['audit'][3]['final_dissent_carried'], [rejection['id']])
+        self.assertEqual(legacy['audit'][2].pop('reviews_appended'), [rejection['id']])
+        # Do not silently normalize legacy JSON number representations.
+        legacy['audit'][1]['revision'] = 1.0
+        legacy['audit'][3]['revision'] = 3.0
+        del legacy['audit'][1]['final_dissent_version'], legacy['audit'][3]['final_dissent_version']
+        self.assert_legacy_duty_lifecycle(self.path, legacy, rejection)
+
+    def test_audited_successor_can_resolve_legacy_carry_without_rejection_append_record(self):
+        delivered = self.root / 'out.txt'
+        delivered.write_bytes(b'reviewed content')
+        initial = self.initial()
+        initial['delivery_files'] = [delivered.name]
+        ledger.initialize(self.path, initial)
+        state = ledger.read_json(self.path)
+        state['baseline']['snapshot'] = 'tree2'
+        self.review(state, person='independent')
+        ledger.update(self.path, state, 0, 'introduce the rejection tuple')
+        state = ledger.read_json(self.path)
+        rejection = self.review(state, person='original', verdict='REJECTED')
+        ledger.mutate(self.path, 'record-review', 1, 'record the actual rejection', rejection)
+        state = ledger.read_json(self.path)
+        self.transfer(state)
+        state['review_deadlines']['QA/all']['role'] = 'FinalQA'
+        state['transfers'][0].update(role='FinalQA', snapshot='tree2')
+        ledger.update(self.path, state, 2, 'record the separate scoped appointment')
+        for snapshot in ('tree3', 'tree4'):
+            state = ledger.read_json(self.path)
+            state['baseline']['snapshot'] = snapshot
+            self.review(state, person='independent')
+            ledger.update(self.path, state, state['revision'], 'carry the pending rejection')
+
+        saved = ledger.read_json(self.path)
+        self.assertEqual(saved['audit'][2].pop('reviews_appended'), [rejection['id']])
+        self.assertEqual([e['final_dissent_carried'] for e in saved['audit'][-2:]], [[rejection['id']]] * 2)
+        blocker = 'unresolved final verification rejection: original/all'
+        for flaw in ('missing appointment', 'unused attempt', 'late review', 'conflicting policy', 'unknown tuple', None):
+            with self.subTest(flaw=flaw):
+                legacy = copy.deepcopy(saved)
+                if flaw in ('missing appointment', 'unused attempt', 'late review', None):
+                    for event in legacy['audit']:
+                        event.pop('final_dissent_version', None)
+                if flaw == 'missing appointment':
+                    del legacy['audit'][3]['transfers_appended']
+                elif flaw == 'unused attempt':
+                    legacy['audit'][3]['counters']['recoveries']['QA/all']['used'] = 0
+                    legacy['audit'][3]['counters']['recovery_total']['used'] = 0
+                elif flaw == 'conflicting policy':
+                    legacy['audit'][1]['baseline']['verification'] = 'self_check'
+                elif flaw == 'unknown tuple':
+                    del legacy['audit'][0]['baseline']['snapshot']
+                    historical = next(r for r in legacy['reviews'] if r['id'] == rejection['id'])
+                    historical['snapshot'] = 'unrecorded-version'
+                self.path.write_text(json.dumps(legacy), encoding='utf-8')
+                self.assertEqual(ledger.readiness(legacy, self.path)['blockers'], [blocker])
+                options = {'verified_at': '2026-10-31T10:02:00+00:00'} if flaw == 'late review' else {}
+                successor = self.review(legacy, person='successor', **options)
+                command = self.narrow_cli('record-review', 5, successor)
+                self.assertEqual(command.returncode, 0, command.stdout + command.stderr)
+                result = json.loads(command.stdout)
+                self.assertEqual((result['delivery'], result['blockers']),
+                                 ('HOLD', [blocker]) if flaw else ('PASS', []))
+
+        for snapshot in ('tree5', 'tree6'):
+            state = ledger.read_json(self.path)
+            state['baseline']['snapshot'] = snapshot
+            self.review(state, person='independent')
+            self.assertEqual(ledger.update(self.path, state, state['revision'], 'retain observed settlement')
+                             ['delivery'], 'PASS')
+            self.assertEqual(ledger.read_json(self.path)['audit'][-1]['final_dissent_carried'], [])
+
+    def test_versioned_carry_stays_open_when_a_later_tuple_matches_legacy_dissent(self):
+        delivered = self.root / 'out.txt'
+        delivered.write_bytes(b'reviewed content')
+        initial = self.initial()
+        initial['delivery_files'] = [delivered.name]
+        initial['baseline']['verification'] = 'self_check'
+        rejection = self.review(initial, 'SelfCheck', 'writer', verdict='REJECTED')
+        ledger.initialize(self.path, initial)
+        state = ledger.read_json(self.path)
+        state['baseline'].update(snapshot='tree2', verification='independent_final_qa')
+        self.review(state, person='independent')
+        ledger.update(self.path, state, 0, 'upgrade the verification policy')
+
+        legacy = ledger.read_json(self.path)
+        del legacy['audit'][0]['baseline']['snapshot']
+        del legacy['audit'][0]['reviews_appended'], legacy['audit'][0]['transfers_appended']
+        del legacy['audit'][1]['final_dissent_version']
+        self.assertEqual(legacy['audit'][1]['final_dissent_carried'], [rejection['id']])
+        self.path.write_text(json.dumps(legacy), encoding='utf-8')
+        blocker = 'unresolved final verification rejection: writer/all'
+        self.assertEqual(ledger.readiness(legacy, self.path)['blockers'], [blocker])
+
+        for snapshot in ('tree3', 'tree1', 'tree4'):
+            with self.subTest(snapshot=snapshot):
+                state = ledger.read_json(self.path)
+                state['baseline']['snapshot'] = snapshot
+                self.review(state, person='independent')
+                result = ledger.update(self.path, state, state['revision'], 'roll unsettled dissent')
+                self.assertEqual((result['delivery'], result['blockers']), ('HOLD', [blocker]))
+                saved = ledger.read_json(self.path)
+                self.assertEqual(saved['audit'][-1]['final_dissent_version'], ledger.FINAL_DISSENT_VERSION)
+                self.assertEqual(saved['audit'][-1]['final_dissent_carried'], [rejection['id']])
+                self.assertEqual(saved['audit'][:len(legacy['audit'])], legacy['audit'])
+                self.assertEqual(saved['reviews'][0], legacy['reviews'][0])
+
+        state = ledger.read_json(self.path)
+        fresh = self.review(state, 'SelfCheck', 'writer')
+        self.assertEqual(ledger.mutate(self.path, 'record-review', state['revision'], 'direct reassessment', fresh)
+                         ['delivery'], 'PASS')
+        for snapshot in ('tree5', 'tree6'):
+            state = ledger.read_json(self.path)
+            state['baseline']['snapshot'] = snapshot
+            self.review(state, person='independent')
+            self.assertEqual(ledger.update(self.path, state, state['revision'], 'retain observed settlement')
+                             ['delivery'], 'PASS')
+            self.assertEqual(ledger.read_json(self.path)['audit'][-1]['final_dissent_carried'], [])
+
+    def test_first_rollover_to_an_unrecorded_matching_tuple_keeps_legacy_dissent(self):
+        deliverable = self.root / 'out.txt'
+        deliverable.write_bytes(b'initial content')
+        initial = self.initial()
+        initial['delivery_files'] = [deliverable.name]
+        initial['baseline']['verification'] = 'self_check'
+        rejected = self.review(initial, 'SelfCheck', 'writer', verdict='REJECTED')
+        ledger.initialize(self.path, initial)
+        state = ledger.read_json(self.path)
+        state['baseline'].update(snapshot='tree2', verification='independent_final_qa')
+        self.review(state, person='independent')
+        ledger.update(self.path, state, 0, 'upgrade verification')
+
+        legacy = ledger.read_json(self.path)
+        del legacy['audit'][0]['baseline']['snapshot']
+        del legacy['audit'][0]['reviews_appended'], legacy['audit'][0]['transfers_appended']
+        del legacy['audit'][1]['final_dissent_version'], legacy['audit'][1]['final_dissent_carried']
+        self.path.write_text(json.dumps(legacy), encoding='utf-8')
+        blocker = 'unresolved final verification rejection: writer/all'
+        self.assertEqual(ledger.readiness(legacy, self.path)['blockers'], [blocker])
+
+        for snapshot in ('tree1', 'tree3'):
+            state = ledger.read_json(self.path)
+            state['baseline']['snapshot'] = snapshot
+            self.review(state, person='independent')
+            command = self.narrow_cli('update', state['revision'], state)
+            self.assertEqual(command.returncode, 0, command.stdout + command.stderr)
+            result = json.loads(command.stdout)
+            self.assertEqual((result['delivery'], result['blockers']), ('HOLD', [blocker]))
+            saved = ledger.read_json(self.path)
+            self.assertEqual(saved['audit'][:len(legacy['audit'])], legacy['audit'])
+            self.assertEqual(saved['audit'][-1]['final_dissent_carried'], [rejected['id']])
+
+        current = ledger.read_json(self.path)
+        fresh = self.review(current, 'SelfCheck', 'writer')
+        command = self.narrow_cli('record-review', current['revision'], fresh)
+        self.assertEqual(command.returncode, 0, command.stdout + command.stderr)
+        self.assertEqual(json.loads(command.stdout)['delivery'], 'PASS')
+
+    def test_old_checkpoint_cannot_carry_explicit_wrong_tuple_or_late_rejection(self):
+        for when in ('future import', 'too late'):
+            with self.subTest(when=when):
+                path = self.root / (when + '.json')
+                initial = self.initial()
+                if when == 'future import':
+                    rejected = self.review(initial, person='imported', snapshot='tree2', verdict='REJECTED')
+                ledger.initialize(path, initial)
+                state = ledger.read_json(path)
+                state['baseline']['snapshot'] = 'tree2'
+                if when == 'too late':
+                    rejected = self.review(state, person='imported', snapshot='tree3', verdict='REJECTED')
+                self.review(state, person='independent')
+                ledger.update(path, state, 0, 'introduce the current tuple')
+                state = ledger.read_json(path)
+                state['baseline']['snapshot'] = 'tree3'
+                self.review(state, person='independent')
+                ledger.update(path, state, 1, 'roll beyond the imported review')
+                legacy = ledger.read_json(path)
+                first, second, third = legacy['audit']
+                del second['final_dissent_version'], third['final_dissent_version']
+                if when == 'too late':
+                    # The real recording matches the rejection tuple, but a
+                    # checkpoint cannot claim its recording before that event.
+                    second['reviews_appended'].remove(rejected['id'])
+                    third['reviews_appended'].insert(0, rejected['id'])
+                    second['reviews_appended'] = []
+                third['final_dissent_carried'] = [rejected['id']]
+                if when == 'too late':
+                    # Limit the control to the outgoing checkpoint claim:
+                    # a real current rejection is rightly a duty in tree3.
+                    self.assertNotIn(rejected['id'],
+                                     ledger.audited_final_history(legacy, ledger.review_authority(
+                                         legacy, ledger.defaults()), {rejected['id']: (0, rejected)})[1][2])
+                else:
+                    self.assertEqual(ledger.readiness(legacy, path)['delivery'], 'PASS')
+                    legacy['baseline']['snapshot'] = 'tree4'
+                    self.review(legacy, person='independent')
+                    path.write_text(json.dumps({**legacy, 'baseline': third['baseline'],
+                                                'reviews': legacy['reviews'][:-1]}), encoding='utf-8')
+                    self.assertEqual(ledger.update(path, legacy, 2, 'do not carry explicit import')['delivery'],
+                                     'PASS')
+                    self.assertEqual(ledger.read_json(path)['audit'][-1]['final_dissent_carried'], [])
+
+    def test_later_legacy_checkpoint_does_not_revive_proven_settlement(self):
+        deliverable = self.root / 'result.txt'
+        deliverable.write_bytes(b'verified at the original rollover')
+        state = self.initial()
+        state['delivery_files'] = [deliverable.name]
+        rejection = self.review(state, person='originator', verdict='REJECTED')
+        self.review(state, person='originator')
+        ledger.initialize(self.path, state)
+        for snapshot in ('tree2', 'tree3'):
+            state = ledger.read_json(self.path)
+            state['baseline']['snapshot'] = snapshot
+            self.review(state, person='independent')
+            self.assertEqual(ledger.update(self.path, state, state['revision'], 'roll settled duty')
+                             ['delivery'], 'PASS')
+        saved = ledger.read_json(self.path)
+        for versioned_boundary in (False, True):
+            with self.subTest(versioned_boundary=versioned_boundary):
+                legacy = copy.deepcopy(saved)
+                self.assertEqual(legacy['audit'][1]['final_dissent_carried'], [])
+                if not versioned_boundary:
+                    del legacy['audit'][1]['final_dissent_version']
+                del legacy['audit'][2]['final_dissent_version']
+                legacy['audit'][2]['final_dissent_carried'] = [rejection['id']]
+                self.path.write_text(json.dumps(legacy), encoding='utf-8')
+                self.assertEqual(ledger.readiness(legacy, self.path)['delivery'], 'PASS')
+                legacy['baseline']['snapshot'] = 'tree4'
+                self.review(legacy, person='independent')
+                self.assertEqual(ledger.update(self.path, legacy, 2, 'do not revive the proven settlement')
+                                 ['delivery'], 'PASS')
+                self.assertEqual(ledger.read_json(self.path)['audit'][-1]['final_dissent_carried'], [])
+
+    def test_audit_numeric_aliases_keep_original_types_and_use_sequence_positions(self):
+        state = self.initial()
+        rejection = self.review(state, person='original', verdict='REJECTED')
+        ledger.initialize(self.path, state)
+        state = ledger.read_json(self.path)
+        self.transfer(state)
+        state['review_deadlines']['QA/all']['role'] = state['transfers'][0]['role'] = 'FinalQA'
+        ledger.update(self.path, state, 0, 'record bounded transfer')
+        state = ledger.read_json(self.path)
+        state['baseline']['snapshot'] = 'tree2'
+        self.review(state, person='independent')
+        ledger.update(self.path, state, 1, 'carry the actual transfer')
+        legacy = ledger.read_json(self.path)
+        for alias in (1.0, True):
+            with self.subTest(alias=alias):
+                state = copy.deepcopy(legacy)
+                state['audit'][0]['revision'] = False
+                state['audit'][1]['revision'] = alias
+                state['audit'][2]['revision'] = 2.0
+                self.path.write_text(json.dumps(state), encoding='utf-8')
+                self.assertEqual(ledger.readiness(state, self.path)['blockers'],
+                                 ['unresolved final verification rejection: original/all'])
+                fresh = self.review(state, person='successor')
+                self.assertEqual(ledger.mutate(self.path, 'record-review', 2, 'bounded successor', fresh)
+                                 ['delivery'], 'PASS')
+                saved = ledger.read_json(self.path)
+                self.assertTrue(ledger.same_json(saved['audit'][:3], state['audit']))
+                saved['baseline']['snapshot'] = 'tree3'
+                self.review(saved, person='independent')
+                self.assertEqual(ledger.update(self.path, saved, 3, 'roll a resolved duty')['delivery'], 'PASS')
+                self.assertEqual(ledger.read_json(self.path)['audit'][-1]['final_dissent_carried'], [])
+                self.assertEqual(state['audit'][2]['final_dissent_carried'], [rejection['id']])
+        legacy['audit'][1]['revision'] = 1.5
+        with self.assertRaisesRegex(ValueError, 'audit revision sequence invalid'):
+            ledger.readiness(legacy, self.path)
 
     def test_legacy_wrong_role_cannot_be_proved_from_unknown_or_conflicting_policies(self):
         initial = self.initial()
@@ -923,6 +1453,7 @@ class LedgerTests(unittest.TestCase):
                         for entry in (first, same_tuple):
                             del entry['baseline']['plan']
                             entry.pop('reviews_appended')
+                    del latest['final_dissent_version']
                     if checkpoint:
                         latest['final_dissent_carried'] = [wrong['id']]
                     else:
@@ -949,7 +1480,7 @@ class LedgerTests(unittest.TestCase):
         self.review(state, 'FinalQA', 'independent')
         ledger.update(self.path, state, 1, 'historic rollover')
         legacy = ledger.read_json(self.path)
-        del legacy['audit'][2]['final_dissent_carried']
+        del legacy['audit'][2]['final_dissent_carried'], legacy['audit'][2]['final_dissent_version']
         del legacy['audit'][0]['review_deadlines']
         self.path.write_text(json.dumps(legacy), encoding='utf-8')
         self.assertEqual(ledger.readiness(legacy, self.path)['blockers'],
@@ -968,6 +1499,7 @@ class LedgerTests(unittest.TestCase):
         archived = ledger.read_json(self.path)
         for entry in archived['audit']:
             entry.pop('final_dissent_carried', None)
+            entry.pop('final_dissent_version', None)
         del archived['audit'][1]['review_deadlines']
         imported = self.review(archived, person='imported', verdict='REJECTED', snapshot='never-audited')
 
