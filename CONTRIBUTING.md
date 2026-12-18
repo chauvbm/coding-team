@@ -9,7 +9,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 git diff --check
 ```
 
-CI runs the suite on Windows/Linux and Python 3.11/3.13. A passing suite proves the code and the documents agree; it does not show that an agent on a real runtime follows them. When available, also run the external skill-creator `scripts/quick_validate.py`.
+CI runs the suite on Windows with Python 3.11 and 3.13. A passing suite proves the code and the documents agree; it does not show that an agent on a real runtime follows them. When available, also run the external skill-creator `scripts/quick_validate.py`.
 
 Code is Python 3.11+ standard library only. Text files are UTF-8 without BOM, with LF newlines. Keep the guarantee rules intact: write `ENFORCED` only where a runtime mechanism exists, and never let a role with a shell, browser testing or any MCP tool report `no_file_write` or `no_delegate` as ENFORCED.
 
@@ -20,7 +20,11 @@ Neither runs in CI: they need a real, signed-in Claude Code, Codex or Antigravit
 - **Platform smoke test:** follow [the smoke kit](docs/smoke/platform-smoke.md) with [the result template](docs/smoke/result-template.json). It installs into a throwaway project with `--scope project`, checks dispatch, model override, isolation, no nesting, runtime failures and the blind routing evaluation, and stores results in `evaluations/<YYYY-MM-DD>-platform-smoke/<platform>.json`. Record `NOT_RUN` with a reason instead of guessing. The README's "Verified platforms" table is updated only from a published `release.json` in that directory.
 - **Behavioral evaluation:** for a substantial instruction change, use fresh independent evaluators with realistic requests. Export only inputs and operational resources with `scripts/export_evaluation_inputs.py --cases <fixture>` (it copies `SKILL.md`, `references`, `scripts`, `agents` and `platforms`, never tests, checks or results); keep the oracle and earlier verdicts coordinator-only; score with `tests/check_behavioral_results.py --cases <fixture> <responses...>`. Freeze acceptance checks before dispatch. Preserve failures and protocol corrections rather than changing expectations to obtain a pass. Review rationales and actual artifacts as well as structured scores. Instruction-scoped isolation is not a filesystem sandbox.
 
-Do not rewrite recorded results: keep failures and protocol corrections instead of changing expectations to obtain a pass.
+Blind export requires a nonempty case list. An explicit output directory must be unused and outside the source. On Windows the destination appears when the export is complete. If the process is stopped, leave its sibling staging directory alone until the exporter has stopped.
+
+Keep recorded results, including failures and protocol corrections, with their original expectations.
+
+Legacy benchmark code and recorded replays remain available on the historical Windows hardening branch.
 
 Measure context with an actual tokenizer or host telemetry when available. Word/character counts are size indicators, not measured tokens. Report unavailable token/cost data as null; account-wide quota deltas cannot attribute usage to a particular worker.
 
@@ -43,7 +47,7 @@ python scripts/build_runtime_package.py --output ../coding-team.zip
 python scripts/build_runtime_package.py --platform claude-code --output ../coding-team-claude-code.zip
 ```
 
-Run from a stable, committed checkout. Omit `--output` for a new temporary destination (`coding-team.zip` in a fresh temporary directory). The package contains `LICENSE`, `SKILL.md`, `agents` (including `agents/roles`), `platforms`, `references` and `scripts` under `coding-team/`, plus `runtime-package.json` with canonical UTF-8/LF hashes and sizes. Dot runtime files ship in the combined and Codex bundles and install only for Codex. A package filtered by `--platform P` can install only platform P. Tests, local planning documents, evaluations, Git metadata, graphs and caches are outside the runtime bundle. The manifest records source HEAD and the actual packaged working-tree bytes.
+Run from a stable, committed checkout. Omit `--output` for a new temporary destination (`coding-team.zip` in a fresh temporary directory). The package contains `LICENSE`, `SKILL.md`, `agents` (including `agents/roles`), `platforms`, `references` and `scripts` under `coding-team/`, plus `runtime-package.json` with canonical UTF-8/LF hashes and sizes. Dot runtime files ship in the combined and Codex bundles and install only for Codex. A package filtered by `--platform P` can install only platform P. Tests, local planning documents, evaluations, Git metadata, graphs and caches are outside the runtime bundle. The runtime package and blind export share the file inventory in `scripts/ct_runtime_resources.py`. Update it when a file must ship in those outputs. The manifest records source HEAD and the actual packaged working-tree bytes.
 
 To install from it, extract into a staging directory, inspect the manifest, then run `coding-team/scripts/coding_team.py install --platform P --dry-run` and `install --platform P` from the extracted copy. The installer copies `scripts/*.py` except the maintainer tools `export_evaluation_inputs.py` and `build_runtime_package.py`. The builder rejects linked resources before creating the archive and requires a filesystem supporting atomic hard-link publication.
 
