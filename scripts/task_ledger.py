@@ -23,6 +23,7 @@ except ImportError:  # also support importlib-based test consumers
 DEFAULTS = Path(__file__).resolve().parents[1] / 'references' / 'governance-defaults.json'
 COUNTERS = ('revisions', 'repairs', 'diagnostics', 'recovery_total')
 FINAL_ROLES = ('FinalQA', 'SelfCheck')
+MATERIAL_SEVERITIES = ('BLOCKER', 'MAJOR')
 
 
 def require(condition, message):
@@ -146,14 +147,29 @@ def freshness(state, ledger_path=None):
 
 
 def bind_new_reviews(state, start=0, ledger_path=None):
-    """Only the helper creates final content bindings; stale records stay historical."""
+    """Bind final or material-issue evidence without touching historical reviews."""
+    baseline = state['baseline']
+    material = {(issue['scope'], issue['id']) for issue in state['issues']
+                if issue['severity'] in MATERIAL_SEVERITIES}
     binding = None
+    binding_error = None
     for review in state['reviews'][start:]:
         require('freshness' not in review, 'review freshness is helper-managed')
-        if review.get('role') in FINAL_ROLES and current(review, state['baseline']):
-            if binding is None:
+        final_review = review['role'] in FINAL_ROLES and current(review, baseline)
+        issue_approval = approved(review, baseline) and any((review['scope'], issue) in material
+                                                           for issue in review['issues'])
+        if not (final_review or issue_approval):
+            continue
+        if binding is None and binding_error is None:
+            try:
                 binding = freshness(state, ledger_path)
+            except (OSError, ValueError) as error:
+                binding_error = error
+        # A plan approval can be recorded before its delivery content is readable.
+        if binding_error is None:
             review['freshness'] = copy.deepcopy(binding)
+        elif final_review:
+            raise binding_error
 
 
 def validate(state, *, inspect_paths=True):
@@ -329,8 +345,9 @@ def readiness(state, ledger_path=None):
         person = responsible(request['reviewer'], request['role'], request['scope'])
         reviews = [r for r in state['reviews'] if current(r, b) and r['reviewer'] == person and r['role'] == request['role'] and r['scope'] == request['scope']]
         block(not reviews or not accepted_review(reviews[-1]), 'missing current applicable approval: ' + request['role'] + '/' + request['scope'])
+    material_evidence = {}
     for issue in state['issues']:
-        if issue['severity'] not in ('BLOCKER', 'MAJOR'):
+        if issue['severity'] not in MATERIAL_SEVERITIES:
             continue
         closure = next((r for r in state['reviews'] if r['id'] == issue.get('closed_by')), None)
         accepted = issue['status'] == 'RESOLVED' and closure is not None and accepted_review(closure) and closure['role'] in ('QA', 'FinalQA') and issue['id'] in closure['issues'] and closure['scope'] == issue['scope']
@@ -342,10 +359,18 @@ def readiness(state, ledger_path=None):
             obligations.update((r['reviewer'], r['role']) for r in state['reviews']
                                if current(r, b) and r['scope'] == issue['scope']
                                and issue['id'] in r['issues'] and r['verdict'] == 'REJECTED')
+            evidence = []
             for reviewer, role in obligations:
                 person = responsible(reviewer, role, issue['scope'])
                 confirmations = [r for r in state['reviews'] if r['reviewer'] == person and r['role'] == role and r['scope'] == issue['scope'] and issue['id'] in r['issues'] and current(r, b)]
-                accepted = accepted and bool(confirmations) and accepted_review(confirmations[-1])
+                if not confirmations or not accepted_review(confirmations[-1]):
+                    accepted = False
+                    break
+                evidence.append(confirmations[-1])
+            if accepted:
+                # closed_by anchors the resolution; fresh evidence can come from
+                # a new matching review by the effective closer or successor.
+                material_evidence[issue['id']] = evidence
         block(not accepted, 'unresolved material issue: ' + issue['id'])
     gate_blockers = list(blockers)
     try:
@@ -353,6 +378,11 @@ def readiness(state, ledger_path=None):
     except (OSError, ValueError) as error:
         observed = None
         block(True, 'cannot verify delivered file freshness: ' + str(error))
+    def fresh_review(review):
+        return observed is not None and review.get('freshness') == observed
+    for issue_id, evidence in material_evidence.items():
+        block(not all(fresh_review(r) for r in evidence),
+              'missing or stale material issue content binding; record-review for issue: ' + issue_id)
     for work in state['work_items']:
         if not work.get('required', True):
             continue
@@ -365,13 +395,13 @@ def readiness(state, ledger_path=None):
         reviews = [r for r in state['reviews'] if r['role'] == role and r['scope'] == scope and current(r, b)]
         label = 'current direct self-check' if role == 'SelfCheck' else 'independent final QA'
         block(not reviews or not accepted_review(reviews[-1]), 'missing ' + label + ': ' + scope)
-        block(bool(reviews) and (observed is None or reviews[-1].get('freshness') != observed),
+        block(bool(reviews) and not fresh_review(reviews[-1]),
               'missing or stale final content binding; record-review after verifying declared files: ' + scope)
         for predecessor in {r['reviewer'] for r in reviews if r['verdict'] == 'REJECTED'}:
             person = responsible(predecessor, role, scope)
             confirmations = [r for r in reviews if r['reviewer'] == person]
             block(not confirmations or not accepted_review(confirmations[-1])
-                  or observed is None or confirmations[-1].get('freshness') != observed,
+                  or not fresh_review(confirmations[-1]),
                   'unresolved final verification rejection: ' + predecessor + '/' + scope)
     declared_count = len({Path(value.replace('\\', '/')).as_posix()
                           for value in state.get('delivery_files', [])
@@ -395,6 +425,25 @@ def monotonic(old, new):
             monotonic(value, new[key])
         else:
             require(new[key] >= value, 'cumulative counters cannot decrease')
+
+
+def validate_new_cancellations(state, previous=None):
+    baseline = state['baseline']
+    previous_work = {work['id']: work for work in previous['work_items']} if previous is not None else {}
+
+    def criteria(b):
+        # Ordering, duplicates and whitespace do not substantively revise acceptance.
+        return {' '.join(criterion.split()) for criterion in b['acceptance']}
+    for work in state['work_items']:
+        if work['status'] != 'CANCELLED' or work == previous_work.get(work['id']):
+            continue
+        cancellation = work.get('cancellation') or {}
+        require(bool(cancellation) and current(cancellation, baseline),
+                'cancelling work requires current cancellation evidence and authority claim')
+        if not cancellation['acceptance_unchanged']:
+            require(previous is not None and not current(previous['baseline'], baseline)
+                    and criteria(previous['baseline']) != criteria(baseline),
+                    'changed cancellation acceptance requires a fresh baseline and revised acceptance criteria')
 
 
 def transition(old, new, *, repair_responsibilities=False, resuming=False):
@@ -440,12 +489,7 @@ def transition(old, new, *, repair_responsibilities=False, resuming=False):
         require(updated is not None, 'work history cannot be deleted')
         require(not work.get('required', True) or updated.get('required', True),
                 'required work cannot become optional')
-        if updated['status'] == 'CANCELLED' and updated != work:
-            cancellation = updated.get('cancellation') or {}
-            require(bool(cancellation) and current(cancellation, new['baseline']),
-                    'cancelling work requires current cancellation evidence and authority claim')
-            require(cancellation['acceptance_unchanged'] or old_pair != new_pair,
-                    'changed cancellation acceptance requires a fresh baseline')
+    validate_new_cancellations(new, old)
     for issue in old['issues']:
         updated = next((i for i in new['issues'] if i['id'] == issue['id']), None)
         require(updated is not None, 'issue history cannot be deleted')
@@ -483,6 +527,7 @@ def initialize(path, candidate, reason='initial baseline'):
         state.update(revision=0, audit=[])
         event(state, 'init', reason)
         validate(state)
+        validate_new_cancellations(state)
         bind_new_reviews(state, ledger_path=path)
         result = readiness(state, path)
         save(path, state)

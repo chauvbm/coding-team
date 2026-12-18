@@ -1,54 +1,43 @@
 """Build a runtime-only skill ZIP without installing or changing configuration."""
 import argparse
 import hashlib
+from importlib.machinery import SourceFileLoader
+import importlib.util
 import json
 import os
 from pathlib import Path
-import subprocess
 import stat
+import subprocess
 import tempfile
 import zipfile
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).absolute().parents[1]
 TEXT = {'.py', '.md', '.json', '.yaml', '.yml', '.txt'}
-EXCLUDED = {'__pycache__', '.git', 'backups', 'tests', 'benchmarks', 'evaluations', 'graphify-out', 'vendor'}
 
 
-def reject_link(path):
-    try:
+class _SourceOnlyLoader(SourceFileLoader):
+    def get_code(self, fullname):
+        return self.source_to_code(self.get_data(self.path), self.path)
+
+
+def _load_resource_selector():
+    directory = Path(__file__).absolute().parent
+    helper = directory / 'runtime_resources.py'
+    # Check the loader's own dependency before importing the shared preflight.
+    for path, expected in ((directory.parent, stat.S_ISDIR), (directory, stat.S_ISDIR),
+                           (helper, stat.S_ISREG)):
         info = path.lstat()
-    except FileNotFoundError:
-        return
-    reparse = getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
-    if path.is_symlink() or reparse or (hasattr(path, 'is_junction') and path.is_junction()):
-        raise ValueError('linked resource rejected: ' + path.name)
-
-
-def resources(source_root):
-    root = Path(source_root).absolute()
-    reject_link(root)
-    root = root.resolve()
-    selected = []
-    for name in ('LICENSE', 'SKILL.md', 'agents', 'references', 'scripts'):
-        path = root / name
-        reject_link(path)
-        if not path.exists():
-            raise ValueError('missing runtime resource: ' + name)
-        if (name in ('LICENSE', 'SKILL.md') and not path.is_file()) or (name not in ('LICENSE', 'SKILL.md') and not path.is_dir()):
-            raise ValueError('incorrect runtime resource type: ' + name)
-        pending = [path]
-        while pending:
-            entry = pending.pop()
-            reject_link(entry)
-            if entry.is_dir():
-                pending.extend(entry.iterdir())
-            elif entry.is_file():
-                rel = entry.relative_to(root)
-                if not EXCLUDED.intersection(rel.parts) and entry.suffix not in ('.pyc', '.pyo'):
-                    selected.append(entry)
-            else:
-                raise ValueError('unsupported runtime resource: ' + entry.name)
-    return root, sorted(selected)
+        reparse = getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        if stat.S_ISLNK(info.st_mode) or reparse:
+            raise ValueError('linked resource rejected: ' + str(path))
+        if not expected(info.st_mode):
+            raise ValueError('incorrect runtime resource type: ' + str(path))
+    name = '_coding_team_runtime_resources'
+    loader = _SourceOnlyLoader(name, str(helper))
+    spec = importlib.util.spec_from_file_location(name, helper, loader=loader)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.select_resources
 
 
 def source_revision(root):
@@ -65,7 +54,7 @@ def source_revision(root):
 
 
 def build_package(source_root=ROOT, output=None):
-    root, files = resources(source_root)  # Complete preflight before allocating output.
+    root, files = _load_resource_selector()(source_root, include_license=True)
     payloads = {}
     for path in files:
         data = path.read_bytes()

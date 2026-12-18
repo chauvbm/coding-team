@@ -43,10 +43,8 @@ class LedgerTests(unittest.TestCase):
         # Older structural tests author raw reviews in memory instead of using a
         # recording transaction. Model that transaction's binding explicitly.
         candidate = copy.deepcopy(state)
-        for review in candidate['reviews']:
-            if (review['role'] in ledger.FINAL_ROLES and 'freshness' not in review
-                    and ledger.current(review, candidate['baseline'])):
-                review['freshness'] = ledger.freshness(candidate, self.path)
+        unbound = [r for r in candidate['reviews'] if 'freshness' not in r]
+        ledger.bind_new_reviews({**candidate, 'reviews': unbound}, ledger_path=self.path)
         return ledger.readiness(candidate, self.path)
 
     def review(self, state, role='FinalQA', person='qa', **extra):
@@ -148,6 +146,85 @@ class LedgerTests(unittest.TestCase):
         ledger.update(self.path, state, 1, 'record cancellation claim')
         saved = ledger.read_json(self.path)
         self.assertEqual(saved['audit'][-1]['work_states'], saved['work_items'])
+
+    def test_new_and_changed_cancellations_need_a_real_acceptance_revision(self):
+        state = self.initial(gated=True)
+        state['baseline']['acceptance'].append('another criterion')
+        work = {'id': 'job', 'owner': 'writer', 'files': [], 'status': 'ACTIVE'}
+        state['work_items'] = [work]
+        for role in ('Architect', 'Developer', 'QA', 'FinalQA'):
+            self.review(state, role, role.lower())
+        ledger.initialize(self.path, state)
+        state = ledger.read_json(self.path)
+        before = self.path.read_bytes()
+
+        def cancelled(candidate, item):
+            baseline = candidate['baseline']
+            return {**item, 'status': 'CANCELLED', 'cancellation': {
+                'reason': 'scope removed', 'authority': 'user request U1',
+                'acceptance_unchanged': False,
+                **{key: baseline[key] for key in ('spec', 'plan', 'snapshot')}}}
+
+        for new_item in (False, True):
+            for change in ('same tuple', 'relabel only', 'reformatted criteria'):
+                candidate = copy.deepcopy(state)
+                if change != 'same tuple':
+                    candidate['baseline']['plan'] = 'p2'
+                if change == 'reformatted criteria':
+                    candidate['baseline']['acceptance'] = [
+                        ' another criterion ', 'meaningful  behavior', 'another criterion']
+                if new_item:
+                    candidate['work_items'].append(cancelled(candidate, {**work, 'id': 'new'}))
+                else:
+                    candidate['work_items'][0] = cancelled(candidate, work)
+                with self.subTest(new_item=new_item, change=change):
+                    with self.assertRaisesRegex(ValueError, 'fresh baseline and revised acceptance'):
+                        ledger.update(self.path, candidate, 0, 'invalid cancellation')
+                    self.assertEqual(self.path.read_bytes(), before)
+
+        candidate = copy.deepcopy(state)
+        candidate['baseline'].update(plan='p2', acceptance=['revised observable behavior'])
+        candidate['work_items'] = [cancelled(candidate, work), cancelled(candidate, {**work, 'id': 'new'})]
+        result = ledger.update(self.path, candidate, 0, 'acceptance changed under user authority')
+        self.assertEqual((result['gate'], result['delivery']), ('HOLD', 'HOLD'))
+        candidate = ledger.read_json(self.path)
+        for role in ('Architect', 'Developer', 'QA', 'FinalQA'):
+            self.review(candidate, role, role.lower())
+        result = ledger.update(self.path, candidate, 1, 'approve revised acceptance')
+        self.assertEqual((result['gate'], result['delivery']), ('PASS', 'PASS'))
+        self.assertEqual(ledger.read_json(self.path)['reviews'][:4], state['reviews'])
+
+    def test_new_cancellation_evidence_is_required_without_rejecting_legacy_reads(self):
+        state = self.initial()
+        work = {'id': 'job', 'owner': 'writer', 'files': [], 'status': 'CANCELLED'}
+        state['work_items'] = [work]
+        with self.assertRaisesRegex(ValueError, 'current cancellation evidence'):
+            ledger.initialize(self.path, state)
+        work['cancellation'] = {'reason': 'duplicate', 'authority': 'user request U1',
+                               'spec': 's1', 'plan': 'p1', 'snapshot': 'tree1',
+                               'acceptance_unchanged': False}
+        with self.assertRaisesRegex(ValueError, 'revised acceptance criteria'):
+            ledger.initialize(self.path, state)
+        work['cancellation']['acceptance_unchanged'] = True
+        self.review(state)
+        self.assertEqual(ledger.initialize(self.path, state)['delivery'], 'PASS')
+
+        legacy = ledger.read_json(self.path)
+        del legacy['work_items'][0]['cancellation']
+        self.path.write_text(json.dumps(legacy), encoding='utf-8')
+        result = ledger.update(self.path, legacy, 0, 'preserve unchanged legacy cancellation')
+        self.assertTrue(result['valid'])
+        self.assertIn('unfinished required work: job', result['blockers'])
+        candidate = ledger.read_json(self.path)
+        candidate['work_items'].append({**work, 'id': 'new'})
+        self.review(candidate)
+        result = ledger.update(self.path, candidate, 1, 'add unchanged-acceptance cancellation')
+        self.assertEqual(result['blockers'], ['unfinished required work: job'])
+        candidate = ledger.read_json(self.path)
+        candidate['work_items'].append({**work, 'id': 'missing', 'required': False})
+        del candidate['work_items'][-1]['cancellation']
+        with self.assertRaisesRegex(ValueError, 'current cancellation evidence'):
+            ledger.update(self.path, candidate, 2, 'add optional cancellation without evidence')
 
     def test_final_qa_rejection_cannot_be_hidden_by_another_reviewer(self):
         state = self.start()
@@ -860,6 +937,115 @@ class LedgerTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertTrue(json.loads(result.stdout)['valid'])
+
+    def test_generic_final_qa_cannot_refresh_material_closure_or_confirmations(self):
+        delivered = self.root / 'result.py'
+        delivered.write_bytes(b'verified implementation')
+        state = self.initial()
+        state['work_items'] = [{'id': 'job', 'owner': 'writer', 'files': ['result.py'], 'status': 'DONE'}]
+        self.material(state)
+        self.transfer(state)
+        issue = state['issues'][0]
+        issue['originators'].append({'reviewer': 'writer', 'role': 'Developer', 'statement': 'observed defect'})
+        self.review(state, 'QA', 'original', verdict='REJECTED', issues=['bug'])
+        closure = self.review(state, 'QA', 'closer', issues=['bug'])
+        origin = self.review(state, 'Developer', 'writer', issues=['bug'])
+        successor = self.review(state, 'QA', 'successor', issues=['bug'])
+        issue.update(status='RESOLVED', closed_by=closure['id'])
+        final = self.review(state)
+        self.assertEqual(ledger.initialize(self.path, state)['delivery'], 'PASS')
+        original_reviews = ledger.read_json(self.path)['reviews']
+
+        def record(review, revision, review_id, **changes):
+            result = self.narrow_cli('record-review', revision, {**review, 'id': review_id, **changes})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        def assert_issue_stale(result):
+            self.assertEqual((result['gate'], result['delivery']), ('PASS', 'HOLD'))
+            self.assertEqual(result['blockers'], [
+                'missing or stale material issue content binding; record-review for issue: bug'])
+
+        delivered.write_bytes(b'changed implementation, same snapshot label')
+        assert_issue_stale(record(final, 0, 'fresh generic FinalQA'))
+        for stage, code in (('gate', 0), ('delivery', 1)):
+            check = subprocess.run([sys.executable, str(HELPER), 'check', '--ledger', str(self.path),
+                                    '--stage', stage], capture_output=True, text=True, timeout=15)
+            self.assertEqual(check.returncode, code, check.stdout + check.stderr)
+            assert_issue_stale(json.loads(check.stdout))
+        # Refresh confirmations first: a stale closer alone must still block delivery.
+        assert_issue_stale(record(origin, 1, 'fresh origin confirmation'))
+        assert_issue_stale(record(successor, 2, 'fresh transfer confirmation'))
+        result = record(closure, 3, 'fresh issue closure')
+        self.assertEqual((result['gate'], result['delivery']), ('PASS', 'PASS'))
+
+        candidate = ledger.read_json(self.path)
+        candidate['work_items'].append({'id': 'extra', 'owner': 'writer', 'files': [], 'status': 'DONE'})
+        ledger.update(self.path, candidate, 4, 'change frontier without changing bytes')
+        assert_issue_stale(record(final, 5, 'FinalQA for new frontier'))
+        assert_issue_stale(record(closure, 6, 'closure for new frontier'))
+        assert_issue_stale(record(origin, 7, 'origin confirmation for new frontier'))
+        result = record(successor, 8, 'late transfer confirmation', verified_at='2026-10-31T10:02:00+00:00')
+        self.assertEqual((result['gate'], result['delivery']), ('HOLD', 'HOLD'))
+        result = record(successor, 9, 'transfer confirmation within original deadline')
+        self.assertEqual((result['gate'], result['delivery']), ('PASS', 'PASS'))
+        saved = ledger.read_json(self.path)
+        self.assertEqual(saved['reviews'][:len(original_reviews)], original_reviews)
+        self.assertEqual(saved['issues'][0]['closed_by'], closure['id'])
+
+    def test_legacy_issue_approval_without_binding_is_readable_until_matching_review(self):
+        state = self.initial()
+        self.material(state)
+        self.review(state, 'QA', 'original', issues=['bug'])
+        closure = self.review(state, 'QA', 'closer', issues=['bug'])
+        state['issues'][0].update(status='RESOLVED', closed_by=closure['id'])
+        self.review(state)
+        self.assertEqual(ledger.initialize(self.path, state)['delivery'], 'PASS')
+        legacy = ledger.read_json(self.path)
+        del legacy['reviews'][0]['freshness']  # Only the originator lacks a binding.
+        self.path.write_text(json.dumps(legacy), encoding='utf-8')
+        result = ledger.readiness(ledger.read_json(self.path), self.path)
+        self.assertTrue(result['valid'])
+        self.assertEqual((result['gate'], result['delivery']), ('PASS', 'HOLD'))
+        self.review(legacy, 'QA', 'original', issues=['bug'])
+        self.assertEqual(ledger.update(self.path, legacy, 0, 'recheck legacy issue')['delivery'], 'PASS')
+        self.assertNotIn('freshness', ledger.read_json(self.path)['reviews'][0])
+
+    def test_unreadable_delivery_content_does_not_prevent_plan_issue_approval(self):
+        delivered = self.root / 'result.py'
+        delivered.write_bytes(b'result')
+        state = self.initial()
+        state['work_items'] = [{'id': 'job', 'owner': 'writer', 'files': ['result.py'], 'status': 'DONE'}]
+        self.material(state)
+        ledger.initialize(self.path, state)
+        closure = self.review(state, 'QA', 'original', issues=['bug'])
+        final = self.review(state)
+
+        original_open = Path.open
+        def unreadable(path, *args, **kwargs):
+            if path == delivered:
+                raise PermissionError('file cannot be read')
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'open', unreadable):
+            ledger.mutate(self.path, 'record-review', 0, 'record plan evidence', closure)
+            result = ledger.mutate(self.path, 'update-issue', 1, 'resolve plan issue',
+                                   {'id': 'bug', 'status': 'RESOLVED', 'closed_by': closure['id']})
+            self.assertEqual((result['gate'], result['delivery']), ('PASS', 'HOLD'))
+            self.assertEqual(result['file_coverage']['status'], 'UNAVAILABLE')
+            with self.assertRaisesRegex(PermissionError, 'file cannot be read'):
+                ledger.mutate(self.path, 'record-review', 2, 'attempt final review', final)
+
+        saved = ledger.read_json(self.path)
+        self.assertEqual(saved['revision'], 2)
+        self.assertEqual(saved['reviews'], [closure])
+        result = ledger.mutate(self.path, 'record-review', 2, 'record generic final review', final)
+        self.assertEqual((result['gate'], result['delivery']), ('PASS', 'HOLD'))
+        self.assertIn('missing or stale material issue content binding; record-review for issue: bug',
+                      result['blockers'])
+        refreshed = {**closure, 'id': 'refreshed-issue-review'}
+        result = ledger.mutate(self.path, 'record-review', 3, 'bind issue evidence after recovery', refreshed)
+        self.assertEqual((result['gate'], result['delivery']), ('PASS', 'PASS'))
 
     def test_metadata_only_completion_preserves_review_content_binding(self):
         state, _ = self.declared_review()
