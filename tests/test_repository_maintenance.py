@@ -1,4 +1,5 @@
 """Replay the frozen repository pilot; this never dispatches model workers."""
+import ast
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
@@ -9,10 +10,47 @@ import runpy
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest import mock
 
 PILOT = Path(__file__).resolve().parents[1] / 'benchmarks/repository-maintenance'
+
+
+def score_with_published_ids(changes=''):
+    # Generate inert bodies under the IDs from the fixture, not from the scorer's inventory.
+    published = ast.parse((PILOT / 'acceptance.py').read_text(encoding='utf-8'))
+    source = ['import unittest']
+    for group in published.body:
+        if isinstance(group, ast.ClassDef):
+            source.append(f'class {group.name}(unittest.TestCase):')
+            for method in group.body:
+                if isinstance(method, ast.FunctionDef) and method.name.startswith('test_'):
+                    source.append(f'    def {method.name}(self): pass')
+
+    # Run the real worker in a fresh process without changing the published fixture on disk.
+    bootstrap = dedent('''\
+        import importlib.machinery
+        import runpy
+        import sys
+
+        fixture = sys.stdin.read()
+        get_code = importlib.machinery.SourceFileLoader.get_code
+
+        def fixture_code(loader, name):
+            if name == 'maintenance_acceptance':
+                return compile(fixture, loader.path, 'exec')
+            return get_code(loader, name)
+
+        importlib.machinery.SourceFileLoader.get_code = fixture_code
+        scorer, workspace = sys.argv[1:]
+        sys.argv = [scorer, '--worker', '--workspace', workspace]
+        runpy.run_path(scorer, run_name='__main__')
+        ''')
+    run = subprocess.run([sys.executable, '-B', '-c', bootstrap, str(PILOT / 'score.py'), str(PILOT)],
+                         input='\n'.join(source) + '\n' + dedent(changes),
+                         capture_output=True, text=True, timeout=30)
+    return run.returncode, json.loads(run.stdout)
 
 
 class RepositoryMaintenanceTests(unittest.TestCase):
@@ -62,6 +100,87 @@ class RepositoryMaintenanceTests(unittest.TestCase):
         })
         self.assertEqual(stderr.getvalue(), '')
 
+    def test_all_frozen_ids_must_succeed_for_acceptance(self):
+        code, result = score_with_published_ids()
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result['tests_run'], 15)
+        self.assertTrue(result['accepted'])
+        self.assertTrue(result['passed_available_checks'])
+
+    def test_fourteen_published_passes_and_one_expected_failure_are_rejected(self):
+        code, result = score_with_published_ids('''
+            @unittest.expectedFailure
+            def fails(self):
+                self.fail('published fixture expected failure')
+
+            SafeExport.test_normal_export_omits_oracle = fails
+            ''')
+        test_id = 'maintenance_acceptance.SafeExport.test_normal_export_omits_oracle'
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result['tests_run'], 15)
+        self.assertEqual(result['expected_failures'], 1)
+        self.assertFalse(result['accepted'])
+        self.assertFalse(result['passed_available_checks'])
+        self.assertEqual(result['missing_successful_ids'], [test_id])
+        self.assertEqual(result['unexpected_successful_ids'], [])
+        self.assertEqual(result['failures'][0]['test'], test_id)
+        self.assertIn('published fixture expected failure', result['failures'][0]['detail'])
+
+    def test_wrong_and_duplicate_ids_are_rejected_even_at_frozen_count(self):
+        for replacement, duplicate in (('test_not_published', False), ('test_broken_link_rejected', True)):
+            with self.subTest(duplicate=duplicate):
+                code, result = score_with_published_ids(f'''
+                    SafeExport.test_not_published = lambda self: None
+
+                    def load_tests(loader, suite, pattern):
+                        cases = [test for group in suite for test in group]
+                        cases.remove(SafeExport('test_normal_export_omits_oracle'))
+                        cases.remove(SafeExport('test_not_published'))
+                        cases.append(SafeExport({replacement!r}))
+                        return unittest.TestSuite(cases)
+                    ''')
+                prefix = 'maintenance_acceptance.SafeExport.'
+                self.assertEqual(code, 1, result)
+                self.assertEqual(result['tests_run'], 15)
+                self.assertFalse(result['accepted'])
+                self.assertFalse(result['passed_available_checks'])
+                self.assertEqual(result['missing_successful_ids'], [prefix + 'test_normal_export_omits_oracle'])
+                self.assertEqual(result['unexpected_successful_ids'], [prefix + replacement])
+
+    def test_started_frozen_id_without_an_outcome_is_rejected(self):
+        code, result = score_with_published_ids('''
+            def incomplete_run(self, result):
+                if self._testMethodName == 'test_normal_export_omits_oracle':
+                    result.startTest(self)
+                    result.stopTest(self)
+                    return result
+                return unittest.TestCase.run(self, result)
+
+            SafeExport.run = incomplete_run
+            ''')
+        self.assertEqual(code, 1, result)
+        self.assertEqual(result['tests_run'], 15)
+        self.assertFalse(result['accepted'])
+        self.assertFalse(result['passed_available_checks'])
+        self.assertEqual(result['missing_successful_ids'], [
+            'maintenance_acceptance.SafeExport.test_normal_export_omits_oracle',
+        ])
+
+    def test_unavailable_windows_symlink_is_a_coverage_limit_only_for_symlink_ids(self):
+        reason = 'symlink unavailable: [WinError 1314] A required privilege is not held by the client'
+        for method, available in (('test_broken_link_rejected', True), ('test_normal_export_omits_oracle', False)):
+            with self.subTest(method=method):
+                code, result = score_with_published_ids(f'''
+                    SafeExport.{method} = unittest.skip({reason!r})(SafeExport.{method})
+                    ''')
+                self.assertEqual(code, 0 if available else 1, result)
+                self.assertEqual(result['tests_run'], 15)
+                self.assertEqual(result['skipped'], 1)
+                self.assertEqual(result['coverage_limits'], [reason])
+                self.assertEqual(result['passed_available_checks'], available)
+                self.assertFalse(result['accepted'])
+                self.assertEqual(result['missing_successful_ids'], [f'maintenance_acceptance.SafeExport.{method}'])
+
     def test_unmodified_repository_baseline_is_rejected(self):
         code, result = self.score(PILOT / 'baseline')
         self.assertEqual(code, 1)
@@ -75,6 +194,7 @@ class RepositoryMaintenanceTests(unittest.TestCase):
                 self.assertEqual(code, 0, result)
                 self.assertEqual(result['tests_run'], 15)
                 self.assertTrue(result['passed_available_checks'])
+                self.assertEqual(result['accepted'], result['skipped'] == 0)
                 if os.name != 'nt':
                     self.assertEqual(result['skipped'], 0, result)
                     self.assertTrue(result['accepted'])

@@ -69,8 +69,18 @@ def counter(value):
     require(value['used'] <= value['reserved'], 'used exceeds reserved counter')
 
 
+def baseline_key(record):
+    return tuple(record.get(k) for k in ('spec', 'plan', 'snapshot'))
+
+
+def has_review_context(baseline):
+    return (isinstance(baseline, dict) and all(nonempty(value) for value in baseline_key(baseline))
+            and isinstance(baseline.get('writers'), list)
+            and all(nonempty(writer) for writer in baseline['writers']))
+
+
 def current(record, baseline):
-    return all(record.get(k) == baseline[k] for k in ('spec', 'plan', 'snapshot'))
+    return baseline_key(record) == baseline_key(baseline)
 
 
 def verification_policy(baseline):
@@ -259,6 +269,7 @@ def validate(state, *, inspect_paths=True):
             timestamp(review['verified_at'])
         if 'freshness' in review:
             require(isinstance(review['freshness'], dict), 'review freshness must be an object')
+    rejection_ids = {r['id'] for r in state['reviews'] if r['role'] in FINAL_ROLES and r['verdict'] == 'REJECTED'}
     deadlines = state.get('review_deadlines', {})
     require(isinstance(deadlines, dict), 'review_deadlines must be an object')
     for key, deadline in deadlines.items():
@@ -301,7 +312,23 @@ def validate(state, *, inspect_paths=True):
     for index, event in enumerate(state['audit']):
         fields(event, ('id', 'at', 'reason', 'action'), 'audit event')
         require(event.get('revision') == index, 'audit revision sequence invalid')
+        carried = event.get('final_dissent_carried', [])
+        require(isinstance(carried, list) and all(nonempty(item_id) and item_id in rejection_ids for item_id in carried)
+                and len(set(carried)) == len(carried), 'invalid audit final dissent checkpoint')
+        if 'final_dissent_carried' in event:
+            require(has_review_context(event.get('baseline')), 'invalid audit final dissent baseline')
     require(len(state['audit']) == state['revision'] + 1, 'audit length does not match revision')
+    for collection in ('reviews', 'transfers'):
+        positions = {row['id']: index for index, row in enumerate(state[collection])}
+        last = -1
+        for event in state['audit']:
+            appends = event.get(collection + '_appended', [])
+            require(isinstance(appends, list), 'invalid audit append provenance')
+            for item_id in appends:
+                require(nonempty(item_id) and positions.get(item_id, -1) > last
+                        and has_review_context(event.get('baseline')),
+                        'invalid audit append provenance')
+                last = positions[item_id]
     return state
 
 
@@ -333,6 +360,174 @@ def approved(review, baseline):
     return current(review, baseline) and review['verdict'] == 'APPROVED' and review['directly_verified']
 
 
+def append_events(state, collection):
+    return {item_id: entry for entry in state['audit']
+            for item_id in entry.get(collection + '_appended', [])}
+
+
+def applicable_at_recording(record, events, later_baselines):
+    entry = events.get(record['id'])
+    if entry is not None:
+        return current(record, entry['baseline'])
+    return baseline_key(record) not in later_baselines
+
+
+def reopening_revisions(state):
+    previous, reopened = {}, {}
+    for entry in state['audit']:
+        for issue in entry.get('issue_states') or ():
+            issue_id, status = issue['id'], issue['status']
+            if previous.get(issue_id) == 'RESOLVED' and status in ('OPEN', 'CONTESTED'):
+                reopened[issue_id] = entry['revision']
+            previous[issue_id] = status
+    return reopened
+
+
+def within_recovery_limits(counters, limits):
+    return (counters.get('recovery_total', {}).get('reserved', 0) <= limits['recovery_total']
+            and all(v['reserved'] <= limits['recovery_per_role_or_operation']
+                    for v in counters.get('recoveries', {}).values()))
+
+
+def authorized_transfer(transfer, baseline, counters, deadlines, limits):
+    key = transfer['recovery_key']
+    deadline = deadlines.get(key, {})
+    used = counters.get('recoveries', {}).get(key, {}).get('used', 0)
+    return (current(transfer, baseline) and 'writers' in baseline and transfer['to'] not in baseline['writers']
+            and transfer['attempt'] <= min(used, limits['recovery_per_role_or_operation'])
+            and (deadline.get('reviewer'), deadline.get('role'), deadline.get('scope')) ==
+                (transfer['from'], transfer['role'], transfer['scope']))
+
+
+class ReviewAuthority:
+    def __init__(self, baseline, transfers, counters, deadlines, limits, review_events, transfer_events,
+                 later_baselines):
+        self.baseline, self.deadlines, self.limits = baseline, deadlines, limits
+        self.review_events, self.transfer_events = review_events, transfer_events
+        self.later_baselines = later_baselines
+        self.recovery_ok = within_recovery_limits(counters, limits)
+        self.transfers = [t for t in transfers if self.recovery_ok
+                          and applicable_at_recording(t, transfer_events, later_baselines)
+                          and authorized_transfer(t, baseline, counters, deadlines, limits)]
+
+    def applicable_review(self, review):
+        return applicable_at_recording(review, self.review_events, self.later_baselines)
+
+    def accepted(self, review):
+        if not approved(review, self.baseline):
+            return False
+        if review['role'] in ('QA', 'FinalQA') and review['reviewer'] in self.baseline['writers']:
+            return False
+        inherited = [t for t in self.transfers if (t['to'], t['role'], t['scope']) ==
+                     (review['reviewer'], review['role'], review['scope'])]
+        recorded = self.review_events.get(review['id'])
+        for transfer in inherited:
+            handoff = self.transfer_events.get(transfer['id'])
+            # A managed append is necessarily after any legacy transfer. Legacy
+            # reviews cannot prove order relative to even a legacy transfer.
+            if recorded is None or (handoff is not None and recorded['revision'] < handoff['revision']):
+                return False
+            counters = recorded.get('counters', {})
+            if (not within_recovery_limits(counters, self.limits)
+                    or not authorized_transfer(transfer, recorded['baseline'], counters,
+                                               recorded.get('review_deadlines', {}), self.limits)):
+                return False  # Later recovery/deadline entries cannot authorize earlier review evidence.
+            if ('verified_at' not in review or timestamp(review['verified_at']) >
+                    timestamp(self.deadlines[transfer['recovery_key']]['at'])):
+                return False
+        return True
+
+    def responsible(self, person, role, scope):
+        matches = [t for t in self.transfers if (t['from'], t['role'], t['scope']) == (person, role, scope)]
+        if not matches:
+            return person
+        # Validation disallows chains; ambiguity still cannot satisfy a duty.
+        return matches[0]['to'] if len(matches) == 1 else None
+
+
+def final_role(baseline):
+    return 'SelfCheck' if verification_policy(baseline) == 'self_check' else 'FinalQA'
+
+
+def outstanding_final_dissent(reviews, pending, authority, is_bound):
+    latest = {}
+    pending = pending.copy()
+    for index, review in reviews:
+        key = (review['reviewer'], review['role'], review['scope'])
+        latest[key] = (index, review)
+        if review['role'] == final_role(authority.baseline) and review['verdict'] == 'REJECTED':
+            pending[key] = max(index, pending.get(key, -1))
+    for (reviewer, role, scope), rejected_at in list(pending.items()):
+        person = authority.responsible(reviewer, role, scope)
+        confirmation = latest.get((person, role, scope))
+        if confirmation and confirmation[0] > rejected_at and authority.accepted(confirmation[1]) and is_bound(confirmation[1]):
+            del pending[reviewer, role, scope]
+    return pending
+
+
+def legacy_final_dissent(state, limits, authority, by_baseline):
+    # Old rollovers lack live content observations; replay known baselines
+    # with the evidence that was recorded, without modifying the legacy log.
+    past = {}
+    current_key = baseline_key(authority.baseline)
+    incomplete_history = False
+    for entry in state['audit']:
+        baseline = entry.get('baseline')
+        if not has_review_context(baseline):
+            incomplete_history = True
+        elif baseline_key(baseline) != current_key:
+            past[baseline_key(baseline)] = entry
+    pending = {}
+    for key, reviews in by_baseline.items():
+        if incomplete_history and key != current_key and key not in past:
+            # Without a legacy baseline record we cannot establish that the
+            # rejection was irrelevant, or that any old review settled it.
+            for index, review in reviews:
+                if review['id'] not in authority.review_events and review['verdict'] == 'REJECTED':
+                    duty = (review['reviewer'], review['role'], review['scope'])
+                    pending[duty] = max(index, pending.get(duty, -1))
+    for key, entry in past.items():
+        historical = ReviewAuthority(entry['baseline'], state['transfers'], entry.get('counters', {}),
+                                     entry.get('review_deadlines', {}), limits,
+                                     authority.review_events, authority.transfer_events, authority.later_baselines)
+        pending = outstanding_final_dissent(by_baseline.get(key, ()), pending, historical,
+                                            lambda review: 'freshness' in review)
+    return pending
+
+
+def review_authority(state, limits, *, incoming=None):
+    # An unmanaged record cannot be evidence for a baseline introduced by a
+    # later, managed rollover. Retain legacy records for earlier known tuples.
+    later_baselines = {baseline_key(entry['baseline']) for entry in state['audit']
+                       if 'final_dissent_carried' in entry}
+    if incoming is not None:
+        later_baselines.add(baseline_key(incoming))
+    return ReviewAuthority(state['baseline'], state['transfers'], state['counters'],
+                           state.get('review_deadlines', {}), limits,
+                           append_events(state, 'reviews'), append_events(state, 'transfers'), later_baselines)
+
+
+def final_dissent(state, limits, authority, is_fresh):
+    by_baseline = {}
+    for index, review in enumerate(state['reviews']):
+        if review['role'] in FINAL_ROLES and authority.applicable_review(review):
+            by_baseline.setdefault(baseline_key(review), []).append((index, review))
+    checkpoint = next((event['final_dissent_carried'] for event in reversed(state['audit'])
+                       if 'final_dissent_carried' in event), None)
+    if checkpoint is None:
+        pending = legacy_final_dissent(state, limits, authority, by_baseline)
+    else:
+        carried_ids = set(checkpoint)
+        pending = {(r['reviewer'], r['role'], r['scope']): index for index, r in enumerate(state['reviews'])
+                   if r['id'] in carried_ids}
+    current_reviews = by_baseline.get(baseline_key(authority.baseline), ())
+    return outstanding_final_dissent(current_reviews, pending, authority, is_fresh)
+
+
+def fresh_binding(review, observed):
+    return observed is not None and review.get('freshness') == observed
+
+
 def readiness(state, ledger_path=None):
     # Changed filesystem state is a readiness HOLD, not a malformed historical record.
     validate(state, inspect_paths=False)
@@ -346,74 +541,54 @@ def readiness(state, ledger_path=None):
     block(c['revisions']['reserved'] > d['revision_cycles'][b['level']] and not extension, 'revision allowance exceeded without continuation claim')
     block((c['repairs']['reserved'] > d['repair_batches'] or any(v['reserved'] > d['repair_attempts_per_defect'] for v in c['defects'].values())) and not extension, 'repair allowance exceeded without continuation claim')
     block(c['diagnostics']['reserved'] > d['diagnostic_dispatches'], 'diagnostic allowance exceeded')
-    recovery_ok = c['recovery_total']['reserved'] <= d['recovery_total'] and all(v['reserved'] <= d['recovery_per_role_or_operation'] for v in c['recoveries'].values())
-    block(not recovery_ok, 'recovery allowance exceeded')
+    authority = review_authority(state, d)
+    review_events = authority.review_events
+    block(not authority.recovery_ok, 'recovery allowance exceeded')
     block(state['operating_state'] in ('STOP_HOLD', 'PAUSED'), 'operating state is ' + state['operating_state'])
-    deadlines = state.get('review_deadlines', {})
-    valid_transfers = [t for t in state['transfers'] if current(t, b) and recovery_ok
-                       and t['to'] not in b['writers'] and t['recovery_key'] in c['recoveries']
-                       and t['attempt'] <= c['recoveries'][t['recovery_key']]['used']
-                       and t['attempt'] <= d['recovery_per_role_or_operation']
-                       and t['recovery_key'] in deadlines
-                       and deadlines[t['recovery_key']]['reviewer'] == t['from']
-                       and deadlines[t['recovery_key']]['role'] == t['role']
-                       and deadlines[t['recovery_key']]['scope'] == t['scope']]
-    def accepted_review(review):
-        if not approved(review, b):
-            return False
-        if review['role'] in ('QA', 'FinalQA') and review['reviewer'] in b['writers']:
-            return False
-        inherited = [t for t in valid_transfers if t['to'] == review['reviewer']
-                     and t['role'] == review['role'] and t['scope'] == review['scope']]
-        return all('verified_at' in review and timestamp(review['verified_at']) <= timestamp(deadlines[t['recovery_key']]['at'])
-                   for t in inherited)
-    def responsible(person, role, scope):
-        seen = {person}
-        while True:
-            matches = [t for t in valid_transfers if t['from'] == person and t['role'] == role and t['scope'] == scope]
-            if not matches:
-                return person
-            if len(matches) != 1 or matches[0]['to'] in seen:
-                return None
-            person = matches[0]['to']
-            seen.add(person)
+    reviews = [r for r in state['reviews'] if current(r, b) and authority.applicable_review(r)]
     if b['gated']:
         for scope in b['scopes']:
-            representatives = [responsible(r['reviewer'], r['role'], scope) for r in b['required_reviews']
+            representatives = [authority.responsible(r['reviewer'], r['role'], scope) for r in b['required_reviews']
                                if r['scope'] == scope and r['role'] in ('Architect', 'Developer', 'QA')]
             block(None in representatives or len(set(representatives)) != 3,
                   'effective gated core representatives are not independent: ' + scope)
     for request in b['required_reviews']:
-        person = responsible(request['reviewer'], request['role'], request['scope'])
-        reviews = [r for r in state['reviews'] if current(r, b) and r['reviewer'] == person and r['role'] == request['role'] and r['scope'] == request['scope']]
-        block(not reviews or not accepted_review(reviews[-1]), 'missing current applicable approval: ' + request['role'] + '/' + request['scope'])
+        person = authority.responsible(request['reviewer'], request['role'], request['scope'])
+        verdicts = [r for r in reviews if (r['reviewer'], r['role'], r['scope']) ==
+                    (person, request['role'], request['scope'])]
+        block(not verdicts or not authority.accepted(verdicts[-1]),
+              'missing current applicable approval: ' + request['role'] + '/' + request['scope'])
     material_evidence = {}
+    reopened = reopening_revisions(state)
     for issue in state['issues']:
         if issue['severity'] not in MATERIAL_SEVERITIES:
             continue
-        closure = next((r for r in state['reviews'] if r['id'] == issue.get('closed_by')), None)
-        accepted = issue['status'] == 'RESOLVED' and closure is not None and accepted_review(closure) and closure['role'] in ('QA', 'FinalQA') and issue['id'] in closure['issues'] and closure['scope'] == issue['scope']
+        issue_id = issue['id']
+        reopened_at = reopened.get(issue_id)
+        issue_reviews = [r for r in reviews if r['scope'] == issue['scope'] and issue_id in r['issues']]
+        eligible = [r for r in issue_reviews if reopened_at is None
+                    or (r['id'] in review_events and review_events[r['id']]['revision'] > reopened_at)]
+        closure = next((r for r in eligible if r['id'] == issue.get('closed_by')), None)
+        accepted = (issue['status'] == 'RESOLVED' and closure is not None
+                    and closure['role'] in ('QA', 'FinalQA') and authority.accepted(closure))
         if accepted:
-            # A historical closure cannot hide a later rejection by its closer or another reviewer.
             obligations = {(origin['reviewer'], origin.get('role', closure['role']))
                            for origin in issue['originators']}
             obligations.add((closure['reviewer'], closure['role']))
-            obligations.update((r['reviewer'], r['role']) for r in state['reviews']
-                               if current(r, b) and r['scope'] == issue['scope']
-                               and issue['id'] in r['issues'] and r['verdict'] == 'REJECTED')
+            obligations.update((r['reviewer'], r['role']) for r in issue_reviews if r['verdict'] == 'REJECTED')
             evidence = []
             for reviewer, role in obligations:
-                person = responsible(reviewer, role, issue['scope'])
-                confirmations = [r for r in state['reviews'] if r['reviewer'] == person and r['role'] == role and r['scope'] == issue['scope'] and issue['id'] in r['issues'] and current(r, b)]
-                if not confirmations or not accepted_review(confirmations[-1]):
+                person = authority.responsible(reviewer, role, issue['scope'])
+                confirmations = [r for r in eligible if (r['reviewer'], r['role']) == (person, role)]
+                if not confirmations or not authority.accepted(confirmations[-1]):
                     accepted = False
                     break
                 evidence.append(confirmations[-1])
             if accepted:
                 # closed_by anchors the resolution; fresh evidence can come from
                 # a new matching review by the effective closer or successor.
-                material_evidence[issue['id']] = evidence
-        block(not accepted, 'unresolved material issue: ' + issue['id'])
+                material_evidence[issue_id] = evidence
+        block(not accepted, 'unresolved material issue: ' + issue_id)
     gate_blockers = list(blockers)
     try:
         observed = freshness(state, ledger_path)
@@ -421,7 +596,7 @@ def readiness(state, ledger_path=None):
         observed = None
         block(True, 'cannot verify delivered file freshness: ' + str(error))
     def fresh_review(review):
-        return observed is not None and review.get('freshness') == observed
+        return fresh_binding(review, observed)
     for issue_id, evidence in material_evidence.items():
         block(not all(fresh_review(r) for r in evidence),
               'missing or stale material issue content binding; record-review for issue: ' + issue_id)
@@ -432,19 +607,15 @@ def readiness(state, ledger_path=None):
         cancelled = (work['status'] == 'CANCELLED' and bool(cancellation)
                      and current(cancellation, b))
         block(work['status'] != 'DONE' and not cancelled, 'unfinished required work: ' + work['id'])
+    role = final_role(b)
     for scope in b['scopes']:
-        role = 'SelfCheck' if verification_policy(b) == 'self_check' else 'FinalQA'
-        reviews = [r for r in state['reviews'] if r['role'] == role and r['scope'] == scope and current(r, b)]
+        verdicts = [r for r in reviews if r['role'] == role and r['scope'] == scope]
         label = 'current direct self-check' if role == 'SelfCheck' else 'independent final QA'
-        block(not reviews or not accepted_review(reviews[-1]), 'missing ' + label + ': ' + scope)
-        block(bool(reviews) and not fresh_review(reviews[-1]),
+        block(not verdicts or not authority.accepted(verdicts[-1]), 'missing ' + label + ': ' + scope)
+        block(bool(verdicts) and not fresh_review(verdicts[-1]),
               'missing or stale final content binding; record-review after verifying declared files: ' + scope)
-        for predecessor in {r['reviewer'] for r in reviews if r['verdict'] == 'REJECTED'}:
-            person = responsible(predecessor, role, scope)
-            confirmations = [r for r in reviews if r['reviewer'] == person]
-            block(not confirmations or not accepted_review(confirmations[-1])
-                  or not fresh_review(confirmations[-1]),
-                  'unresolved final verification rejection: ' + predecessor + '/' + scope)
+    for predecessor, _, scope in final_dissent(state, d, authority, fresh_review):
+        block(True, 'unresolved final verification rejection: ' + predecessor + '/' + scope)
     declared_count = (len(observed['files']) if observed is not None else
                       len({portable_path(value).as_posix() for value in state.get('delivery_files', [])
                            + [value for item in state['work_items'] for value in item['files']]}))
@@ -584,8 +755,7 @@ def transition(old, new, *, repair_responsibilities=False, resuming=False):
         require(all(request in new['baseline']['required_reviews'] for request in old['baseline']['required_reviews']), 'review responsibilities cannot be removed; use scoped transfers')
     for key, deadline in old.get('review_deadlines', {}).items():
         require(new.get('review_deadlines', {}).get(key) == deadline, 'original review deadline cannot be renewed or removed')
-    old_pair = tuple(old['baseline'][key] for key in ('spec', 'plan', 'snapshot'))
-    new_pair = tuple(new['baseline'][key] for key in ('spec', 'plan', 'snapshot'))
+    old_pair, new_pair = baseline_key(old['baseline']), baseline_key(new['baseline'])
     if old['baseline'] != new['baseline']:
         require(old_pair != new_pair, 'changed baseline requires a fresh version/snapshot')
         historical = [tuple(e['baseline'][key] for key in ('spec', 'plan', 'snapshot'))
@@ -609,9 +779,25 @@ def transition(old, new, *, repair_responsibilities=False, resuming=False):
     monotonic(old['counters'], new['counters'])
 
 
-def event(state, action, reason):
+def event(state, action, reason, previous=None, *, ledger_path=None):
     require(nonempty(reason), 'reason required')
-    state['audit'].append({'id': 'r' + str(state['revision']), 'revision': state['revision'],
+    appends = {}
+    for collection in ('reviews', 'transfers'):
+        start = len(previous[collection]) if previous is not None else 0
+        appends[collection + '_appended'] = [row['id'] for row in state[collection][start:]]
+    if previous is not None and not current(previous['baseline'], state['baseline']):
+        # Capture outstanding obligations against the outgoing declared files,
+        # not merely the fact that an older review once received a binding.
+        try:
+            observed = freshness(previous, ledger_path)
+        except (OSError, ValueError):
+            observed = None
+        limits = defaults()
+        pending = final_dissent(previous, limits, review_authority(previous, limits, incoming=state['baseline']),
+                                lambda review: fresh_binding(review, observed))
+        appends['final_dissent_carried'] = [previous['reviews'][index]['id']
+                                           for index in sorted(pending.values())]
+    state['audit'].append({**appends, 'id': 'r' + str(state['revision']), 'revision': state['revision'],
                            'at': datetime.now(timezone.utc).isoformat(), 'action': action, 'reason': reason,
                            'operating_state': state['operating_state'],
                            'baseline': copy.deepcopy(state['baseline']),
@@ -652,7 +838,7 @@ def update(path, candidate, expected_revision, reason):
         transition(old, new)
         bind_new_reviews(new, len(old['reviews']), path, allow_unbound_rejection=rejection_only)
         new['revision'] += 1
-        event(new, 'update', reason)
+        event(new, 'update', reason, old, ledger_path=path)
         result = readiness(new, path)
         save(path, new, inspect_paths=not rejection_only)
         return result
@@ -671,7 +857,7 @@ def repair_responsibilities(path, payload, expected_revision, reason, backup):
         validate(new)
         transition(old, new, repair_responsibilities=True)
         new['revision'] += 1
-        event(new, 'repair-responsibilities', reason)
+        event(new, 'repair-responsibilities', reason, old, ledger_path=path)
         new['audit'][-1]['previous_required_reviews'] = copy.deepcopy(old['baseline']['required_reviews'])
         result = readiness(new, path)
         backup = Path(backup)
@@ -724,7 +910,7 @@ def resume(path, payload, expected_revision, reason):
         new['operating_state'] = 'ACTIVE'
         transition(old, new, resuming=True)
         new['revision'] += 1
-        event(new, 'resume', reason)
+        event(new, 'resume', reason, old)
         new['audit'][-1]['resume'] = {**copy.deepcopy(payload), 'prior_state': old['operating_state']}
         result = readiness(new, path)
         save(path, new)
@@ -789,7 +975,7 @@ def mutate(path, action, expected_revision, reason, payload=None, *, counter_nam
         transition(old, new)
         bind_new_reviews(new, len(old['reviews']), path, allow_unbound_rejection=rejection_only)
         new['revision'] += 1
-        event(new, action, reason)
+        event(new, action, reason, old)
         result = readiness(new, path)
         save(path, new, inspect_paths=not rejection_only)
         return result

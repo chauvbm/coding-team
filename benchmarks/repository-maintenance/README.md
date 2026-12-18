@@ -10,13 +10,13 @@ This task uses actual unmodified source from coding-team-codex `6055037c`, not n
 
 SOLO used one coder and self-checks. AUTO added independent final QA. FULL_TEAM obtained three independent initial s1/p1 plan verdicts, recorded gate PASS in PLAN.json, then handed separate ledger/export files to two Developers concurrently and reused the independent QA for the stable integrated result. Extra plan/role handoffs count as dispatches, not additional people. The unmodified baseline fails acceptance.
 
-Windows lacked privileges for five actual symlink tests; do not report 15/15 from those local runs. Developer/QA reports separately distinguish native junction probes and simulated symlink metadata. CI replays all three implementations on Linux and requires all 15 tests with zero skips. A successful CI replay verifies the frozen implementations, not a new model run.
+Windows lacked privileges for five actual symlink tests; do not report 15/15 from those local runs. Developer/QA reports separately distinguish native junction probes and simulated symlink metadata. The published-implementation regression requires all 15 tests to pass without skips on non-Windows hosts. A successful replay verifies the frozen implementations, not a new model run.
 
 ```text
 python benchmarks/repository-maintenance/score.py --workspace benchmarks/repository-maintenance/results/full_team
 ```
 
-The scorer reports `passed_available_checks` separately from `accepted` (all checks, no skips). Exit 0 means available checks pass; inspect coverage before claiming full acceptance. CI's Linux regression explicitly requires complete coverage.
+The scorer requires the exact inventory of 15 frozen test IDs, each run once. `accepted` requires all 15 to succeed. If a published symlink check skips because symlinks are unavailable, the scorer can still exit 0 with `passed_available_checks: true` and `accepted: false`; `coverage_limits` gives the skip detail. Expected failures are reported as failures and give exit 1.
 
 The participants were separate native subagents, given the same baseline and no coordinator acceptance or peer-mode outputs. Isolation was instruction-scoped. Source/script snapshots, author reports, independent QA reports and the full-team plan gate are published; full tool/model transcripts are not. Self-check source files are not bundled. Root recorded delivery and gate observations, but reliable comparative elapsed times, token costs and observed model metadata were unavailable and remain null. No repair was made after hidden acceptance feedback.
 
