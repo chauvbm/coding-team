@@ -4,7 +4,6 @@ from collections import Counter
 from contextlib import redirect_stdout
 import importlib.util
 import json
-import locale
 from pathlib import Path
 import subprocess
 import sys
@@ -152,20 +151,14 @@ def main():
                    '--workspace', str(args.workspace.resolve())]
         if args.acceptance is not None:
             command += ['--acceptance', str(args.acceptance.resolve())]
+        # Let diagnostics go directly to stderr; keep JSON bytes until the worker exits.
         try:
-            process = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            process = subprocess.run(command, stdout=subprocess.PIPE, timeout=60)
         except subprocess.TimeoutExpired as error:
-            diagnostics = error.stderr
-            if isinstance(diagnostics, bytes):
-                diagnostics = diagnostics.decode(locale.getpreferredencoding(False), errors='replace')
-            if diagnostics:
-                print(diagnostics, file=sys.stderr, end='')
             message = f'Acceptance worker timed out after {error.timeout} seconds'
             print(json.dumps({'acceptance_mode': mode, 'accepted': False, 'execution_error': message}))
             return 2
-        print(process.stdout, end='')
-        if process.stderr:
-            print(process.stderr, file=sys.stderr, end='')
+        sys.stdout.buffer.write(process.stdout)
         return process.returncode
     try:
         # Keep fixture import and test output away from the worker's JSON payload.

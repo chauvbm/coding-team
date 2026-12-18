@@ -1,6 +1,7 @@
 """Replay frozen external-module acceptance; no model or network calls."""
 import argparse
 from collections import Counter
+from contextlib import redirect_stdout
 import importlib.util
 import json
 import os
@@ -45,23 +46,24 @@ def main():
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.worker:
+        # Let diagnostics go directly to stderr; keep JSON bytes until the worker exits.
         try:
             run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker',
-                '--workspace', str(args.workspace.resolve())], capture_output=True, text=True, timeout=45)
+                '--workspace', str(args.workspace.resolve())], stdout=subprocess.PIPE, timeout=45)
         except subprocess.TimeoutExpired:
             print(json.dumps({'accepted': False, 'execution_error': 'acceptance exceeded 45 seconds'}))
             return 2
-        print(run.stdout, end='')
-        if run.stderr:
-            print(run.stderr, file=sys.stderr, end='')
+        sys.stdout.buffer.write(run.stdout)
         return run.returncode
     try:
         os.environ['EXTERNAL_WORKSPACE'] = str(args.workspace.resolve())
-        spec = importlib.util.spec_from_file_location('external_acceptance', Path(__file__).with_name('acceptance.py'))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        result = Results()
-        unittest.defaultTestLoader.loadTestsFromModule(module).run(result)
+        with redirect_stdout(sys.stderr):
+            spec = importlib.util.spec_from_file_location(
+                'external_acceptance', Path(__file__).with_name('acceptance.py'))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            result = Results()
+            unittest.defaultTestLoader.loadTestsFromModule(module).run(result)
         expected = Counter(f'external_acceptance.{group}.{method}'
                            for group, methods in FROZEN_TESTS.items() for method in methods)
         missing = sorted((expected - result.successes).elements())

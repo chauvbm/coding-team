@@ -3,10 +3,12 @@ import argparse
 import hashlib
 from importlib.machinery import SourceFileLoader
 import importlib.util
+from io import TextIOWrapper
 import json
 import os
 from pathlib import Path
 import stat
+import sys
 import subprocess
 import tempfile
 import zipfile
@@ -112,4 +114,7 @@ def main():
 
 
 if __name__ == '__main__':
+    # Keep the CLI path line UTF-8 even when Windows redirects stdout.
+    if isinstance(sys.stdout, TextIOWrapper):
+        sys.stdout.reconfigure(encoding='utf-8')
     raise SystemExit(main())

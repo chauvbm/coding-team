@@ -1175,6 +1175,32 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertFalse(json.loads(result.stdout)['valid'])
 
+    def test_cli_ascii_json_with_cp1252(self):
+        state = self.initial()
+        work_id = 'work-\u6771'
+        state['work_items'] = [{'id': work_id, 'owner': 'writer', 'files': [], 'status': 'PENDING'}]
+        source = self.root / 'initial.json'
+        source.write_text(json.dumps(state), encoding='utf-8')
+        env = {**os.environ, 'PYTHONUTF8': '0', 'PYTHONIOENCODING': 'cp1252'}
+        base = [sys.executable, str(HELPER)]
+        target = ['--ledger', str(self.path)]
+        init = subprocess.run(base + ['init', *target, '--input', str(source), '--reason', 'initial'],
+                              env=env, capture_output=True, timeout=15)
+        self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+        result = json.loads(init.stdout.decode('ascii'))
+        saved = ledger.read_json(self.path)
+        self.assertEqual(result['revision'], 0)
+        self.assertEqual(saved['revision'], 0)
+        self.assertEqual(saved['work_items'][0]['id'], work_id)
+        self.assertIn('unfinished required work: ' + work_id, result['blockers'])
+        self.assertEqual(result, ledger.readiness(saved, self.path))
+        for stage, expected in (('delivery', 1), ('gate', 0)):
+            with self.subTest(stage=stage):
+                check = subprocess.run(base + ['check', *target, '--stage', stage],
+                                       env=env, capture_output=True, timeout=15)
+                self.assertEqual(check.returncode, expected, check.stdout + check.stderr)
+                self.assertEqual(json.loads(check.stdout.decode('ascii')), result)
+
     def test_cli_plan_gate_succeeds_before_final_delivery(self):
         state = self.start(True)
         for role in ('Architect', 'Developer', 'QA'):
@@ -1749,6 +1775,76 @@ class LedgerTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'win32', 'native Windows directory drift')
     def test_windows_selfcheck_rejection_and_standalone_file_repair_after_directory_drift(self):
         self.assert_delivery_rejection_survives_native_directory_drift(self_check=True, full_update=True)
+
+    def test_add_issue_during_directory_drift(self):
+        original, delivered = self.declared_review(status='DONE')
+        ledger.mutate(self.path, 'consume-budget', original['revision'], 'reserve one repair',
+                      counter_name='repairs', phase='reserve')
+        original = ledger.read_json(self.path)
+        delivered.unlink()
+        delivered.mkdir()
+        rejection = self.review(original, verdict='REJECTED', evidence='declared file is now a directory')
+        result = ledger.mutate(self.path, 'record-review', original['revision'], 'record failed QA', rejection)
+        self.assertEqual(result['gate'], 'PASS')
+        self.assertEqual(result['delivery'], 'HOLD')
+        failed = ledger.read_json(self.path)
+        self.assertNotIn('freshness', failed['reviews'][-1])
+
+        revision = failed['revision']
+        draft = copy.deepcopy(failed)
+        self.material(draft)
+        issue = draft['issues'][0]
+        issue['originators'] = [{'reviewer': 'qa', 'statement': 'declared file is now a directory'}]
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'regular file'):
+            ledger.update(self.path, draft, revision, 'full update cannot carry directory drift')
+        for invalid in ({**issue, 'status': 'RESOLVED'}, {**issue, 'scope': 'unknown'},
+                        {**issue, 'closed_by': rejection['id']}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                ledger.mutate(self.path, 'add-issue', revision, 'invalid issue append', invalid)
+        self.assertEqual(self.path.read_bytes(), before)
+
+        contested = {**issue, 'id': 'note', 'severity': 'MINOR', 'status': 'CONTESTED'}
+        for payload in (issue, contested):
+            with self.subTest(status=payload['status']):
+                cli = self.narrow_cli('add-issue', revision, payload)
+                self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+                result = json.loads(cli.stdout)
+                revision += 1
+                self.assertEqual(result['revision'], revision)
+                self.assertEqual(result['gate'], 'HOLD')
+                self.assertEqual(result['delivery'], 'HOLD')
+                self.assertEqual(result['verification'], 'independent_final_qa')
+                self.assertEqual(result['file_coverage']['status'], 'UNAVAILABLE')
+                self.assertIn('unresolved material issue: bug', result['blockers'])
+                self.assertIn('unresolved final verification rejection: qa/all', result['blockers'])
+
+        added = ledger.read_json(self.path)
+        changed = {'issues', 'revision', 'audit'}
+        self.assertEqual({k: v for k, v in added.items() if k not in changed},
+                         {k: v for k, v in failed.items() if k not in changed})
+        self.assertEqual(added['issues'], [issue, contested])
+        self.assertEqual(added['audit'][:len(failed['audit'])], failed['audit'])
+        self.assertEqual([entry['action'] for entry in added['audit'][-2:]], ['add-issue', 'add-issue'])
+
+        before = self.path.read_bytes()
+        premature = self.narrow_cli('update-issue', revision,
+                                    {'id': 'bug', 'status': 'RESOLVED', 'closed_by': rejection['id']})
+        self.assertEqual(premature.returncode, 2, premature.stdout + premature.stderr)
+        self.assertEqual(self.path.read_bytes(), before)
+
+        (self.root / 'replacement.py').write_bytes(b'repaired content')
+        added['work_items'][0]['files'] = ['replacement.py']
+        repaired = ledger.update(self.path, added, revision, 'repair declared file')
+        self.assertEqual(repaired['file_coverage']['status'], 'OBSERVED')
+        self.assertEqual(repaired['delivery'], 'HOLD')
+        confirmed = {**rejection, 'id': 'repair-verified', 'verdict': 'APPROVED',
+                     'evidence': 'verified replacement content', 'issues': ['bug']}
+        result = ledger.mutate(self.path, 'record-review', repaired['revision'], 'fresh issue-specific QA', confirmed)
+        self.assertEqual(result['delivery'], 'HOLD')
+        result = ledger.mutate(self.path, 'update-issue', result['revision'], 'resolve verified repair',
+                               {'id': 'bug', 'status': 'RESOLVED', 'closed_by': confirmed['id']})
+        self.assertEqual(result['delivery'], 'PASS')
 
     def test_update_preserves_json_types_in_preexisting_audit(self):
         original = self.start()

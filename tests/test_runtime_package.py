@@ -61,6 +61,32 @@ class RuntimePackageTests(unittest.TestCase):
                 self.assertEqual(data, (name + '\n').encode('utf-8'))
                 self.assertEqual(metadata, {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)})
 
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows')
+    def test_cli_builds_zip_with_utf8_path_under_cp1252(self):
+        script = self.root / 'scripts/build_runtime_package.py'
+        shutil.copy2(builder.__file__, script)
+        shutil.copy2(runtime_resources.__file__, script.with_name('runtime_resources.py'))
+        output = self.out.with_name('runtime-ti\u1ebfng.zip')
+        command = [sys.executable, '-B', str(script), '--output', str(output)]
+        env = {**os.environ, 'PYTHONUTF8': '0', 'PYTHONIOENCODING': 'cp1252'}
+
+        result = subprocess.run(command, env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(result.stdout.decode('utf-8').replace('\r\n', '\n'), f'{output}\n')
+        with zipfile.ZipFile(output) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(set(archive.namelist()),
+                             {'coding-team/' + name for name in RUNTIME_FILES | {'runtime-package.json'}})
+            self.assertEqual(archive.read('coding-team/SKILL.md'), b'SKILL.md\n')
+
+        original = output.read_bytes()
+        again = subprocess.run(command, env=env, capture_output=True, timeout=30)
+        self.assertEqual(again.returncode, 2, again.stdout + again.stderr)
+        self.assertEqual(again.stderr, b'')
+        self.assertEqual(json.loads(again.stdout.decode('utf-8')), {'error': 'output already exists'})
+        self.assertEqual(output.read_bytes(), original)
+
     def test_extracted_package_can_be_rebuilt_without_git(self):
         for module in (builder, runtime_resources):
             script = Path(module.__file__)

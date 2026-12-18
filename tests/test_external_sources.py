@@ -4,9 +4,11 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -18,6 +20,35 @@ def digest(path):
 
 
 class ExternalSourceTests(unittest.TestCase):
+    def test_noisy_acceptance_preserves_cli_json(self):
+        env = dict(os.environ, PYTHONUTF8='0', PYTHONIOENCODING='utf-8')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runner = root / 'score.py'
+            runner.write_bytes((PILOT / 'score.py').read_bytes())
+            (root / 'acceptance.py').write_text(
+                "import unittest\n"
+                "print('external fixture import log: \u00c1')\n"
+                "class AcceptanceTest(unittest.TestCase):\n"
+                "    def test_case(self):\n"
+                "        print('external fixture test log: \u00dd')\n"
+                "        self.fail('fixture failure')\n",
+                encoding='utf-8',
+            )
+            run = subprocess.run([sys.executable, '-B', str(runner), '--workspace', str(root)],
+                                 capture_output=True, env=env, timeout=30)
+
+        self.assertEqual(run.returncode, 1, run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual(result['tests_run'], 1)
+        self.assertFalse(result['accepted'])
+        self.assertEqual(result['failures'][0]['test'], 'external_acceptance.AcceptanceTest.test_case')
+        self.assertIn('fixture failure', result['failures'][0]['detail'])
+        self.assertEqual(run.stderr.decode('utf-8').splitlines(), [
+            'external fixture import log: \u00c1',
+            'external fixture test log: \u00dd',
+        ])
+
     def test_baseline_rejected_and_four_frozen_conditions_pass(self):
         for mode in ('baseline', 'control', 'solo', 'auto', 'full_team'):
             with self.subTest(mode=mode):

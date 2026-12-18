@@ -4,6 +4,7 @@ from functools import partial
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -23,11 +24,11 @@ class CodingPilotTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def run_score_process(self, workspace, acceptance=None):
+    def run_score_process(self, workspace, acceptance=None, *, env=None):
         command = [sys.executable, str(PILOT / 'score.py'), '--workspace', str(workspace)]
         if acceptance is not None:
             command += ['--acceptance', str(acceptance)]
-        return subprocess.run(command, capture_output=True, text=True, timeout=60)
+        return subprocess.run(command, capture_output=True, env=env, timeout=60)
 
     def run_score(self, workspace, acceptance=None):
         process = self.run_score_process(workspace, acceptance)
@@ -37,13 +38,15 @@ class CodingPilotTests(unittest.TestCase):
         source = (
             'import logging, sys, unittest\n'
             'logging.basicConfig(stream=sys.stdout, level=logging.WARNING)\n'
-            'print("fixture import print")\n'
-            'logging.warning("fixture import log")\n'
+            'print("fixture import print: \u00c1")\n'
+            'logging.warning("fixture import log: \u00dd")\n'
             'class Task1(unittest.TestCase):\n'
             ' def test_ok(self):\n'
-            '  print("fixture test print")\n'
-            '  logging.warning("fixture test log")\n'
+            '  print("fixture test print: \u00dd")\n'
+            '  logging.warning("fixture test log: \u00c1")\n'
         )
+        # Windows CP1252 remains the locale encoding, while both processes emit UTF-8.
+        env = dict(os.environ, PYTHONUTF8='0', PYTHONIOENCODING='utf-8')
         with tempfile.TemporaryDirectory() as temporary:
             acceptance = Path(temporary) / 'test_cases.py'
             for import_error in (False, True):
@@ -52,11 +55,11 @@ class CodingPilotTests(unittest.TestCase):
                         source + ('raise RuntimeError("fixture failed import")\n' if import_error else ''),
                         encoding='utf-8',
                     )
-                    process = self.run_score_process(PILOT, acceptance)
+                    process = self.run_score_process(PILOT, acceptance, env=env)
                     result = json.loads(process.stdout)
                     self.assertEqual(result['acceptance_mode'], 'diagnostic')
                     self.assertFalse(result['accepted'])
-                    diagnostics = ['fixture import print', 'WARNING:root:fixture import log']
+                    diagnostics = ['fixture import print: \u00c1', 'WARNING:root:fixture import log: \u00dd']
                     if import_error:
                         self.assertEqual(process.returncode, 2)
                         self.assertEqual(result['execution_error'], 'fixture failed import')
@@ -65,8 +68,8 @@ class CodingPilotTests(unittest.TestCase):
                         self.assertEqual(result['tests_run'], 1)
                         self.assertEqual(result['tasks_passed'], 1)
                         self.assertTrue(result['tasks']['Task1'])
-                        diagnostics += ['fixture test print', 'WARNING:root:fixture test log']
-                    self.assertEqual(process.stderr.splitlines(), diagnostics)
+                        diagnostics += ['fixture test print: \u00dd', 'WARNING:root:fixture test log: \u00c1']
+                    self.assertEqual(process.stderr.decode('utf-8').splitlines(), diagnostics)
 
     def test_seeded_baseline_fails_every_task(self):
         code, result = self.run_score(PILOT / 'baseline')
@@ -235,11 +238,10 @@ class CodingPilotTests(unittest.TestCase):
     def test_parent_timeout_emits_execution_error_json(self):
         scorer = self.load_score_module()
         stdout, stderr = io.StringIO(), io.StringIO()
-        timeout = subprocess.TimeoutExpired(['pilot-worker'], 60,
-                                            output=b'partial output', stderr=b'partial error')
+        timeout = subprocess.TimeoutExpired(['pilot-worker'], 60, output=b'partial output')
         with (
             mock.patch.object(sys, 'argv', ['score.py', '--workspace', str(PILOT)]),
-            mock.patch.object(subprocess, 'run', side_effect=timeout),
+            mock.patch.object(subprocess, 'run', side_effect=timeout) as run,
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
@@ -249,4 +251,5 @@ class CodingPilotTests(unittest.TestCase):
         result = json.loads(stdout.getvalue())
         self.assertFalse(result['accepted'])
         self.assertIn('timed out', result['execution_error'].lower())
-        self.assertEqual(stderr.getvalue(), 'partial error')
+        self.assertEqual(run.call_args.kwargs, {'stdout': subprocess.PIPE, 'timeout': 60})
+        self.assertEqual(stderr.getvalue(), '')

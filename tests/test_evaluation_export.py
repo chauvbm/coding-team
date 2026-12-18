@@ -52,6 +52,33 @@ class ExportTests(unittest.TestCase):
         self.assertFalse((skill / 'tests').exists())
         self.assertFalse((skill / 'evaluations').exists())
 
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows')
+    def test_cli_exports_inputs_with_utf8_path_under_cp1252(self):
+        script = self.root / 'scripts/export_evaluation_inputs.py'
+        shutil.copy2(exporter.__file__, script)
+        shutil.copy2(runtime_resources.__file__, script.with_name('runtime_resources.py'))
+        output = self.output.with_name('export-ti\u1ebfng').resolve()
+        command = [sys.executable, '-B', str(script), '--cases', str(self.fixture), '--output', str(output)]
+        env = {**os.environ, 'PYTHONUTF8': '0', 'PYTHONIOENCODING': 'cp1252'}
+
+        result = subprocess.run(command, env=env, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, b'')
+        self.assertEqual(result.stdout.decode('utf-8').replace('\r\n', '\n'), f'{output}\n')
+        self.assertEqual({path.name for path in (output / 'inputs').iterdir()}, {'01.json'})
+        input_file = output / 'inputs/01.json'
+        self.assertEqual(json.loads(input_file.read_text(encoding='utf-8')),
+                         {'instructions': 'decide', 'case': {'id': 'a', 'input': 'request'}})
+        self.assertEqual((output / 'skill/SKILL.md').read_bytes(), b'SKILL.md\r\n')
+
+        original = input_file.read_bytes()
+        again = subprocess.run(command, env=env, capture_output=True, timeout=30)
+        self.assertEqual(again.returncode, 2, again.stdout + again.stderr)
+        self.assertEqual(again.stderr, b'')
+        self.assertEqual(json.loads(again.stdout.decode('utf-8')),
+                         {'error': f'export destination already exists: {output}'})
+        self.assertEqual(input_file.read_bytes(), original)
+
     def test_default_destination_remains_a_temporary_export(self):
         with mock.patch.object(exporter.tempfile, 'tempdir', str(self.root.parent)):
             out = exporter.export_inputs(self.root, self.fixture)

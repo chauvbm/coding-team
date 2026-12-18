@@ -1,4 +1,6 @@
 """Policy storage and controls regression tests; all writes use temporary fixtures."""
+import base64
+import codecs
 import errno
 import importlib.util
 import json
@@ -233,10 +235,32 @@ class PolicyTests(unittest.TestCase):
         with mock.patch.object(policy.os, 'name', 'posix'):
             self.assertEqual(shlex.split(policy.shell_argument(value)), [value])
 
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows PowerShell parsing')
+    def test_windows_powershell_literal_round_trip(self):
+        shells = [shell for name in ('powershell', 'pwsh') if (shell := shutil.which(name))]
+        self.assertTrue(shells, 'PowerShell is required for Windows bootstrap verification')
+        value = "O'Brien O\u2019Brien \u2018left\u201a\u201b \u201csmart\u201d \"ASCII\" $(echo SUBSTITUTED)"
+        command = (
+            '& { param([string]$value) '
+            '[Console]::Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($value))) } '
+            + policy.shell_argument(value)
+        )
+        encoded = base64.b64encode(command.encode('utf-16-le')).decode('ascii')
+        for shell in shells:
+            with self.subTest(shell=shell):
+                result = subprocess.run(
+                    [shell, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                    cwd=self.root, capture_output=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                self.assertEqual(base64.b64decode(result.stdout).decode('utf-8'), value)
+
     def test_generated_bootstrap_commands_execute_with_literal_special_paths(self):
         # If $() were expanded, neither literal helper nor state path would resolve.
         special = "spaces apostrophe' $(echo SUBSTITUTED)"
-        if os.name != 'nt':
+        if os.name == 'nt':
+            special += ' O\u2019Brien \u2018left\u201a\u201b \u201csmart\u201d'
+        else:
             special += ' "double quotes"'
         skill = self.root / special / 'skill'
         helper = skill / 'scripts' / 'coding_team_policy.py'
@@ -284,15 +308,106 @@ class PolicyTests(unittest.TestCase):
                 policy.install_global_instructions(agents, self.root, self.state)
                 self.assertEqual(agents.read_bytes(), installed)
 
-    def test_bootstrap_rejects_malformed_duplicate_and_reversed_markers(self):
-        start, end = policy.START.encode(), policy.END.encode()
-        for original in (start, end, start + end + start + end, end + b'text' + start,
-                         start + start + end, start + end + end):
-            with self.subTest(original=original):
-                agents = self.root / 'AGENTS.md'
+    def test_bootstrap_preserves_bomless_cp1252(self):
+        agents = self.root / 'AGENTS.md'
+        original = '# Caf\u00e9 \u2013 existing\r\n'.encode('cp1252')
+        agents.write_bytes(original)
+        skill = self.root / '\u6f22'
+        policy.install_global_instructions(agents, skill, self.state)
+        installed = agents.read_bytes()
+        self.assertTrue(installed.startswith(original + b'\n' + policy.START.encode('utf-8')))
+        block = installed[len(original):].decode('utf-8')
+        self.assertIn((skill.resolve() / 'scripts/coding_team_policy.py').as_posix(), block)
+        self.assertTrue(block.endswith(policy.END + '\n'))
+        with mock.patch.object(policy, 'atomic_write', wraps=policy.atomic_write) as write:
+            policy.install_global_instructions(agents, skill, self.state)
+            write.assert_not_called()
+        self.assertEqual(agents.read_bytes(), installed)
+
+    def test_bootstrap_bom_install_idempotent(self):
+        agents = self.root / 'AGENTS.md'
+        for bom, encoding in (
+            (codecs.BOM_UTF8, 'utf-8'),
+            (codecs.BOM_UTF16_LE, 'utf-16-le'),
+            (codecs.BOM_UTF16_BE, 'utf-16-be'),
+            (codecs.BOM_UTF32_LE, 'utf-32-le'),
+            (codecs.BOM_UTF32_BE, 'utf-32-be'),
+        ):
+            with self.subTest(encoding=encoding):
+                original = bom + '# Existing \u6f22\U0001f680\r\n'.encode(encoding)
                 agents.write_bytes(original)
-                with self.assertRaises(ValueError):
+                policy.install_global_instructions(agents, self.root, self.state)
+                installed = agents.read_bytes()
+                self.assertTrue(installed.startswith(original + ('\n' + policy.START).encode(encoding)))
+                text = installed[len(bom):].decode(encoding)
+                self.assertEqual(text.count(policy.START), 1)
+                self.assertEqual(text.count(policy.END), 1)
+                self.assertTrue(text.endswith(policy.END + '\n'))
+                with mock.patch.object(policy, 'atomic_write', wraps=policy.atomic_write) as write:
                     policy.install_global_instructions(agents, self.root, self.state)
+                    write.assert_not_called()
+                self.assertEqual(agents.read_bytes(), installed)
+
+    def test_bootstrap_utf16le_replaces_marked_block(self):
+        agents = self.root / 'AGENTS.md'
+        encoding = 'utf-16-le'
+        prefix = codecs.BOM_UTF16_LE + '# Before \u6f22\r\n'.encode(encoding)
+        suffix = '\r\n# After \U0001f680'.encode(encoding)
+        agents.write_bytes(prefix + (policy.START + 'old block' + policy.END).encode(encoding) + suffix)
+        policy.install_global_instructions(agents, self.root, self.state)
+        installed = agents.read_bytes()
+        self.assertTrue(installed.startswith(prefix))
+        self.assertTrue(installed.endswith(suffix))
+        block = installed[len(prefix):-len(suffix)].decode(encoding)
+        self.assertTrue(block.startswith(policy.START))
+        self.assertTrue(block.endswith(policy.END))
+        self.assertNotIn('old block', block)
+
+    def test_bootstrap_rejects_malformed_duplicate_and_reversed_markers(self):
+        start, end = policy.START, policy.END
+        for bom, encoding in ((b'', 'utf-8'), (codecs.BOM_UTF16_LE, 'utf-16-le')):
+            for text in (start, end, start + end + start + end, end + 'text' + start,
+                         start + start + end, start + end + end):
+                with self.subTest(encoding=encoding, text=text):
+                    agents = self.root / 'AGENTS.md'
+                    original = bom + text.encode(encoding)
+                    agents.write_bytes(original)
+                    with self.assertRaises(ValueError):
+                        policy.install_global_instructions(agents, self.root, self.state)
+                    self.assertEqual(agents.read_bytes(), original)
+
+    def test_bootstrap_rejects_legacy_mixed_encoding(self):
+        agents = self.root / 'AGENTS.md'
+        # Reproduce the old byte append, with a suffix that can decode as UTF-16.
+        suffix = f'\n\n{policy.START}\n# Old\n{policy.END}\n'.encode('utf-8')
+        self.assertEqual(len(suffix) % 2, 0)
+        for bom, encoding in (
+            (codecs.BOM_UTF16_LE, 'utf-16-le'),
+            (codecs.BOM_UTF16_BE, 'utf-16-be'),
+            (codecs.BOM_UTF32_LE, 'utf-32-le'),
+            (codecs.BOM_UTF32_BE, 'utf-32-be'),
+        ):
+            with self.subTest(encoding=encoding):
+                payload = '# Wide \u6f22'.encode(encoding) + suffix
+                if encoding.startswith('utf-16'):
+                    self.assertNotIn(policy.START, payload.decode(encoding))
+                original = bom + payload
+                agents.write_bytes(original)
+                with mock.patch.object(policy, 'atomic_write') as write:
+                    with self.assertRaisesRegex(ValueError, 'legacy UTF-8 policy block'):
+                        policy.install_global_instructions(agents, self.root, self.state)
+                    write.assert_not_called()
+                self.assertEqual(agents.read_bytes(), original)
+
+    def test_bootstrap_rejects_unsupported_encoding(self):
+        agents = self.root / 'AGENTS.md'
+        for original in ('# Unlabeled'.encode('utf-16-le'), codecs.BOM_UTF16_LE + b'X'):
+            with self.subTest(original=original):
+                agents.write_bytes(original)
+                with mock.patch.object(policy, 'atomic_write') as write:
+                    with self.assertRaisesRegex(ValueError, 'AGENTS.md'):
+                        policy.install_global_instructions(agents, self.root, self.state)
+                    write.assert_not_called()
                 self.assertEqual(agents.read_bytes(), original)
 
     def test_bootstrap_refuses_windows_reparse_metadata_before_read(self):

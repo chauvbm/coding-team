@@ -52,16 +52,15 @@ def main():
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.worker:
+        # Let diagnostics go directly to stderr; keep JSON bytes until the worker exits.
         try:
             run = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--worker',
-                '--workspace', str(args.workspace.resolve())], capture_output=True, text=True, timeout=120)
+                '--workspace', str(args.workspace.resolve())], stdout=subprocess.PIPE, timeout=120)
         except subprocess.TimeoutExpired as error:
             print(json.dumps({'accepted': False,
                 'execution_error': f'Maintenance acceptance timed out after {error.timeout} seconds'}))
             return 2
-        print(run.stdout, end='')
-        if run.stderr:
-            print(run.stderr, file=sys.stderr, end='')
+        sys.stdout.buffer.write(run.stdout)
         return run.returncode
     try:
         os.environ['MAINTENANCE_WORKSPACE'] = str(args.workspace.resolve())

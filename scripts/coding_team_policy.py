@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
@@ -16,6 +17,15 @@ import time
 
 START = '<!-- coding-team-policy:start -->'
 END = '<!-- coding-team-policy:end -->'
+_POWERSHELL_SINGLE_QUOTES = str.maketrans({quote: quote * 2 for quote in "'\u2018\u2019\u201a\u201b"})
+_AGENTS_ENCODINGS = (
+    # Check UTF-32 first: its little-endian BOM starts with the UTF-16 LE BOM.
+    (codecs.BOM_UTF32_LE, 'utf-32-le'),
+    (codecs.BOM_UTF32_BE, 'utf-32-be'),
+    (codecs.BOM_UTF16_LE, 'utf-16-le'),
+    (codecs.BOM_UTF16_BE, 'utf-16-be'),
+    (codecs.BOM_UTF8, 'utf-8'),
+)
 
 
 def codex_home():
@@ -195,7 +205,9 @@ def apply_command(path, text, chat_id):
 def shell_argument(value):
     """Quote one literal argument for the bootstrap's host shell."""
     if os.name == 'nt':
-        return "'" + str(value).replace("'", "''") + "'"
+        # PowerShell recognizes typographic apostrophes as delimiters too.
+        # Double each original character rather than substituting an ASCII quote.
+        return "'" + str(value).translate(_POWERSHELL_SINGLE_QUOTES) + "'"
     return shlex.quote(str(value))
 
 
@@ -239,21 +251,46 @@ The Leader assesses complexity, importance, uncertainty, and impact. For small, 
 When the Leader chooses a spec and plan or adopts an existing pair, honor the user's explicit workflow choice and check eligibility. If coding-team is eligible and consistent with that choice, invoke coding-team immediately, before drafting or presenting either artifact, and follow `{adaptive_planning}`.
 
 The Leader personally drafts and revises both the spec and plan. Select independent reviewers based on each artifact's needs. Base review decisions on the original user requirements, resolve material findings, and have reviewers reassess the actual revised version. After independent review clears the spec, obtain explicit user approval of the spec before preparing or validating the plan. Apply the same independent review and revision process to the plan against the approved spec and original user requirements. Once the plan clears review, obtain explicit user approval of the plan before coding-team implementation.
-{END}'''.encode('utf-8')
+{END}'''
     with locked(agents_path):
         original = agents_path.read_bytes() if _agents_path_exists(agents_path) else b''
-        start, end = START.encode(), END.encode()
-        if original.count(start) != original.count(end) or original.count(start) > 1:
+        bom, encoding = next(
+            ((bom, encoding) for bom, encoding in _AGENTS_ENCODINGS if original.startswith(bom)),
+            (b'', 'utf-8'),
+        )
+        content = original[len(bom):]
+        if encoding != 'utf-8' and any(
+            b'\n' + marker.encode('ascii') in content for marker in (START, END)
+        ):
+            # Older installs appended raw UTF-8; an even-length suffix can
+            # decode as UTF-16 while hiding its markers from the normal check.
+            raise ValueError(
+                'AGENTS.md contains a legacy UTF-8 policy block in a wide-encoded file; '
+                'restore a clean backup or remove the mixed-encoding block before retrying'
+            )
+        # Keep the UTF-8 managed block format and round-trip undecodable legacy
+        # bytes in existing single-byte text, with or without a UTF-8 BOM.
+        errors = 'surrogateescape' if encoding == 'utf-8' else 'strict'
+        try:
+            text = content.decode(encoding, errors)
+        except UnicodeDecodeError as error:
+            raise ValueError(f'AGENTS.md is not valid {encoding}; save it as UTF-8 or add the correct BOM') from error
+        if not bom and '\x00' in text:
+            raise ValueError('AGENTS.md contains NUL bytes; save it as UTF-8 or add the correct BOM')
+
+        if text.count(START) != text.count(END) or text.count(START) > 1:
             raise ValueError('malformed or duplicate coding-team policy block in AGENTS.md')
-        if start in original:
-            begin, finish = original.index(start), original.index(end)
+        if START in text:
+            begin, finish = text.index(START), text.index(END)
             if finish < begin:
                 raise ValueError('reversed coding-team policy markers')
-            updated = original[:begin] + block + original[finish + len(end):]
+            updated = text[:begin] + block + text[finish + len(END):]
         else:
-            updated = original + (b'' if not original else b'\n' if original.endswith(b'\n') else b'\n\n') + block + b'\n'
-        if updated != original:
-            atomic_write(agents_path, updated, before_replace=_agents_path_exists)
+            separator = '' if not text else '\n' if text.endswith('\n') else '\n\n'
+            updated = text + separator + block + '\n'
+        payload = bom + updated.encode(encoding, errors)
+        if payload != original:
+            atomic_write(agents_path, payload, before_replace=_agents_path_exists)
 
 
 def main():

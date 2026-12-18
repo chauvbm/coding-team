@@ -55,27 +55,33 @@ def score_with_published_ids(changes=''):
 
 class RepositoryMaintenanceTests(unittest.TestCase):
     def test_noisy_acceptance_preserves_cli_json(self):
+        env = dict(os.environ, PYTHONUTF8='0', PYTHONIOENCODING='utf-8')
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             runner = root / 'score.py'
             runner.write_bytes((PILOT / 'score.py').read_bytes())
             (root / 'acceptance.py').write_text(
-                "import unittest\n"
-                "print('maintenance fixture import log')\n"
+                "import sys, unittest\n"
+                "print('maintenance fixture import log: \u00c1')\n"
                 "class AcceptanceTest(unittest.TestCase):\n"
                 "    def test_case(self):\n"
-                "        print('maintenance fixture test log')\n",
+                "        print('maintenance fixture test log: \u00dd')\n"
+                "        print('maintenance fixture stderr: \u1ec7', file=sys.stderr)\n",
                 encoding='utf-8',
             )
             run = subprocess.run([sys.executable, '-B', str(runner), '--workspace', str(root)],
-                                 capture_output=True, text=True, timeout=30)
+                                 capture_output=True, env=env, timeout=30)
 
         self.assertEqual(run.returncode, 1, run.stderr)
         result = json.loads(run.stdout)
         self.assertEqual(result['tests_run'], 1)
         self.assertFalse(result['accepted'])
-        self.assertIn('maintenance fixture import log', run.stderr)
-        self.assertIn('maintenance fixture test log', run.stderr)
+        self.assertFalse(result['passed_available_checks'])
+        self.assertEqual(run.stderr.decode('utf-8').splitlines(), [
+            'maintenance fixture import log: \u00c1',
+            'maintenance fixture test log: \u00dd',
+            'maintenance fixture stderr: \u1ec7',
+        ])
 
     def score(self, workspace):
         run = subprocess.run([sys.executable, str(PILOT / 'score.py'), '--workspace', str(workspace)],
@@ -85,19 +91,23 @@ class RepositoryMaintenanceTests(unittest.TestCase):
     def test_parent_worker_timeout_returns_single_json_error(self):
         scorer = str(PILOT / 'score.py')
         args = [scorer, '--workspace', str(PILOT / 'baseline')]
-        timeout = subprocess.TimeoutExpired(
-            args, 120, output=b'partial child stdout', stderr=b'partial child stderr')
+        timeout = subprocess.TimeoutExpired(args, 120, output=b'partial child stdout')
         stdout, stderr = io.StringIO(), io.StringIO()
 
-        with mock.patch.object(sys, 'argv', args), mock.patch.object(subprocess, 'run', side_effect=timeout):
-            with redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
-                runpy.run_path(scorer, run_name='__main__')
+        with (
+            mock.patch.object(sys, 'argv', args),
+            mock.patch.object(subprocess, 'run', side_effect=timeout) as run,
+            redirect_stdout(stdout), redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            runpy.run_path(scorer, run_name='__main__')
 
         self.assertEqual(caught.exception.code, 2)
         self.assertEqual(json.loads(stdout.getvalue()), {
             'accepted': False,
             'execution_error': 'Maintenance acceptance timed out after 120 seconds',
         })
+        self.assertEqual(run.call_args.kwargs, {'stdout': subprocess.PIPE, 'timeout': 120})
         self.assertEqual(stderr.getvalue(), '')
 
     def test_all_frozen_ids_must_succeed_for_acceptance(self):

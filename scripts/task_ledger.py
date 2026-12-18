@@ -920,8 +920,11 @@ def resume(path, payload, expected_revision, reason):
 def mutate(path, action, expected_revision, reason, payload=None, *, counter_name=None,
            key=None, amount=1, phase='both'):
     """Apply a narrow change to the current document in one locked transaction."""
+    # add-issue only appends OPEN/CONTESTED metadata, never paths or evidence.
+    # Validate the record structure but let readiness report native path drift.
+    issue_append_only = action == 'add-issue'
     with locked(path):
-        old = validate(read_json(path), inspect_paths=action != 'record-review')
+        old = validate(read_json(path), inspect_paths=action != 'record-review' and not issue_append_only)
         require(type(expected_revision) is int and old['revision'] == expected_revision,
                 'stale expected revision')
         new = copy.deepcopy(old)
@@ -971,13 +974,13 @@ def mutate(path, action, expected_revision, reason, payload=None, *, counter_nam
             raise ValueError('unknown mutation action')
         rejection_only = validate_review_write(new, path, old) if action == 'record-review' else False
         if action != 'record-review':
-            validate(new)
+            validate(new, inspect_paths=not issue_append_only)
         transition(old, new)
         bind_new_reviews(new, len(old['reviews']), path, allow_unbound_rejection=rejection_only)
         new['revision'] += 1
         event(new, action, reason, old)
         result = readiness(new, path)
-        save(path, new, inspect_paths=not rejection_only)
+        save(path, new, inspect_paths=not (rejection_only or issue_append_only))
         return result
 
 
@@ -1021,7 +1024,8 @@ def main(argv=None):
             result = mutate(args.ledger, args.action, args.expected_revision, args.reason, read_json(args.input))
         else:
             result = readiness(read_json(args.ledger), args.ledger)
-        print(json.dumps(result, ensure_ascii=False))
+        # Keep stdout parseable even when the host cannot encode the result's Unicode.
+        print(json.dumps(result, ensure_ascii=True))
         return 1 if args.action == 'check' and result[args.stage] != 'PASS' else 0
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(json.dumps({'valid': False, 'error': str(error)}))
