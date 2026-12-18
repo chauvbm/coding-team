@@ -57,6 +57,10 @@ When a direct `/coding-team dot on` or `/coding-team all on` returns Dot enabled
 
 Choose the role and scope first, then follow the [executor priorities](references/cli-workers.md#executor-priorities). The Leader handles coordination, Specs, Plans and acceptance. Delegate substantial work when the worker's tools, model, quota and workspace fit. On a supported Leader with Dot enabled, use Dot first for every eligible assignment. Otherwise use the guide's priorities for implementation, verification, diagnosis and independent review, including native fallbacks. Preserve independence and any required gate when changing executors.
 
+Before each dispatch or follow-up, tell the user the role ID, executor, requested model, reasoning effort and assignment. A batch can use one update with an entry per worker. Before replacing an intended external worker, explain why that route is unavailable and name the replacement's requested settings. Follow [dispatch reporting](references/model-routing.md#dispatch-reporting).
+
+For a sequence of distinct work items, show and maintain a [user-visible checklist](references/workflow.md#visible-progress). Update it as milestones finish or become blocked.
+
 Use a [Dot batch](references/cli-workers.md#dot-worker) for one to six bounded, independent assignments. Give each item a role, objective, acceptance criteria, and exact write scope. Name the relevant read files and explicit directories, or use `read_roots: ["."]` for an audit of the entire tracked repository. Multiple independent read-only workers may share this scope. Assign writes that conflict with another item's read scope in a separate batch. Ask for file and line evidence, checks actually run, and any missing inputs that block the work. Dispatch dependent work separately. Check the current chat's setting and runtime eligibility before dispatch, then verify each result and the actual workspace changes before acknowledgment. Dot's file restrictions and coordination rules are ADVISORY. Task names and model metadata supply no approval for a gate.
 
 For a correction within the same assignment scope, [follow up with the existing Dot worker](references/cli-workers.md#follow-up) after acknowledging the previous run and confirming its snapshot. Keep independent review requirements when choosing a reviewer. A follow-up preserves the original worker's context and needs its own verification and acknowledgment.
@@ -80,6 +84,8 @@ Before dispatch, read [agent contracts](references/agent-contracts.md), [model r
 ## Gates and disagreement
 
 Read [debate governance](references/debate-governance.md) for full-team plan review, material disagreement or repair loops. FULL_TEAM, a selected full-team plan review or a user-required gate needs PASS **before covered implementation**: distinct Architect, Developer and QA representatives approving the same Spec/Plan pair, testable acceptance and no unresolved BLOCKER/MAJOR. Pending or stale approval means HOLD. Material changes invalidate affected approvals; votes, silence, replacement or Leader rebuttal never supply approval.
+
+Before adopting a worker recommendation with material complexity, risk or disagreement, the Leader obtains [scoped independent review and agreement](references/debate-governance.md#worker-recommendations). Keep the affected decision pending if agreement remains unresolved. These reviews follow the task's existing mode and gates.
 
 At L3, Gate 2 also requires a complete `ct-security` report bound to the same snapshot, checked by `ct-reviewer`, with no unresolved BLOCKER/MAJOR, unless a valid user exception is recorded.
 

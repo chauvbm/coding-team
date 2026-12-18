@@ -8,6 +8,12 @@ Record only what the task needs: outcome, scope, acceptance criteria, assumption
 
 L0 needs no formal plan and stays with the Leader. L1 usually needs a checklist. Delegate L1 implementation according to the [executor priorities](cli-workers.md#executor-priorities), or implement directly in SOLO. Use Coding Team orchestration when requested or selected by the [routing table](orchestration.md#routing-table). L2 benefits from targeted delegation and a concise plan. L3 needs independent review of concrete risks and recovery, including a `ct-security` report for Gate 2. Level alone neither grants external authority nor requires additional user approval.
 
+## Visible progress
+
+When the work involves several distinct steps, publish an ordered checklist at the start. If an audit leads to several fixes, publish the repair checklist before starting those fixes. Name the concrete work items and include applicable review and verification milestones. If the current session exposes a user-visible task list, use it and update the same list in place with the host's controls. Otherwise post a Markdown checklist in chat and refresh it at meaningful milestones.
+
+Keep the list current throughout the work. Identify the active item, mark an item complete when its acceptance checks pass, and leave items unchecked with the concrete blocker when needed. Reflect changes to the sequence or scope and show progress at meaningful transitions, including when work resumes after a handoff. Keep completed items visible. The checklist shows progress while any applicable approvals, ownership records and ledger evidence remain in force.
+
 ## Delegation selection
 
 Confirm the required skills and agent tools are available in the current session. Use `orchestrator claim` when Coding Team owns coordination for the task. A standalone chat control ends after reporting or changing the requested setting.

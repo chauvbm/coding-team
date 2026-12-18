@@ -9,6 +9,12 @@ Read for multi-agent plan review or material disagreement. Leader routes issues;
 3. Leader consolidates findings by underlying failure scenario. Send each disputed issue, relevant changes and evidence only to its owner and affected reviewer(s). Use `ct-security` or a `ct-researcher` (or a Developer/Reviewer `focus`) only for a distinct unanswered question. Agent count and majority votes never settle correctness.
 4. Apply the smallest correction, then obtain affected reassessment. Initial review, correction and reassessment are phases, not an invitation to restart full-team rounds. Stop once acceptance and required approvals are satisfied.
 
+## Worker recommendations
+
+The Leader checks each actionable recommendation against the task's requirements and available evidence. Handle simple, low-impact recommendations through direct verification. Before adopting a recommendation with a materially uncertain technical trade-off, conflicting evidence or meaningful impact on scope, architecture or correctness, assign at least one other eligible, independent subagent a focused review. Do the same when the user requests independent critique. Use an already assigned independent reviewer when they can cover the specific question. Let them complete any required independent first pass before sharing peers' conclusions. Give the reviewer the proposal, scope and evidence to verify.
+
+Ask for an explicit verdict on the current proposal and its material objections. If findings conflict, the Leader routes the disputed points to the affected workers, obtains evidence or a revision and requests reassessment within the existing review limits. Record the agreed decision and its rationale when the applicable reviewers accept the current proposal and its material objections are resolved. While the point remains unresolved, keep the affected decision pending and continue independent work where allowed. In SOLO, respect the selected mode and disclose any unverified recommendation. Formal Spec and Plan, FULL_TEAM and L3 reviews retain their existing requirements.
+
 ## Canonical issues and evidence
 
 Keep one registry for the task. Each issue records its canonical ID and aliases, all originators and original statements, requirement and reviewed Spec/Plan pair or code snapshot, affected scope/dependencies, failure scenario, evidence/uncertainty, severity, owner, closure criteria and status.

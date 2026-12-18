@@ -45,6 +45,14 @@ Distinguish Requested Model from Effective Model in reports: missing metadata me
 
 Reconfigure existing agents only through supported controls. Otherwise stop or await the former writer, inspect partial changes, transfer ownership and dispatch a newly configured agent. Changed executors keep task history and allowances.
 
+## Dispatch reporting
+
+The Leader posts a short, user-visible update immediately before dispatch or follow-up. For each worker, name the role or variant ID, executor, requested model and effort, and the work item. For example, `ct-reviewer (native) · requested model gpt-6.2-sol · effort high · review the installer changes`. A batch can share one update with a separate entry for each worker, including each internal Dot worker being assigned. A same-worker follow-up names the existing worker and its recorded dispatch settings.
+
+Use the settings selected through the runtime or recorded with the run. If a field is inherited or unavailable, say `inherited`, `unsupported` or `unreported` as appropriate. When a provider encodes effort in its catalog model ID, report the catalog value if known. Only runtime metadata establishes the effective model or effort.
+
+If an external route chosen for the work item cannot run it, explain the observed reason before dispatching a fallback. State which eligible worker will take over, with its role ID, executor, requested model and effort. For example, `Dot cannot dispatch because the model and effort are unset. I’ll assign the installer review to ct-reviewer (native) · requested model gpt-6.2-sol · effort high.` Verify any affected reservation and preserve review independence and model pins before reassigning work. Reconcile an uncertain external run before reassigning its scope. [Executor priorities](cli-workers.md#executor-priorities)
+
 ## Change the defaults
 
 Change tiers or role mappings only when the user asks for a persistent change: edit `platforms/<platform>.json` in the source checkout and reinstall (editing the installed copy makes `doctor` report a modified managed file). Validate with `python scripts/coding_team.py check-config --platform <platform>` or `check-config --input FILE`: exit 0 for valid structure, 2 for invalid input, always with `availability_verified: false`. Effort values must be in the platform's `effort_vocabulary`.
