@@ -14,13 +14,15 @@ import ct_cli_workers as workers
 import ct_storage
 from ct_cli_worker_state import StateError
 from ct_dot_batch import (BatchError, REASONING_EFFORT, WORKER_MODEL, parse_batch_reply, render_batch_prompt,
-                          parse_followup_reply, render_followup_prompt, summarize_batch_execution)
+                          parse_followup_reply, render_followup_prompt, summarize_batch_execution,
+                          valid_worker_settings)
 from ct_dot_review import ReviewError, dispatch
 
 
 _PATH_FIELDS = ('read_paths', 'write_paths', 'test_paths', 'check_outputs')
 _ITEM_FIELDS = {'item_id', 'variant', 'prompt', 'read_roots', *_PATH_FIELDS}
 _REQUIRED_FIELDS = {'item_id', 'variant', 'prompt', 'read_paths', 'write_paths'}
+_LEGACY_SETTINGS = {'model': WORKER_MODEL, 'reasoning_effort': REASONING_EFFORT}
 
 
 def find_executable(workspace, env, home):
@@ -74,7 +76,8 @@ def _assignment(payload, workspace, source_root):
         if len(roots) != len(normalized_roots):
             raise workers.CliWorkerError('INVALID_ASSIGNMENT')
         raw = {key: value for key, value in item.items() if key not in ('item_id', 'read_roots')}
-        raw.update(run_id=payload['run_id'], work_item_id=item_id, model=WORKER_MODEL)
+        # The shared validator requires a model, but the run owns Dot's actual settings.
+        raw.update(run_id=payload['run_id'], work_item_id=item_id, model='dot')
         assignment, _, caps = workers._assignment(raw, source_root, read_limit=None)
         access = {os.path.normcase(path) for key in _PATH_FIELDS for path in assignment[key]}
         writes = {os.path.normcase(path) for key in ('write_paths', 'check_outputs') for path in assignment[key]}
@@ -213,6 +216,21 @@ def _reserved_metadata(row):
     return metadata
 
 
+def _check_settings(settings):
+    if (not isinstance(settings, dict) or settings.keys() != {'model', 'reasoning_effort'}
+            or not valid_worker_settings(settings['model'], settings['reasoning_effort'])):
+        raise StateError('STATE_UNAVAILABLE')
+    return settings
+
+
+def _recorded_settings(row, metadata):
+    # Before per-run settings were persisted, all Dot runs used this pair.
+    settings = _check_settings(metadata.get('worker_settings', _LEGACY_SETTINGS))
+    if row['requested_model'] != settings['model']:
+        raise StateError('STATE_UNAVAILABLE')
+    return settings
+
+
 def _owned_run(store, connection, run_id, owner):
     row = store.run(connection, run_id) if connection is not None else None
     if row is None:
@@ -255,7 +273,7 @@ def _resume_context(store, connection, owner, predecessor, contracts):
         if key in inherited:
             guard[key] = inherited[key]
     workers._ack_metadata(json.dumps(guard), read_limit=None)
-    return continuations, guard, ack['git_changes']
+    return continuations, guard, ack['git_changes'], _recorded_settings(parent, metadata)
 
 
 def _guard_observed(workspace, guard):
@@ -336,7 +354,7 @@ def _finish(store, run_id, *, confirmed, reason, result=None):
 
 
 def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_roots, digest, request_id,
-             contracts, resume_run_id):
+             contracts, resume_run_id, settings):
     reserved = False
     try:
         with ct_storage.locked(lock_base):
@@ -346,7 +364,8 @@ def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_ro
                 if store.provider_busy(connection, 'dot'):
                     raise workers.CliWorkerError('DOT_ROOM_BUSY')
                 if resume_run_id:
-                    continuations, guard, prior_changes = _resume_context(store, connection, owner, resume_run_id, contracts)
+                    continuations, guard, prior_changes, settings = _resume_context(
+                        store, connection, owner, resume_run_id, contracts)
                     _check_resume_snapshot(workspace, guard, prior_changes)
                 declared_reads = scope['read_paths']
                 scope = {**scope, 'read_paths': _expand_read_scope(workspace, read_roots, declared_reads,
@@ -367,13 +386,14 @@ def _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_ro
                 allowed = set(scope['write_paths'] + scope['check_outputs'])
                 metadata = {'scope': scope, 'baseline': baseline, 'batch_digest': digest,
                             'unassigned_changes': _filter_changes(changes, allowed), 'all_changes': changes,
-                            'request_id': request_id, 'submitted': False, 'item_contracts': contracts}
+                            'request_id': request_id, 'submitted': False, 'item_contracts': contracts,
+                            'worker_settings': settings}
                 if read_roots:
                     metadata.update(read_roots=read_roots, declared_reads=declared_reads)
                 if resume_run_id:
                     metadata.update(resume_run_id=resume_run_id, continuations=continuations, guard=guard)
                 store.reserve(connection, owner, {'run_id': run_id, 'work_item_id': run_id,
-                                                  'variant': 'dot-batch', 'model': WORKER_MODEL}, metadata)
+                                                  'variant': 'dot-batch', 'model': settings['model']}, metadata)
                 reserved = True
     except workers._STATE_FAILURES:
         if reserved:
@@ -393,12 +413,18 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
     batch, scope, read_roots, digest, timeout, contracts = _assignment(payload, workspace, source_root)
     run_id = batch['batch_id']
     resume_run_id = payload.get('resume_run_id')
+    settings = None
     if not reconcile:
         # Read activation before creating a run lock or touching CLI dependencies.
         with store.transaction(create=False) as connection:
             initial = store.activation(connection, owner)
             if not initial['enabled']:
                 raise workers.CliWorkerError('WORKER_OFF')
+            if not resume_run_id:
+                settings = store.dot_settings(connection, owner)
+                if settings is None:
+                    raise workers.CliWorkerError('DOT_AGENT_SETTINGS_REQUIRED')
+                _check_settings(settings)
     with _run_lock(store, run_id):
         if reconcile:
             with store.transaction(create=False) as connection:
@@ -412,12 +438,16 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
                 _finish(store, run_id, confirmed=False, reason='DOT_NOT_SUBMITTED')
                 return {'status': 'ERROR', 'reason': 'DOT_NOT_SUBMITTED', 'requires_ack': False,
                         'delivery': 'not_sent', 'run_id': run_id}
+            try:
+                settings = _recorded_settings(row, metadata)
+            except StateError:
+                raise workers.CliWorkerError('STATE_UNAVAILABLE', run_id=run_id, requires_ack=True) from None
             request_id = metadata['request_id']
             prompt = ''
         else:
             request_id = uuid4().hex[:16]
             try:
-                prompt = None if resume_run_id else render_batch_prompt(batch, request_id)
+                prompt = None if resume_run_id else render_batch_prompt(batch, request_id, **settings)
             except BatchError:
                 raise workers.CliWorkerError('DOT_INVALID_BATCH') from None
         try:
@@ -428,10 +458,11 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
             raise
         if not reconcile:
             metadata = _reserve(store, lock_base, owner, run_id, initial, workspace, scope, read_roots,
-                                digest, request_id, contracts, resume_run_id)
+                                digest, request_id, contracts, resume_run_id, settings)
+            settings = metadata['worker_settings']
             if resume_run_id:
                 try:
-                    prompt = render_followup_prompt(batch, request_id, metadata['continuations'])
+                    prompt = render_followup_prompt(batch, request_id, metadata['continuations'], **settings)
                 except BatchError:
                     _finish(store, run_id, confirmed=False, reason='DOT_INVALID_BATCH')
                     raise workers.CliWorkerError('DOT_INVALID_BATCH') from None
@@ -442,6 +473,7 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
         response = {'run_id': run_id, 'request_id': request_id,
                     'delivery': 'unknown' if reconcile else 'not_sent',
                     'workspace': str(workspace), 'baseline': metadata['baseline'],
+                    'requested_model': settings['model'], 'requested_reasoning_effort': settings['reasoning_effort'],
                     'runtime_evidence': 'not_exposed_in_dot_terminal',
                     'guarantees': {'write_scope': 'ADVISORY', 'coordination_only': 'ADVISORY', 'read_scope': 'ADVISORY'}}
         try:
@@ -449,9 +481,9 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
                 raw = dispatch(executable, prompt, request_id, timeout, response, workspace=workspace,
                                env=env, batch_id=run_id, reconcile=reconcile, authorize_send=authorize_send)
                 if resume_run_id:
-                    result = parse_followup_reply(raw, batch, metadata.get('continuations', {}))
+                    result = parse_followup_reply(raw, batch, metadata.get('continuations', {}), **settings)
                 else:
-                    result = parse_batch_reply(raw, batch, allow_legacy_timing=reconcile)
+                    result = parse_batch_reply(raw, batch, allow_legacy_timing=reconcile, **settings)
             except (ReviewError, BatchError, workers.CliWorkerError, KeyboardInterrupt) as exc:
                 reason = workers._adapter_failure(exc, 'DOT_REPLY_INVALID' if isinstance(exc, BatchError)
                                                   else 'DOT_TRANSPORT_INCOMPLETE')
@@ -522,8 +554,13 @@ def execute(operation, payload, *, workspace, owner, store, lock_base, env, home
         if payload not in (None, {}):
             raise workers.CliWorkerError('INVALID_PAYLOAD')
         executable = find_executable(workspace, env, home)
+        with store.transaction(create=False) as connection:
+            settings = store.dot_settings(connection, owner)
+        if settings is not None:
+            _check_settings(settings)
         return {'provider': 'dot', 'executable': str(executable), 'workspace': str(workspace),
-                'requested_model': WORKER_MODEL, 'requested_reasoning_effort': REASONING_EFFORT,
+                'requested_model': settings['model'] if settings else None,
+                'requested_reasoning_effort': settings['reasoning_effort'] if settings else None,
                 'availability_verified': False}
     if operation == 'ack':
         return _ack(payload, workspace, owner, store)

@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from uuid import uuid4
 
 import ct_roles
 import ct_storage
@@ -84,6 +85,8 @@ def parse_command(text):
     if not isinstance(text, str) or '\n' in text.strip() or '\r' in text.strip():
         return None
     words = text.strip().lower().split()
+    if len(words) == 3 and words[0] in COMMAND_PREFIXES and words[1:] == ['dot', 'agent']:
+        return 'dot', 'agent'
     if (len(words) == 3 and words[0] in COMMAND_PREFIXES
             and words[1] in (*PROVIDERS, 'all') and words[2] in ('on', 'off')):
         return words[1], words[2]
@@ -93,6 +96,7 @@ def parse_command(text):
 def help_lines():
     return ['/coding-team agy on|off - allow or disable Agy CLI in this chat/workspace (default OFF)',
             '/coding-team dot on|off - allow or disable Dot via the Codex CLI on Windows (default OFF)',
+            '/coding-team dot agent - choose a model and reasoning effort for enabled Dot',
             '/coding-team all on|off - allow or disable all supported CLI workers in this chat/workspace',
             'Agy: external inspect agy, choose a current model, external run agy, verify the workspace diff, external ack agy.',
             'Dot: external inspect dot, external run dot, external reconcile dot if delivery is uncertain, '
@@ -178,8 +182,61 @@ def _codex_providers():
     return ('agy', 'dot') if sys.platform == 'win32' else ('agy',)
 
 
+def _dot_agent(adapter, lock_base, workspace, owner, store, env, home, dot_selection):
+    from ct_dot_batch import valid_worker_settings
+    from ct_dot_models import list_models
+
+    if dot_selection is not None:
+        token, model_number, effort_number = dot_selection
+        if (not re.fullmatch(r'[a-f0-9]{32}', token)
+                or any(not re.fullmatch(r'[1-9][0-9]{0,3}', choice) for choice in (model_number, effort_number))):
+            raise CliWorkerError('INVALID_DOT_SELECTION')
+        with ct_storage.locked(lock_base), store.transaction() as connection:
+            activation = store.activation(connection, owner)
+            if not activation['enabled']:
+                raise CliWorkerError('WORKER_OFF')
+            models = store.dot_catalog(connection, owner, token)
+            try:
+                model = models[int(model_number) - 1]
+                effort = model['reasoning_efforts'][int(effort_number) - 1]
+            except IndexError:
+                raise CliWorkerError('INVALID_DOT_SELECTION') from None
+            settings = {'model': model['model'], 'reasoning_effort': effort}
+            if not valid_worker_settings(**settings):
+                raise CliWorkerError('INVALID_DOT_SELECTION')
+            store.set_dot_settings(connection, owner, settings)
+            store.clear_dot_selection(connection, owner, token)
+            return dict(store.activation(connection, owner), model_settings=settings, ready=True)
+
+    token = uuid4().hex
+    with ct_storage.locked(lock_base), store.transaction() as connection:
+        if not store.activation(connection, owner)['enabled']:
+            raise CliWorkerError('WORKER_OFF')
+        store.begin_dot_selection(connection, owner, token)
+    try:
+        executable = adapter.find_executable(workspace, env, home)
+        models = list_models(executable, workspace=workspace, env=env)
+        with ct_storage.locked(lock_base), store.transaction() as connection:
+            store.set_dot_catalog(connection, owner, token, models)
+            activation = store.activation(connection, owner)
+            settings = store.dot_settings(connection, owner)
+    except CliWorkerError:
+        with ct_storage.locked(lock_base), store.transaction() as connection:
+            store.clear_dot_selection(connection, owner, token)
+        raise
+    return dict(activation, status='DOT_SELECTION_REQUIRED', selection_id=token, models=models,
+                model_settings=settings, ready=settings is not None, availability_verified=False)
+
+
 @_boundary
-def control(cfg, env, home, provider, action):
+def control(cfg, env, home, provider, action, *, dot_selection=None):
+    if provider == 'dot' and action == 'agent':
+        adapter, lock_base, workspace, owner, store = _context(cfg, env, home, provider)
+        result = _dot_agent(adapter, lock_base, workspace, owner, store,
+                            _dot_environment(cfg, env, home, workspace), home, dot_selection)
+        return dict(result, workspace=str(workspace), platform=owner[0], chat_id=owner[1], provider='dot')
+    if dot_selection is not None:
+        raise CliWorkerError('INVALID_DOT_SELECTION')
     if action not in ('on', 'off'):
         raise CliWorkerError('INVALID_ACTION')
     providers = _codex_providers() if provider == 'all' else (provider,)
@@ -188,6 +245,12 @@ def control(cfg, env, home, provider, action):
         with store.transaction() as connection:
             activations = {name: store.set_activation(connection, (*owner[:3], name), action == 'on')
                            for name in providers}
+            if 'dot' in activations:
+                dot_owner = (*owner[:3], 'dot')
+                if action == 'off':
+                    store.clear_dot_selection(connection, dot_owner)
+                settings = store.dot_settings(connection, dot_owner)
+                activations['dot'].update(model_settings=settings, ready=action == 'on' and settings is not None)
     context = {'workspace': str(workspace), 'platform': owner[0], 'chat_id': owner[1]}
     if provider == 'all':
         return dict(context, external_workers=activations)
@@ -207,6 +270,9 @@ def status(cfg, env, home):
                                      active_runs=store.active_count(connection, worker_owner),
                                      workspace_busy=workspace_busy, supported=True, workspace=str(workspace))
             if provider == 'dot':
+                settings = store.dot_settings(connection, worker_owner)
+                results[provider].update(model_settings=settings,
+                                         ready=results[provider]['enabled'] and settings is not None)
                 results[provider]['room_busy'] = store.provider_busy(connection, provider)
                 results[provider]['pending_runs'] = store.active_runs(connection, worker_owner)
     for provider, result in results.items():

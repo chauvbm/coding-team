@@ -345,6 +345,7 @@ def _parser():
         item = sub.add_parser(name)
         if name == 'command':
             item.add_argument('text')
+            item.add_argument('--dot-selection', nargs=3, metavar=('TOKEN', 'MODEL_NUMBER', 'EFFORT_NUMBER'))
         item.add_argument('--platform', choices=PLATFORMS)
 
     item = sub.add_parser('external')
@@ -413,7 +414,9 @@ def _controls(args, env, home):
         text = args.text.strip()
         external = ct_cli_workers.parse_command(text)
         if external is not None:
-            return ct_cli_workers.control(cfg, env, home, *external), 0
+            return ct_cli_workers.control(cfg, env, home, *external, dot_selection=args.dot_selection), 0
+        if args.dot_selection is not None:
+            raise ct_cli_workers.CliWorkerError('INVALID_DOT_SELECTION')
         words = text.lower().split()
         action = ''
         if words and words[0] in ct_cli_workers.COMMAND_PREFIXES and '\n' not in text and '\r' not in text:

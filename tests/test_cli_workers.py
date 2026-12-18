@@ -514,10 +514,173 @@ class CliWorkerTests(unittest.TestCase):
     def test_plain_complete_command_grammar(self):
         self.assertEqual(workers.parse_command('/coding-team agy on'), ('agy', 'on'))
         self.assertEqual(workers.parse_command('$coding-team agy off'), ('agy', 'off'))
+        self.assertEqual(workers.parse_command('/coding-team dot agent'), ('dot', 'agent'))
         self.assertIsNone(workers.parse_command('/coding-team on'))
         for text in ('"/coding-team agy on"', '/coding-team agy on\n/coding-team off',
-                     '/coding-team agy on --global', '/coding-team agy auto on'):
+                     '/coding-team agy on --global', '/coding-team agy auto on',
+                     '/coding-team agy agent', '/coding-team all agent', '/coding-team dot agent 1 2'):
             self.assertIsNone(workers.parse_command(text))
+
+    def dot_control(self, action, selection=None, provider='dot'):
+        return workers.control(self.cfg, self.env, self.home, provider, action, dot_selection=selection)
+
+    def dot_status(self):
+        return workers.status(self.cfg, self.env, self.home)['dot']
+
+    def stub_dot_catalog(self):
+        import ct_dot_models
+
+        self.enterContext(mock.patch.object(workers.sys, 'platform', 'win32'))
+        return self.enterContext(mock.patch.object(ct_dot_models, 'list_models', return_value=[
+            {'model': 'model-a', 'display_name': 'Model A', 'reasoning_efforts': ['low', 'high']},
+            {'model': 'model-b', 'display_name': 'Model B', 'reasoning_efforts': ['medium']},
+        ]))
+
+    def test_dot_agent_stores_selected_pair_and_unlocks_fresh_dispatch(self):
+        catalog = self.stub_dot_catalog()
+        self.rejected('WORKER_OFF', lambda: self.dot_control('agent'))
+        self.assertTrue(self.dot_control('on')['enabled'])
+        self.assertFalse(self.dot_status()['ready'])
+        self.assertIsNone(self.dot_status()['model_settings'])
+        catalog.assert_not_called()
+
+        picker = self.dot_control('agent')
+        self.assertEqual(picker['status'], 'DOT_SELECTION_REQUIRED')
+        self.assertEqual(picker['models'], catalog.return_value)
+        self.assertIsNone(picker['model_settings'])
+        self.assertFalse(self.dot_status()['ready'])
+        self.assertEqual(catalog.call_args.kwargs['workspace'], self.workspace)
+        self.assertEqual(Path(catalog.call_args.kwargs['env']['CODEX_HOME']), self.home / '.codex')
+
+        updated = self.dot_control('agent', (picker['selection_id'], '1', '2'))
+        selected = {'model': 'model-a', 'reasoning_effort': 'high'}
+        self.assertTrue(updated['enabled'])
+        self.assertEqual(updated['model_settings'], selected)
+        observed = self.dot_status()
+        self.assertEqual(observed['model_settings'], selected)
+        self.assertTrue(observed['ready'])
+        self.assertEqual(observed['epoch'], updated['epoch'])
+        catalog.assert_called_once()
+
+    def test_dot_agent_checks_indices_and_consumes_only_successful_selection(self):
+        self.stub_dot_catalog()
+        self.dot_control('on')
+        token = self.dot_control('agent')['selection_id']
+        for pair in (('0', '1'), ('3', '1'), ('2', '2'), ('1', '0'), ('a', '1'), ('１', '1')):
+            with self.subTest(pair=pair):
+                self.rejected('INVALID_DOT_SELECTION', lambda: self.dot_control('agent', (token, *pair)))
+        self.assertFalse(self.dot_status()['ready'])
+        self.assertEqual(self.dot_control('agent', (token, '2', '1'))['model_settings'],
+                         {'model': 'model-b', 'reasoning_effort': 'medium'})
+        self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (token, '1', '1')))
+
+    def test_dot_agent_confirmation_cli_accepts_picker_numbers_only_for_dot_agent(self):
+        import coding_team
+
+        self.stub_dot_catalog()
+        self.dot_control('on', provider='all')
+        parser = coding_team._parser()
+
+        def command(text, *options):
+            args = parser.parse_args(['command', text, '--platform', 'codex', *options])
+            result, code = coding_team._controls(args, self.env, self.home)
+            self.assertEqual(code, 0)
+            return result
+
+        picker = command('$coding-team dot agent')
+        selection = ('--dot-selection', picker['selection_id'], '1', '1')
+        for other in ('/coding-team dot on', '/coding-team all off', '/coding-team status'):
+            with self.subTest(command=other):
+                self.rejected('INVALID_DOT_SELECTION', lambda: command(other, *selection))
+        self.assertEqual(command('/coding-team dot agent', *selection)['model_settings'],
+                         {'model': 'model-a', 'reasoning_effort': 'low'})
+
+    def test_dot_agent_rejects_other_owner_superseded_and_off_tokens(self):
+        self.stub_dot_catalog()
+        self.dot_control('on')
+        old_token = self.dot_control('agent')['selection_id']
+        token = self.dot_control('agent')['selection_id']
+        self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (old_token, '1', '1')))
+
+        with mock.patch.dict(self.env, CODEX_THREAD_ID='chat-two'):
+            self.dot_control('on')
+            self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (token, '1', '1')))
+        other_workspace = self.base / 'other-workspace'
+        other_workspace.mkdir()
+        with mock.patch.object(workers, 'current_workspace', return_value=other_workspace):
+            self.dot_control('on')
+            self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (token, '1', '1')))
+        with mock.patch.dict(self.env, CODEX_HOME=str(self.base / 'other-profile')):
+            self.dot_control('on')
+            self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (token, '1', '1')))
+
+        self.dot_control('off', provider='all')
+        self.dot_control('on')
+        self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent', (token, '1', '1')))
+        self.assertFalse(self.dot_status()['ready'])
+
+    def test_dot_agent_catalog_failure_and_race_preserve_committed_settings(self):
+        catalog = self.stub_dot_catalog()
+        enabled = self.dot_control('on')
+        token = self.dot_control('agent')['selection_id']
+        chosen = self.dot_control('agent', (token, '1', '2'))
+        self.assertGreater(chosen['epoch'], enabled['epoch'])
+
+        catalog.side_effect = workers.CliWorkerError('DOT_CATALOG_UNAVAILABLE')
+        self.rejected('DOT_CATALOG_UNAVAILABLE', lambda: self.dot_control('agent'))
+        self.assertEqual(self.dot_status()['model_settings'], chosen['model_settings'])
+        self.assertEqual(self.dot_status()['epoch'], chosen['epoch'])
+
+        def complete_after_off_on(*args, **kwargs):
+            self.dot_control('off')
+            self.dot_control('on')
+            return catalog.return_value
+
+        catalog.side_effect = complete_after_off_on
+        self.rejected('DOT_SELECTION_STALE', lambda: self.dot_control('agent'))
+        after = self.dot_status()
+        self.assertTrue(after['enabled'])
+        self.assertEqual(after['model_settings'], chosen['model_settings'])
+        self.assertGreater(after['epoch'], chosen['epoch'])
+
+    def test_dot_agent_updates_epoch_only_when_settings_change(self):
+        self.stub_dot_catalog()
+        self.dot_control('on')
+        token = self.dot_control('agent')['selection_id']
+        first = self.dot_control('agent', (token, '1', '2'))
+        token = self.dot_control('agent')['selection_id']
+        self.assertEqual(self.dot_control('agent', (token, '1', '2'))['epoch'], first['epoch'])
+        token = self.dot_control('agent')['selection_id']
+        change = self.dot_control('agent', (token, '2', '1'))
+        self.assertEqual(change['epoch'], first['epoch'] + 1)
+        self.assertEqual(self.dot_status()['model_settings'], change['model_settings'])
+
+    def test_dot_agent_status_reads_existing_state_before_creating_picker_table(self):
+        self.stub_dot_catalog()
+        self.dot_control('on')
+        store = workers.Store(self.state)
+        with store.transaction() as connection:
+            connection.execute('DROP TABLE dot_preferences')
+        previous = store.path.read_bytes()
+        self.assertTrue(self.dot_status()['enabled'])
+        self.assertIsNone(self.dot_status()['model_settings'])
+        self.assertEqual(store.path.read_bytes(), previous)
+
+        token = self.dot_control('agent')['selection_id']
+        self.dot_control('agent', (token, '2', '1'))
+        self.assertEqual(self.dot_status()['model_settings'], {'model': 'model-b', 'reasoning_effort': 'medium'})
+
+    def test_dot_agent_can_replace_incomplete_settings(self):
+        self.stub_dot_catalog()
+        self.dot_control('on')
+        token = self.dot_control('agent')['selection_id']
+        self.dot_control('agent', (token, '1', '1'))
+        with workers.Store(self.state).transaction() as connection:
+            connection.execute("UPDATE dot_preferences SET reasoning_effort=NULL WHERE provider='dot'")
+        self.assertFalse(self.dot_status()['ready'])
+        picker = self.dot_control('agent')
+        self.assertIsNone(picker['model_settings'])
+        self.assertTrue(self.dot_control('agent', (picker['selection_id'], '2', '1'))['ready'])
 
 
 def capture(stopped=True, reason=None):

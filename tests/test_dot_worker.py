@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
 import ct_cli_workers as workers  # noqa: E402
+import ct_dot_models  # noqa: E402
 import ct_dot_worker as dot  # noqa: E402
 from ct_platform import load_platform, target_paths  # noqa: E402
 
@@ -56,6 +57,10 @@ class DotWorkerTests(unittest.TestCase):
         self.enterContext(patch.object(workers, 'current_workspace', return_value=self.workspace))
         self.find_executable = self.enterContext(patch.object(dot, 'find_executable',
                                                                return_value=self.base / 'codex.exe'))
+        self.enterContext(patch.object(ct_dot_models, 'list_models', return_value=[
+            {'model': 'gpt-6.2-sol', 'display_name': 'Sol', 'reasoning_efforts': ['ultra']},
+            {'model': 'gpt-6.3-astra', 'display_name': 'Astra', 'reasoning_efforts': ['high', 'persistent']},
+        ]))
         self.transport = self.enterContext(patch.object(dot, 'dispatch', side_effect=self.deliver))
 
     def deliver(self, executable, prompt, request_id, timeout, response, *, batch_id,
@@ -72,7 +77,16 @@ class DotWorkerTests(unittest.TestCase):
         return json.dumps({**self.reply, 'batch_id': batch_id})
 
     def control(self, provider, action):
-        return workers.control(self.cfg, self.env, self.home, provider, action)
+        result = workers.control(self.cfg, self.env, self.home, provider, action)
+        if (provider, action) == ('dot', 'on') and not result['ready']:
+            self.select_settings()
+        return result
+
+    def select_settings(self, model='1', effort='1'):
+        choice = workers.control(self.cfg, self.env, self.home, 'dot', 'agent')
+        selected = workers.control(self.cfg, self.env, self.home, 'dot', 'agent',
+                                   dot_selection=(choice['selection_id'], model, effort))
+        return selected['model_settings']
 
     def status(self):
         return workers.status(self.cfg, self.env, self.home)
@@ -165,6 +179,95 @@ class DotWorkerTests(unittest.TestCase):
         self.find_executable.assert_not_called()
         self.transport.assert_not_called()
         self.assertFalse(self.store.path.exists())
+
+    def test_enabled_dot_requires_an_agent_choice_before_fresh_dispatch(self):
+        activation = workers.control(self.cfg, self.env, self.home, 'dot', 'on')
+        self.assertTrue(activation['enabled'])
+        self.assertFalse(activation['ready'])
+        self.assertIsNone(self.execute('inspect', None)['requested_model'])
+        self.find_executable.reset_mock()
+        self.rejected('DOT_AGENT_SETTINGS_REQUIRED', self.run_dot)
+        self.find_executable.assert_not_called()
+        self.transport.assert_not_called()
+        self.assertIsNone(self.row())
+
+    def test_new_batches_use_and_persist_the_selected_settings(self):
+        self.control('dot', 'on')
+        selected = self.select_settings('2', '2')
+        self.assertEqual(selected, {'model': 'gpt-6.3-astra', 'reasoning_effort': 'persistent'})
+        self.reply['items'][0]['sub_agent'].update(selected)
+
+        inspect = self.execute('inspect', None)
+        self.assertEqual((inspect['requested_model'], inspect['requested_reasoning_effort']),
+                         ('gpt-6.3-astra', 'persistent'))
+        self.assertFalse(inspect['availability_verified'])
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        self.assertEqual((result['requested_model'], result['requested_reasoning_effort']),
+                         ('gpt-6.3-astra', 'persistent'))
+        prompt = self.transport.call_args.args[1]
+        self.assertIn('model gpt-6.3-astra and reasoning effort persistent', prompt)
+        self.assertNotIn('gpt-6.2-sol', prompt)
+        self.assertEqual(self.row()['requested_model'], 'gpt-6.3-astra')
+        self.assertEqual(self.row()['metadata']['worker_settings'], selected)
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_model_change_during_composition_prevents_unselected_dispatch(self):
+        self.control('dot', 'on')
+
+        def stale(*args, **kwargs):
+            self.select_settings('2', '1')
+            return self.deliver(*args, **kwargs)
+
+        self.transport.side_effect = stale
+        result = self.run_dot()
+        self.assertEqual((result['status'], result['delivery'], result['reason']),
+                         ('ERROR', 'not_sent', 'WORKER_ACTIVATION_CHANGED'))
+        self.assertFalse(self.submitted)
+        self.assertEqual(self.row()['state'], 'NOT_STARTED')
+        self.assertEqual(self.row()['metadata']['worker_settings'],
+                         {'model': 'gpt-6.2-sol', 'reasoning_effort': 'ultra'})
+
+    def test_reconcile_and_followup_use_frozen_settings_after_reselection(self):
+        self.control('dot', 'on')
+        initial = self.select_settings('2', '2')
+        self.reply['items'][0]['sub_agent'].update(initial)
+
+        def lose_reply(*args, **kwargs):
+            self.deliver(*args, **kwargs)
+            raise dot.ReviewError('Temporary timeout.')
+
+        self.transport.side_effect = lose_reply
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'UNKNOWN')
+        self.select_settings('1', '1')
+        self.control('dot', 'off')
+        self.transport.side_effect = self.deliver
+        recovered = self.execute('reconcile', self.payload)
+        self.assertEqual(recovered['status'], 'NEEDS_ACK')
+        self.assertEqual((recovered['requested_model'], recovered['requested_reasoning_effort']),
+                         ('gpt-6.3-astra', 'persistent'))
+        self.assertEqual(self.submitted, [result['request_id']])
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+        self.control('dot', 'on')
+        self.followup('round-two')
+        continued = self.run_dot()
+        self.assertEqual(continued['status'], 'NEEDS_ACK')
+        self.assertEqual(continued['batch']['items'][0]['task_name'], 'review-worker')
+        prompt = ' '.join(self.transport.call_args.args[1].split())
+        self.assertIn('original launch settings are model gpt-6.3-astra and reasoning effort persistent', prompt)
+        self.assertEqual(self.row('round-two')['metadata']['worker_settings'], initial)
+        self.assertEqual(self.ack('round-two')['status'], 'ACKNOWLEDGED')
+
+        self.payload.pop('resume_run_id')
+        self.payload['run_id'] = 'dot-fresh'
+        self.reply['items'][0].pop('continuation')
+        self.reply['items'][0].update(task_name='fresh-worker')
+        self.reply['items'][0]['sub_agent'].update(model='gpt-6.2-sol', reasoning_effort='ultra')
+        fresh = self.run_dot()
+        self.assertEqual(fresh['status'], 'NEEDS_ACK')
+        self.assertEqual((fresh['requested_model'], fresh['requested_reasoning_effort']), ('gpt-6.2-sol', 'ultra'))
 
     def test_rejects_relative_or_workspace_local_codex_home(self):
         with patch.dict(self.env, CODEX_HOME='relative-profile'):
@@ -349,6 +452,7 @@ class DotWorkerTests(unittest.TestCase):
 
     def test_cross_item_read_write_or_write_write_overlap_is_rejected_before_dispatch(self):
         self.control('dot', 'on')
+        self.find_executable.reset_mock()
         write = {'item_id': 'patch', 'variant': 'ct-developer', 'prompt': 'Patch.',
                  'read_paths': [], 'write_paths': ['input.txt']}
         for items in (
@@ -869,7 +973,7 @@ class DotWorkerTests(unittest.TestCase):
         # Simulate state persisted before per-item continuation identity was recorded.
         with self.store.transaction() as connection:
             metadata = self.store.run(connection, 'dot-run')['metadata']
-            for key in ('item_contracts', 'dot_items', 'all_changes'):
+            for key in ('item_contracts', 'dot_items', 'all_changes', 'worker_settings'):
                 metadata.pop(key, None)
             connection.execute('UPDATE runs SET metadata=? WHERE run_id=?', (json.dumps(metadata), 'dot-run'))
         recovered = self.execute('reconcile', self.payload)
@@ -879,6 +983,26 @@ class DotWorkerTests(unittest.TestCase):
         self.followup('round-two')
         self.rejected('DOT_RESUME_UNAVAILABLE', self.run_dot)
         self.assertEqual(self.submitted, [result['request_id']])
+
+    def test_legacy_followup_can_continue_without_settings_for_new_batches(self):
+        self.setup_resume_writer()
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        # Simulate an acknowledged run from before Dot agent selection existed.
+        with self.store.transaction() as connection:
+            metadata = self.store.run(connection, 'dot-run')['metadata']
+            del metadata['worker_settings']
+            connection.execute('UPDATE runs SET metadata=? WHERE run_id=?', (json.dumps(metadata), 'dot-run'))
+            connection.execute('DROP TABLE dot_preferences')
+        self.assertFalse(self.status()['dot']['ready'])
+        self.rejected('DOT_AGENT_SETTINGS_REQUIRED', self.run_dot)
+        self.followup('round-two')
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        self.assertEqual((result['requested_model'], result['requested_reasoning_effort']),
+                         ('gpt-6.2-sol', 'ultra'))
+        self.assertEqual(result['batch']['items'][0]['task_name'], 'review-worker')
+        self.assertEqual(self.ack('round-two')['status'], 'ACKNOWLEDGED')
 
     def test_resume_unknown_delivery_can_reconcile_without_redispatch_while_off(self):
         self.setup_resume_writer()

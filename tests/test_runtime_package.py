@@ -86,7 +86,7 @@ class RuntimePackageTests(unittest.TestCase):
         required = {'scripts/ct_cli_workers.py', 'scripts/ct_cli_worker_state.py',
                     'scripts/ct_agy_cli.py', 'scripts/ct_cli_process.py', 'scripts/ct_roles.py',
                     'references/cli-workers.md', 'agents/roles/roles.json'}
-        dot = {'scripts/ct_dot_batch.py', 'scripts/ct_dot_review.py', 'scripts/ct_dot_worker.py',
+        dot = {'scripts/ct_dot_batch.py', 'scripts/ct_dot_models.py', 'scripts/ct_dot_review.py', 'scripts/ct_dot_worker.py',
                'references/dot-batch-prompt.md', 'references/dot-followup-prompt.md'}
         for platform in (None, 'codex', 'antigravity', 'claude-code'):
             with self.subTest(platform=platform):

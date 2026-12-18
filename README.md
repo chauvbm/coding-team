@@ -55,7 +55,9 @@ On Windows, open your project in Codex and send `/coding-team agy on` in the Lea
 
 #### Dot worker
 
-When the Codex desktop app leads on Windows, send `/coding-team dot on` to make Dot the first choice for every eligible delegated assignment in that chat and workspace. Agy and native workers remain available through the [fallback rules](references/cli-workers.md#executor-priorities). Dot coordinates batches of up to six independent coding, testing or review assignments for its internal workers. Coding Team uses the official Codex CLI's `/dot` interface through `uv`. The Leader checks the results against the assigned files and verifies changes before releasing the workspace. A follow-up can send corrections to existing Dot workers within their acknowledged scope and snapshot. Use `/coding-team dot off` to stop new Dot batches. [Dot worker guide](references/cli-workers.md#dot-worker)
+When the Codex desktop app leads on Windows, send `/coding-team dot on` to enable Dot for that chat and workspace. Choose a model and then a reasoning effort in the native pickers, or reply with a number for each numbered list in chat. Dot needs a saved pair before it can start a fresh batch. `/coding-team dot agent` opens the picker again and `/coding-team dot off` stops new Dot batches. [Dot worker picker](references/control-policy.md#dot-worker-picker)
+
+Dot is the first choice for eligible delegated assignments. It coordinates batches of up to six independent coding, testing or review assignments through the official Codex CLI's `/dot` interface. The Leader verifies changes before releasing the workspace. Follow-ups use the existing worker and its original configuration. [Dot worker guide](references/cli-workers.md#dot-worker)
 
 ### Antigravity
 
@@ -115,9 +117,10 @@ Send these commands in a chat where the app makes Coding Team available. The Lea
 | `/coding-team help` | List the commands |
 | `/coding-team agy on` | Allow this Codex chat to use Agy in the current worktree |
 | `/coding-team agy off` | Stop new Agy turns for this chat and worktree |
-| `/coding-team dot on` | Allow this Codex chat to use Dot in the current worktree |
+| `/coding-team dot on` | Enable Dot in this chat and worktree and open its model and effort picker |
+| `/coding-team dot agent` | Choose the model and effort for fresh Dot batches while Dot is ON |
 | `/coding-team dot off` | Stop new Dot batches for this chat and worktree |
-| `/coding-team all on` | Enable Agy and Dot together for this chat and worktree |
+| `/coding-team all on` | Enable supported CLI workers together and open the picker when Dot is enabled |
 | `/coding-team all off` | Disable Agy and Dot together for this chat and worktree |
 
 Both workers start OFF for each chat and worktree. The controls use the actual Codex chat ID and canonical workspace path on Windows. The `all` commands update both settings atomically. Turning workers off stops new assignments. The Leader can still reconcile work already started.

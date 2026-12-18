@@ -184,7 +184,7 @@ class InstallTests(unittest.TestCase):
         (source / 'references/cli-workers.md').write_bytes(b'CLI worker guide\n')
         (source / 'references/antigravity-cli.md').write_bytes(b'CLI adapter guide\n')
         (source / 'scripts/ct_cli_workers.py').write_bytes(b'# controller fixture\n')
-        dot = {'scripts/ct_dot_batch.py', 'scripts/ct_dot_review.py', 'scripts/ct_dot_worker.py',
+        dot = {'scripts/ct_dot_batch.py', 'scripts/ct_dot_models.py', 'scripts/ct_dot_review.py', 'scripts/ct_dot_worker.py',
                'references/dot-batch-prompt.md', 'references/dot-followup-prompt.md'}
         for scope in ('user', 'project'):
             for platform in ct_platform.PLATFORMS:

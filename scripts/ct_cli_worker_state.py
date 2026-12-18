@@ -46,6 +46,10 @@ class Store:
                     workspace TEXT NOT NULL, provider TEXT NOT NULL, work_item_id TEXT NOT NULL,
                     variant TEXT NOT NULL, state TEXT NOT NULL, stopped INTEGER NOT NULL,
                     requested_model TEXT NOT NULL, conversation_id TEXT, metadata TEXT NOT NULL)''')
+                connection.execute('''CREATE TABLE IF NOT EXISTS dot_preferences (
+                    platform TEXT NOT NULL, chat TEXT NOT NULL, workspace TEXT NOT NULL,
+                    provider TEXT NOT NULL, model TEXT, reasoning_effort TEXT, selection_id TEXT,
+                    models TEXT, PRIMARY KEY(platform,chat,workspace,provider))''')
                 connection.execute('PRAGMA user_version=1')
             else:
                 connection.execute('BEGIN')
@@ -77,6 +81,49 @@ class Store:
         connection.execute('INSERT OR REPLACE INTO activations VALUES (?,?,?,?,?,?)',
                            (*owner, int(enabled), epoch))
         return {'enabled': enabled, 'epoch': epoch}
+
+    def dot_settings(self, connection, owner):
+        if connection is None or not connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='dot_preferences'").fetchone():
+            return None
+        row = connection.execute('''SELECT model,reasoning_effort FROM dot_preferences
+            WHERE platform=? AND chat=? AND workspace=? AND provider=?''', owner).fetchone()
+        if row is None or not row['model'] or not row['reasoning_effort']:
+            return None
+        return dict(row)
+
+    def begin_dot_selection(self, connection, owner, token):
+        connection.execute('''INSERT INTO dot_preferences
+            (platform,chat,workspace,provider,selection_id) VALUES (?,?,?,?,?)
+            ON CONFLICT(platform,chat,workspace,provider) DO UPDATE SET
+            selection_id=excluded.selection_id,models=NULL''', (*owner, token))
+
+    def set_dot_catalog(self, connection, owner, token, models):
+        updated = connection.execute('''UPDATE dot_preferences SET models=?
+            WHERE platform=? AND chat=? AND workspace=? AND provider=? AND selection_id=?''',
+                                     (json.dumps(models), *owner, token))
+        if updated.rowcount != 1:
+            raise StateError('DOT_SELECTION_STALE')
+
+    def dot_catalog(self, connection, owner, token):
+        row = connection.execute('''SELECT models FROM dot_preferences WHERE platform=? AND chat=?
+            AND workspace=? AND provider=? AND selection_id=?''', (*owner, token)).fetchone()
+        if row is None or row['models'] is None:
+            raise StateError('DOT_SELECTION_STALE')
+        return json.loads(row['models'])
+
+    def clear_dot_selection(self, connection, owner, token=None):
+        connection.execute('''UPDATE dot_preferences SET selection_id=NULL,models=NULL
+            WHERE platform=? AND chat=? AND workspace=? AND provider=? AND (? IS NULL OR selection_id=?)''',
+                           (*owner, token, token))
+
+    def set_dot_settings(self, connection, owner, settings):
+        if settings != self.dot_settings(connection, owner):
+            connection.execute('''UPDATE dot_preferences SET model=?,reasoning_effort=?
+                WHERE platform=? AND chat=? AND workspace=? AND provider=?''',
+                               (settings['model'], settings['reasoning_effort'], *owner))
+            connection.execute('''UPDATE activations SET epoch=epoch+1
+                WHERE platform=? AND chat=? AND workspace=? AND provider=? AND enabled=1''', owner)
 
     def active_count(self, connection, owner):
         if connection is None:
