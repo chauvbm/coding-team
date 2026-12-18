@@ -51,7 +51,7 @@ Do not change modes to evade a gate or stopping condition.
 
 Use Coding Team when the host makes the skill available and the task calls for this workflow. The app manages skill availability. For a direct chat control, call [`scripts/coding_team.py`](scripts/coding_team.py) with `command` and the complete user command. `/coding-team status` shows the current chat and supported CLI workers. `/coding-team help` lists the available commands. Handle worker opt-in only on a direct user request. [Chat controls](references/control-policy.md)
 
-When a direct `/coding-team dot on` or `/coding-team all on` returns Dot enabled, open the [Dot worker picker](references/control-policy.md#dot-worker-picker) before starting fresh Dot work. `/coding-team dot agent` opens the picker while Dot is enabled. Use the host's structured user-input tool when available. End the turn after opening an asynchronous picker and resume on the user's submitted reply. The saved pair remains active through both steps.
+When a direct `/coding-team dot on` or `/coding-team all on` returns Dot enabled, open the [Dot worker picker](references/control-policy.md#dot-worker-picker) before starting fresh Dot work. `/coding-team dot agent` opens the picker while Dot is enabled. Use the host's structured user-input tool when available. Always include the same numbered choices in the final chat message at each step, so the user can reply even if the picker closes. Resume on the user's submitted reply. The saved pair remains active through both steps.
 
 ## Roles and delegation
 
