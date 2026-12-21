@@ -514,9 +514,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 2, data)
         self.assertEqual(data['error_type'], 'CliError')
         self.assertIn('2 unrecognized argument(s) rejected', data['error'])
-        self.assertEqual(data['hint'], 'command accepts TEXT, --dot-selection and --platform only')
+        self.assertEqual(data['hint'], 'command accepts TEXT, --dot-selection, --dot-handoff-run and --platform only')
         self.assertNotIn('--state', stdout)
         self.assertNotRegex(stdout, r'\bx\b')
+
+    def test_dot_handoff_argument_is_rejected_on_unrelated_commands(self):
+        code, data, _ = self.run_cli('command', '/coding-team dot off', '--platform', 'codex',
+                                     '--dot-handoff-run', 'pending-dot')
+        self.assertEqual((code, data['reason']), (2, 'INVALID_DOT_HANDOFF'))
 
     def test_external_rejects_oversized_stdin_with_constraint(self):
         marker = 'private-stdin-marker'

@@ -1,5 +1,6 @@
 """Managed Dot controller integration with a simulated terminal transport."""
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import hashlib
 import json
@@ -9,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from threading import Barrier, Event
 import time
 import unittest
 from unittest.mock import patch
@@ -18,7 +20,9 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 
+import ct_cli_worker_state as worker_state  # noqa: E402
 import ct_cli_workers as workers  # noqa: E402
+import coding_team  # noqa: E402
 import ct_dot_models  # noqa: E402
 import ct_dot_worker as dot  # noqa: E402
 from ct_platform import load_platform, target_paths  # noqa: E402
@@ -115,6 +119,11 @@ class DotWorkerTests(unittest.TestCase):
     def row(self, run_id='dot-run'):
         with self.store.transaction(create=False) as connection:
             return self.store.run(connection, run_id)
+
+    def fake_lease_clock(self):
+        self.lease_elapsed = 0
+        self.enterContext(patch.object(worker_state, 'time', side_effect=lambda: 1700000000 + self.lease_elapsed))
+        self.enterContext(patch.object(worker_state, 'monotonic', side_effect=lambda: 1000 + self.lease_elapsed))
 
     def remove_fixture(self):
         def retry_readonly_file(remove, name, exc_info):
@@ -437,6 +446,173 @@ class DotWorkerTests(unittest.TestCase):
         self.assertEqual(self.submitted, [result['request_id']])
         self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
         self.assertFalse(self.claude_status()['workspace_busy'])
+
+    def test_account_switch_in_same_profile_cannot_extend_the_original_lease(self):
+        self.fake_lease_clock()
+        self.control('dot', 'on')
+        seen_accounts = []
+
+        def switchable_transport(*args, **kwargs):
+            account = kwargs['env']['SIMULATED_ACCOUNT']
+            seen_accounts.append(account)
+            reply = self.deliver(*args, **kwargs)
+            if account == 'A' and kwargs['batch_id'] == 'dot-run':
+                raise dot.ReviewError('Session ended after Enter.')
+            return reply
+
+        self.transport.side_effect = switchable_transport
+        with patch.dict(self.env, SIMULATED_ACCOUNT='A'):
+            self.assertEqual(self.run_dot()['status'], 'UNKNOWN')
+        with patch.dict(self.env, CODEX_THREAD_ID='chat-two', SIMULATED_ACCOUNT='B'):
+            self.lease_elapsed = 599
+            error = self.rejected('DOT_ROOM_BUSY', lambda: self.control('all', 'on'))
+            self.assertEqual(error.detail['lease_remaining_seconds'], 1)
+            self.assertEqual(error.detail['run_id'], 'dot-run')
+            self.assertFalse(self.status()['dot']['enabled'])
+            self.assertFalse(self.status()['agy']['enabled'])
+            self.lease_elapsed = 600
+            self.assertFalse(self.status()['dot']['room_busy'])
+            self.assertFalse(self.status()['dot']['workspace_busy'])
+            self.control('dot', 'on')
+            self.assertEqual(self.execute('run', {**self.payload, 'run_id': 'account-b'})['status'], 'NEEDS_ACK')
+            self.assertEqual(self.ack('account-b')['status'], 'ACKNOWLEDGED')
+        with patch.dict(self.env, SIMULATED_ACCOUNT='A'):
+            self.assertEqual(self.execute('run', {**self.payload, 'run_id': 'account-a-again'})['status'], 'NEEDS_ACK')
+        self.assertEqual(seen_accounts, ['A', 'B', 'A'])
+        self.assertTrue(self.row()['metadata']['submitted'])
+        self.assertEqual(self.row()['state'], 'UNKNOWN')
+
+    def test_shared_worktree_lease_expires_across_codex_profiles(self):
+        self.fake_lease_clock()
+        self.control('dot', 'on')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        with patch.dict(self.env, CODEX_THREAD_ID='chat-two', CODEX_HOME=str(self.home / 'other-profile')):
+            self.control('dot', 'on')
+            self.assertFalse(self.status()['dot']['room_busy'])
+            self.assertTrue(self.status()['dot']['workspace_busy'])
+            other_run = {**self.payload, 'run_id': 'other-profile-run'}
+            self.rejected('WORKSPACE_BUSY', lambda: self.execute('run', other_run))
+            self.lease_elapsed = 600
+            self.assertFalse(self.status()['dot']['workspace_busy'])
+            self.assertEqual(self.execute('run', other_run)['status'], 'NEEDS_ACK')
+            self.assertEqual(self.ack(other_run['run_id'])['status'], 'ACKNOWLEDGED')
+        self.rejected('DOT_ACK_LEASE_SUPERSEDED', self.ack)
+        self.assertEqual(self.row()['state'], 'NEEDS_ACK')
+
+    def test_picker_checks_the_room_on_open_and_before_saving_choices(self):
+        self.fake_lease_clock()
+        self.control('dot', 'on')
+        with patch.dict(self.env, CODEX_THREAD_ID='chat-two'):
+            self.control('dot', 'on')
+            picker = workers.control(self.cfg, self.env, self.home, 'dot', 'agent')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        with patch.dict(self.env, CODEX_THREAD_ID='chat-two'):
+            self.rejected('DOT_ROOM_BUSY', self.select_settings)
+            self.rejected('DOT_ROOM_BUSY', lambda: workers.control(
+                self.cfg, self.env, self.home, 'dot', 'agent',
+                dot_selection=(picker['selection_id'], '2', '1')))
+            self.lease_elapsed = 600
+            self.assertEqual(self.select_settings('2')['model'], 'gpt-6.3-astra')
+
+    def test_confirmed_handoff_waits_for_the_exact_run_then_releases_before_expiry(self):
+        self.fake_lease_clock()
+        self.control('dot', 'on')
+        other_chat = {**self.env, 'CODEX_THREAD_ID': 'chat-two'}
+
+        def enable_other(handoff_run):
+            args = coding_team._parser().parse_args([
+                'command', '/coding-team dot on', '--platform', 'codex', '--dot-handoff-run', handoff_run,
+            ])
+            result, code = coding_team._controls(args, other_chat, self.home)
+            self.assertEqual(code, 0)
+            return result
+
+        def check_while_working(*args, **kwargs):
+            self.rejected('DOT_ROOM_BUSY', lambda: enable_other('dot-run'))
+            return self.deliver(*args, **kwargs)
+
+        self.transport.side_effect = check_while_working
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.rejected('DOT_ROOM_BUSY', lambda: enable_other('some-other-run'))
+        self.assertTrue(enable_other('dot-run')['enabled'])
+        self.assertFalse(self.status()['dot']['room_busy'])
+        self.assertFalse(self.status()['dot']['workspace_busy'])
+        self.assertEqual(self.row()['state'], 'NEEDS_ACK')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_late_reply_cannot_reclaim_lease_while_two_chats_race_at_expiry(self):
+        self.fake_lease_clock()
+        self.control('dot', 'on')
+        for chat in ('chat-two', 'chat-three'):
+            with patch.dict(self.env, CODEX_THREAD_ID=chat):
+                self.control('dot', 'on')
+        sent = Event()
+        allow_reply = Event()
+        contender_start = Barrier(2)
+
+        def slow_first(*args, **kwargs):
+            reply = self.deliver(*args, **kwargs)
+            if kwargs['batch_id'] == 'dot-run':
+                sent.set()
+                self.assertTrue(allow_reply.wait(15))
+            return reply
+
+        def compete(chat):
+            contender_start.wait(timeout=10)
+            try:
+                return workers.execute(self.cfg, {**self.env, 'CODEX_THREAD_ID': chat}, self.home,
+                                       'dot', 'run', {**self.payload, 'run_id': chat}, ROOT)
+            except workers.CliWorkerError as error:
+                return error.as_dict()
+
+        self.transport.side_effect = slow_first
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            old = pool.submit(self.run_dot)
+            try:
+                self.assertTrue(sent.wait(10))
+                self.lease_elapsed = 600
+                contenders = [pool.submit(compete, chat) for chat in ('chat-two', 'chat-three')]
+                results = [contender.result(timeout=10) for contender in contenders]
+            finally:
+                allow_reply.set()
+            late = old.result(timeout=10)
+        self.assertCountEqual([result['status'] for result in results], ['NEEDS_ACK', 'ERROR'])
+        winner = next(result for result in results if result['status'] == 'NEEDS_ACK')
+        loser = next(result for result in results if result['status'] == 'ERROR')
+        self.assertEqual((loser['reason'], loser['run_id']), ('DOT_ROOM_BUSY', winner['run_id']))
+        self.assertEqual((late['status'], late['reason'], late['requires_ack']), ('UNKNOWN', 'DOT_LEASE_EXPIRED', False))
+        self.assertNotIn('batch', late)
+        self.assertEqual(self.row()['state'], 'UNKNOWN')
+        self.assertNotIn('dot_items', self.row()['metadata'])
+        self.assertEqual(self.status()['dot']['room_holder']['run_id'], winner['run_id'])
+        self.assertNotEqual(late['request_id'], winner['request_id'])
+
+    def test_expiry_before_enter_prevents_the_old_runner_from_sending(self):
+        self.fake_lease_clock()
+        self.control('dot', 'on')
+
+        def expired_composer(*args, **kwargs):
+            self.lease_elapsed = 600
+            return self.deliver(*args, **kwargs)
+
+        self.transport.side_effect = expired_composer
+        result = self.run_dot()
+        self.assertEqual((result['status'], result['reason']), ('ERROR', 'DOT_LEASE_EXPIRED'))
+        self.assertEqual(self.submitted, [])
+        self.assertEqual(self.row()['state'], 'NOT_STARTED')
+        self.assertFalse(self.status()['dot']['workspace_busy'])
+
+    def test_legacy_undated_runs_cannot_keep_the_room_or_worktree_busy(self):
+        self.control('dot', 'on')
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        with self.store.transaction() as connection:
+            metadata = self.store.run(connection, 'dot-run')['metadata']
+            del metadata['lease_expires_at']
+            del metadata['lease_started_tick']
+            connection.execute('UPDATE runs SET metadata=? WHERE run_id=?', (json.dumps(metadata), 'dot-run'))
+        self.assertFalse(self.status()['dot']['room_busy'])
+        self.assertFalse(self.claude_status()['workspace_busy'])
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
 
     def test_off_on_during_composition_blocks_send_with_old_epoch(self):
         self.control('dot', 'on')
@@ -783,17 +959,22 @@ class DotWorkerTests(unittest.TestCase):
         self.assertEqual(self.submitted, [sent['request_id']])
 
     def test_resume_three_rounds_same_worker_changes_same_file_without_commits(self):
+        self.fake_lease_clock()
         self.setup_resume_writer()
         head = self.git('rev-parse', 'HEAD')
         self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
         self.put('code.txt', 'round one')
+        self.lease_elapsed = 601
+        self.assertFalse(self.status()['dot']['room_busy'])
         self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
 
         for round_number, run_id in enumerate(('round-two', 'round-three'), start=2):
+            self.lease_elapsed += 900
             previous = self.payload['run_id']
             payload = self.followup(run_id)
             result = self.run_dot()
             self.assertEqual(result['status'], 'NEEDS_ACK')
+            self.assertEqual(result['lease_expires_at'], 1700000000 + self.lease_elapsed + 600)
             self.assertEqual(result['batch']['items'][0]['task_name'], 'review-worker')
             prompt = self.transport.call_args.args[1]
             self.assertIn('collaboration.followup_task', prompt)
@@ -1051,6 +1232,26 @@ class DotWorkerTests(unittest.TestCase):
         self.assertEqual(len(self.submitted), 2)
         self.assertEqual(receipt['batch']['items'][0]['task_name'], 'review-worker')
         self.assertEqual(self.ack('round-two')['status'], 'ACKNOWLEDGED')
+
+    def test_expired_submitted_followup_cannot_replay_the_predecessor_item(self):
+        self.fake_lease_clock()
+        self.setup_resume_writer()
+        self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+        self.followup('round-two')
+
+        def lose_reply(*args, **kwargs):
+            self.deliver(*args, **kwargs)
+            raise dot.ReviewError('Lost after submit.')
+
+        self.transport.side_effect = lose_reply
+        self.assertEqual(self.run_dot()['status'], 'UNKNOWN')
+        self.lease_elapsed = 600
+        self.assertFalse(self.status()['dot']['room_busy'])
+        self.rejected('DOT_LEASE_EXPIRED', lambda: self.execute('reconcile', self.payload))
+        self.followup('replay', predecessor='dot-run')
+        self.rejected('DOT_RESUME_ITEM_USED', self.run_dot)
+        self.assertEqual(len(self.submitted), 2)
 
     def test_resume_reply_with_changed_worker_name_keeps_reservation_unknown(self):
         self.setup_resume_writer()
