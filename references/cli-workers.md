@@ -46,9 +46,9 @@ The Leader runs the installed `command` entry for these controls using the curre
 
 ## Workspace scope and parallel work
 
-The managed routes use a shared lease under `~/.coding-team` for each canonical workspace across Leader apps and chats. A run holds the lease through verification and acknowledgment. Before any handoff, check `/coding-team status` and verify the workspace is free. Keep the Leader and native agents from writing to a workspace with a managed run in flight or awaiting acknowledgment. Use separate authorized worktrees for simultaneous managed turns. Ensure their files and shared resources permit parallel work. Preserve unrelated edits in the current workspace and choose a separate worktree or defer the run if the worker's baseline cannot cover them safely.
+The managed routes use a shared lease under `~/.coding-team` for each canonical workspace across Leader apps and chats. A run holds the lease through verification and acknowledgment, subject to the [Dot lease deadline](#dot-reservation-expiry). Before any handoff, check `/coding-team status` and verify the workspace is free. Keep the Leader and native agents from writing to a reserved workspace. Use separate authorized worktrees for simultaneous managed turns. Ensure their files and shared resources permit parallel work. Preserve unrelated edits in the current workspace and choose a separate worktree or defer the run if the worker's baseline cannot cover them safely.
 
-One Dot batch uses one worktree lease and may include independently scoped items with non-overlapping write ownership. Items can share read scope. Separate dependent items and any read and write scopes that conflict. The Dot room also has its own reservation within the current profile, even when another worktree is free. Coordinate other profiles and manual Dot room activity separately. Before transferring a reservation, follow the recovery guidance for [Agy and Codex CLI](#acknowledge-and-continue) or [Dot](#verify-reconcile-and-acknowledge).
+One Dot batch uses one worktree lease and may include independently scoped items with non-overlapping write ownership. Items can share read scope. Separate dependent items and any read and write scopes that conflict. The Dot room also has its own reservation within the current profile, even when another worktree is free. Coordinate other profiles and manual Dot room activity separately. Before transferring a reservation, follow the recovery guidance for [Agy and Codex CLI](#acknowledge-and-continue) or [Dot](#dot-reservation-expiry).
 
 ## Agy and Codex CLI turns
 
@@ -174,7 +174,7 @@ To audit the entire repository, give each independent worker a separate question
 }
 ```
 
-Give each file one writer and dispatch dependent work separately. Items can share read scope. An item's write or output path conflicts with another item's read root even when the path does not exist yet. With a full-repository reader, any other item's assigned write or output conflicts. That reader's own explicitly assigned writes remain subject to its role's exact path limits. Leave Git changes unstaged before dispatch. Assign fresh writing runs in a Git workspace with no pre-existing tracked or untracked edits. If the Codex CLI asks whether it can trust the workspace, the run stops before submitting to Dot. The file allowlists and role instructions are ADVISORY for Dot's connected-computer tools. The batch holds the [shared worktree lease and the Dot room reservation](#workspace-scope-and-parallel-work) through verification and acknowledgment.
+Give each file one writer and dispatch dependent work separately. Items can share read scope. An item's write or output path conflicts with another item's read root even when the path does not exist yet. With a full-repository reader, any other item's assigned write or output conflicts. That reader's own explicitly assigned writes remain subject to its role's exact path limits. Leave Git changes unstaged before dispatch. Assign fresh writing runs in a Git workspace with no pre-existing tracked or untracked edits. If the Codex CLI asks whether it can trust the workspace, the run stops before submitting to Dot. The file allowlists and role instructions are ADVISORY for Dot's connected-computer tools. The [Dot room and worktree reservations](#dot-reservation-expiry) start before dispatch.
 
 For a fresh run without `resume_run_id`, Coding Team saves the selected model and effort with the run and inserts that pair into the [Dot prompt](dot-batch-prompt.md). The prompt instructs Dot to coordinate only and pass the pair as tool arguments when launching a fresh internal worker for each item. If Dot cannot launch a worker with that pair, report the launch failure and keep the saved setting. The user can choose a different pair with `/coding-team dot select agent`. Workers neither delegate nor post to the room. Dot starts workers in parallel when slots are available and queues other items for later waves. A later wave follows the same result rules. Dot retries a launch rejected for lack of slots only after the tool confirms that it did not start. If the tool may have accepted a launch, Dot tracks the existing attempt.
 
@@ -192,7 +192,7 @@ If delivery or completion is uncertain, reconcile the original run through a rea
 uv run --script '<skill-dir>/scripts/coding_team.py' external reconcile dot --platform codex
 ```
 
-Acknowledge only after a terminal batch with no `task_state_unknown` items. Compare the actual Git status and diff against the recorded baseline, verify that every changed file is in the assigned scope, and perform the necessary tests or checks. Review generated artifacts separately if they are inside existing ignored directories. Supply the original `run_id` and your observed verification `evidence` in a UTF-8 JSON object on standard input. Acknowledgment returns a workspace fingerprint. Keep the reservation while the outcome is uncertain and use read-only reconciliation to check the original run.
+Acknowledge only after a terminal batch with no `task_state_unknown` items. Compare the actual Git status and diff against the recorded baseline, verify that every changed file is in the assigned scope, and perform the necessary tests or checks. Review generated artifacts separately if they are inside existing ignored directories. Supply the original `run_id` and your observed verification `evidence` in a UTF-8 JSON object on standard input. Acknowledgment returns a workspace fingerprint. Read-only reconciliation can check the original run while its lease is live.
 
 ```powershell
 python -B '<skill-dir>/scripts/coding_team.py' external ack dot --platform codex
@@ -204,6 +204,12 @@ python -B '<skill-dir>/scripts/coding_team.py' external ack dot --platform codex
   "evidence": "Compared the workspace to the recorded baseline. Only src/units.py changed, the diff matches the assignment, and the unit tests passed."
 }
 ```
+
+### Dot reservation expiry
+
+Each admitted Dot batch holds the profile's Dot room and the shared worktree for at most 600 seconds from reservation. Acknowledgment, a known failure before sending, or a [user-confirmed handoff](control-policy.md#dot-worker-picker) after a terminal response releases them sooner. `timeout_seconds` can shorten a transport wait. A later lookup, another chat, or signing out and back in uses the same lease deadline. Undated Dot records from earlier versions keep their history and no longer reserve resources.
+
+At expiry another chat can request Dot through normal admission, including when the original runner has exited. The local lease can expire while a remote worker is still running or writing. Dot's own room readiness and the fresh-run worktree checks still apply. A final response received too late cannot reopen the expired run or its lease. A confirmed result recorded in time can still be acknowledged after expiry if its old registry entry has not been displaced and the workspace checks pass. Once a later admission has displaced the entry, start a new batch with the verified context.
 
 ### Follow-up
 
@@ -231,7 +237,7 @@ Continue the chain with the same Dot account and room that launched the original
 
 The controller checks the acknowledged parent snapshot against the current Git-visible status and file hashes, along with the declared scope. Previously acknowledged unstaged changes can remain in the workspace for the correction, so staging or committing them is unnecessary. A changed snapshot or scope is rejected. Each submitted continuation consumes its predecessor item. Use the new acknowledged run as the next predecessor. A definite pre-submit failure allows a new run ID with the same predecessor. Disjoint items from an earlier batch remain eligible while that batch's acknowledged snapshot is still current. Correct several independent items together if their writes will change the shared snapshot. Unselected sibling files remain protected in a continued chain. Runs from before follow-up support without saved worker identities, and reported task names associated with different initial batches in the same profile, cannot be resumed. Coding Team retains technical metadata in its local state, with no stored worker prompts or results.
 
-Verify and acknowledge the follow-up as a separate run. If delivery is uncertain, reconcile that run with its original input, including `resume_run_id`. Preserve the workspace reservation while its outcome is unknown.
+Verify and acknowledge each follow-up as a separate run with its own lease. Waiting between acknowledged rounds does not expire their identity or snapshots. If delivery is uncertain while the lease is live, reconcile that run with its original input, including `resume_run_id`. An expired submitted continuation still consumes its predecessor items. Continue with a fresh batch that includes the available context if there is no verified successor to resume.
 ## Error details
 
 Error results may carry a non-sensitive `detail` object (no file contents, env values, prompts, command text or credentials):
@@ -239,6 +245,9 @@ Error results may carry a non-sensitive `detail` object (no file contents, env v
 - `PROTECTED_READ`: `{"rule": "credential_path" | "encoded_powershell" | "base64_decode"}`
 - `NESTED_EXECUTION`: `{"rule": "collab_tool" | "worker_command"}`
 - `WORKSPACE_BUSY`: `{"holders": [...]}` with `{"source": "this_store", "provider", "run_id", "state", "same_chat"}` for own-store runs or `{"source": "other_store", "platform", "run_id"}` for registry leases. An unreadable peer store adds `"state": "UNVERIFIABLE"`. The result may include a hint to reconcile an uncertain Dot run or to verify the workspace and acknowledge a same-chat run. A different chat's Leader owns its acknowledgment.
+- `DOT_ROOM_BUSY`: the current room holder's run ID, worktree, state and remaining lease. Activation and agent selection report this conflict before changing settings when another chat is the holder.
+- `DOT_LEASE_EXPIRED`: the old local reservation ended. Preserve the run's last recorded outcome and use another run ID for fresh work.
+- `DOT_ACK_LEASE_SUPERSEDED`: the original registry entry is unavailable for a late acknowledgment. Another admission may have taken over the worktree.
 - `INVALID_ASSIGNMENT`: `{"field", "paths", "problem"}` where `problem` is one of `missing`, `not_file`, `link`, `git_dir`, `outside_workspace`, `invalid_path`, `duplicate` or `scope`
 - `INVALID_PAYLOAD`: `{"field", "constraint"}`, `{"field": [<names>], "constraint": "unknown field"}`, `{"missing": [...]}`, `{"required": ["run_id", "evidence"]}` (on `ack` shape errors), or `{"constraint": "one UTF-8 JSON object up to 256 KiB on stdin"}`
 - `MODEL_QUOTA_EXHAUSTED`: `{"quota_group", "reset_time"}` when provided by the catalog (earliest `reset_time` among that group's buckets with `remaining_fraction` `0`, else earliest overall)

@@ -5,8 +5,43 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import sqlite3
+from time import monotonic, time
 
 import ct_storage
+
+
+DOT_LEASE_SECONDS = 600
+_RELEASED_STATES = ('ACKNOWLEDGED', 'NOT_STARTED')
+
+
+def new_dot_lease():
+    return {'lease_expires_at': time() + DOT_LEASE_SECONDS,
+            'lease_started_tick': monotonic()}
+
+
+def dot_lease_remaining(metadata):
+    if not isinstance(metadata, dict):
+        raise StateError('STATE_UNAVAILABLE')
+    if metadata.get('lease_released_for_handoff') is True:
+        return 0
+    if 'lease_expires_at' not in metadata and 'lease_started_tick' not in metadata:
+        # Pre-upgrade runs have no age that can be safely used to grant more time.
+        return 0
+    expires_at = metadata.get('lease_expires_at')
+    started_tick = metadata.get('lease_started_tick')
+    if any(type(value) not in (int, float) or not 0 <= value < 10**12
+           for value in (expires_at, started_tick)):
+        raise StateError('STATE_UNAVAILABLE')
+    elapsed = monotonic() - started_tick
+    if elapsed < 0:
+        return 0
+    return max(0, min(expires_at - time(), DOT_LEASE_SECONDS - elapsed))
+
+
+def run_holds_lease(row):
+    if row['state'] in _RELEASED_STATES:
+        return False
+    return row['provider'] != 'dot' or dot_lease_remaining(json.loads(row['metadata'])) > 0
 
 
 class StateError(ValueError):
@@ -126,33 +161,49 @@ class Store:
                 WHERE platform=? AND chat=? AND workspace=? AND provider=? AND enabled=1''', owner)
 
     def active_count(self, connection, owner):
-        if connection is None:
-            return 0
-        return connection.execute('''SELECT COUNT(*) FROM runs WHERE platform=? AND chat=?
-            AND workspace=? AND provider=? AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED')''', owner).fetchone()[0]
+        return len(self.active_runs(connection, owner))
 
     def active_runs(self, connection, owner):
         if connection is None:
             return []
-        rows = connection.execute('''SELECT run_id, state FROM runs WHERE platform=? AND chat=?
+        rows = connection.execute('''SELECT run_id, state, provider, metadata FROM runs WHERE platform=? AND chat=?
             AND workspace=? AND provider=? AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED') ORDER BY run_id''', owner)
-        return [dict(row) for row in rows]
+        return [{'run_id': row['run_id'], 'state': row['state']} for row in rows if run_holds_lease(row)]
 
-    def provider_busy(self, connection, provider):
+    def dot_room_holder(self, connection, owner):
         if connection is None:
-            return False
-        return connection.execute('''SELECT 1 FROM runs WHERE provider=?
-            AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED') LIMIT 1''', (provider,)).fetchone() is not None
+            return None
+        rows = connection.execute("""SELECT run_id, platform, chat, workspace, state, stopped, metadata FROM runs
+            WHERE provider='dot' AND state NOT IN ('ACKNOWLEDGED','NOT_STARTED') ORDER BY run_id""")
+        for row in rows:
+            remaining = dot_lease_remaining(json.loads(row['metadata']))
+            if remaining > 0:
+                return {'run_id': row['run_id'], 'state': row['state'], 'workspace': row['workspace'],
+                        'same_chat': (row['platform'], row['chat']) == owner[:2],
+                        'can_handoff': row['state'] == 'NEEDS_ACK' and row['stopped'] == 1,
+                        'lease_remaining_seconds': remaining}
+        return None
+
+    def release_dot_for_handoff(self, connection, run_id):
+        row = self.run(connection, run_id)
+        if row['provider'] != 'dot' or row['state'] != 'NEEDS_ACK' or row['stopped'] != 1:
+            raise StateError('STATE_UNAVAILABLE')
+        metadata = row['metadata']
+        metadata['lease_released_for_handoff'] = True
+        connection.execute('UPDATE runs SET metadata=? WHERE run_id=?',
+                           (json.dumps(metadata, sort_keys=True), run_id))
 
     def workspace_busy(self, connection, workspace):
         if connection is None:
             return False
         # Also guard overlapping non-Git cwd roots. Real Git worktrees are disjoint.
         prefix = workspace.rstrip('/\\') + '/'
-        rows = connection.execute("SELECT workspace FROM runs WHERE state NOT IN ('ACKNOWLEDGED','NOT_STARTED')")
+        rows = connection.execute("""SELECT workspace, state, provider, metadata FROM runs
+            WHERE state NOT IN ('ACKNOWLEDGED','NOT_STARTED')""")
         for row in rows:
             other = row['workspace']
-            if other == workspace or other.startswith(prefix) or workspace.startswith(other.rstrip('/\\') + '/'):
+            if (other == workspace or other.startswith(prefix) or workspace.startswith(other.rstrip('/\\') + '/')
+                    ) and run_holds_lease(row):
                 return True
         return False
 

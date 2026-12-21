@@ -391,6 +391,7 @@ def _parser():
         if name == 'command':
             item.add_argument('text')
             item.add_argument('--dot-selection', nargs=3, metavar=('TOKEN', 'MODEL_NUMBER', 'EFFORT_NUMBER'))
+            item.add_argument('--dot-handoff-run', metavar='RUN_ID')
         item.add_argument('--platform', choices=PLATFORMS)
 
     item = sub.add_parser('external')
@@ -461,14 +462,16 @@ def _controls(args, env, home):
         external = ct_cli_workers.parse_command(text)
         if args.dot_selection is not None and external != ('dot', 'agent'):
             raise ct_cli_workers.CliWorkerError('INVALID_DOT_SELECTION')
+        if args.dot_handoff_run is not None and external not in (('dot', 'on'), ('dot', 'agent'), ('all', 'on')):
+            raise ct_cli_workers.CliWorkerError('INVALID_DOT_HANDOFF')
         if external is not None:
             provider, worker_action = external
             if provider == 'all':
-                result = ct_cli_workers.control_all(cfg, env, home, worker_action)
+                result = ct_cli_workers.control_all(cfg, env, home, worker_action, handoff_run=args.dot_handoff_run)
                 code = 0 if result.get('ok') is True else (1 if result.get('reason') == 'NO_CLI_WORKERS' else 2)
                 return result, code
             return ct_cli_workers.control(cfg, env, home, provider, worker_action,
-                                          dot_selection=args.dot_selection), 0
+                                          dot_selection=args.dot_selection, handoff_run=args.dot_handoff_run), 0
         words = text.lower().split()
         action = ''
         if words and words[0] in ct_cli_workers.COMMAND_PREFIXES and '\n' not in text and '\r' not in text:

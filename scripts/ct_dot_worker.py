@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import ct_cli_workers as workers
 import ct_storage
-from ct_cli_worker_state import StateError
+from ct_cli_worker_state import DOT_LEASE_SECONDS, StateError, dot_lease_remaining
 from ct_dot_batch import (BatchError, REASONING_EFFORT, WORKER_MODEL, parse_batch_reply, render_batch_prompt,
                           parse_followup_reply, render_followup_prompt, summarize_batch_execution,
                           valid_worker_settings)
@@ -56,8 +56,8 @@ def _assignment(payload, workspace, source_root):
     resume_run_id = payload.get('resume_run_id')
     if 'resume_run_id' in payload and (not workers._identifier(resume_run_id) or resume_run_id == payload['run_id']):
         raise workers.CliWorkerError('INVALID_PAYLOAD')
-    timeout = payload.get('timeout_seconds', 600)
-    if type(timeout) is not int or not 1 <= timeout <= 600:
+    timeout = payload.get('timeout_seconds', DOT_LEASE_SECONDS)
+    if type(timeout) is not int or not 1 <= timeout <= DOT_LEASE_SECONDS:
         raise workers.CliWorkerError('INVALID_PAYLOAD')
 
     used_ids, prior_access, prior_writes, prior_roots = set(), set(), set(), set()
@@ -309,6 +309,26 @@ def _run_lock(store, run_id):
 
 @contextmanager
 def _authorize_send(store, lock_base, owner, run_id, epoch, workspace):
+    with store.transaction(create=False) as connection:
+        if store.activation(connection, owner) != {'enabled': True, 'epoch': epoch}:
+            raise workers.CliWorkerError('WORKER_ACTIVATION_CHANGED')
+        metadata = _reserved_metadata(_owned_run(store, connection, run_id, owner))
+    if not dot_lease_remaining(metadata):
+        raise workers.CliWorkerError('DOT_LEASE_EXPIRED')
+    # Fingerprinting can outlast the lease. Leave admission free to move on in that case.
+    if metadata.get('resume_run_id'):
+        _check_resume_snapshot(workspace, metadata['guard'], metadata['all_changes'])
+        if workers._fingerprints(workspace, metadata['scope']) != metadata['baseline']:
+            raise workers.CliWorkerError('DOT_RESUME_SNAPSHOT_CHANGED')
+    else:
+        scope = metadata['scope']
+        _check_discovery(workspace, metadata, scope)
+        current = workers._fingerprints(workspace, scope)
+        entries = _git_status(workspace) if (workspace / '.git').exists() or current['head'] is not None else []
+        if (current != metadata['baseline'] or _unassigned_changes(workspace, entries, ())
+                != metadata.get('all_changes', metadata['unassigned_changes'])):
+            raise workers.CliWorkerError('DOT_READ_SCOPE_CHANGED')
+
     # Hold the activation lock across the only Enter that can submit the assignment.
     with ct_storage.locked(lock_base):
         with store.transaction() as connection:
@@ -316,29 +336,27 @@ def _authorize_send(store, lock_base, owner, run_id, epoch, workspace):
                 raise workers.CliWorkerError('WORKER_ACTIVATION_CHANGED')
             row = _owned_run(store, connection, run_id, owner)
             metadata = _reserved_metadata(row)
-            if metadata.get('resume_run_id'):
-                if store.dot_resume_used(connection, owner, metadata['resume_run_id'],
-                                          set(metadata['item_contracts']), except_run=run_id):
-                    raise workers.CliWorkerError('DOT_RESUME_ITEM_USED')
-                _check_resume_snapshot(workspace, metadata['guard'], metadata['all_changes'])
-                if workers._fingerprints(workspace, metadata['scope']) != metadata['baseline']:
-                    raise workers.CliWorkerError('DOT_RESUME_SNAPSHOT_CHANGED')
-            else:
-                scope = metadata['scope']
-                _check_discovery(workspace, metadata, scope)
-                current = workers._fingerprints(workspace, scope)
-                entries = _git_status(workspace) if (workspace / '.git').exists() or current['head'] is not None else []
-                if (current != metadata['baseline'] or _unassigned_changes(workspace, entries, ())
-                        != metadata.get('all_changes', metadata['unassigned_changes'])):
-                    raise workers.CliWorkerError('DOT_READ_SCOPE_CHANGED')
+            if not dot_lease_remaining(metadata):
+                raise workers.CliWorkerError('DOT_LEASE_EXPIRED')
+            if metadata.get('resume_run_id') and store.dot_resume_used(
+                    connection, owner, metadata['resume_run_id'], set(metadata['item_contracts']), except_run=run_id):
+                raise workers.CliWorkerError('DOT_RESUME_ITEM_USED')
             store.mark_dot_submitting(connection, run_id)
+        if not dot_lease_remaining(metadata):
+            raise workers.CliWorkerError('DOT_LEASE_EXPIRED')
         yield
 
 
 def _finish(store, home, owner, run_id, *, confirmed, reason, result=None):
     with store.transaction() as connection:
-        metadata = _reserved_metadata(store.run(connection, run_id))
+        row = _owned_run(store, connection, run_id, owner)
+        metadata = _reserved_metadata(row)
         submitted = metadata['submitted']
+        expired = not dot_lease_remaining(metadata)
+        if expired and submitted:
+            if row['state'] == 'RUNNING':
+                store.finish(connection, run_id, stopped=False, reason='DOT_LEASE_EXPIRED')
+            return submitted, expired
         dot_items, names = None, None
         if result is not None:
             names = [item['task_name'] for item in result['items'] if item['task_name'] is not None]
@@ -354,7 +372,7 @@ def _finish(store, home, owner, run_id, *, confirmed, reason, result=None):
                      reason=reason, not_started=not submitted, dot_items=dot_items, dot_names=names)
     if not submitted:
         workers._LeaseRegistry(home).delete(owner[0], run_id, store.path)
-    return submitted
+    return submitted, expired
 
 
 def _reserve(store, home, lock_base, owner, run_id, initial, workspace, scope, read_roots, digest, request_id,
@@ -366,8 +384,7 @@ def _reserve(store, home, lock_base, owner, run_id, initial, workspace, scope, r
             with ct_storage.locked(shared_lock, stop_at=Path(shared_lock.anchor)), store.transaction() as connection:
                 if store.activation(connection, owner) != initial:
                     raise workers.CliWorkerError('WORKER_ACTIVATION_CHANGED')
-                if store.provider_busy(connection, 'dot'):
-                    raise workers.CliWorkerError('DOT_ROOM_BUSY')
+                workers._check_dot_room(store, connection, owner)
                 if resume_run_id:
                     continuations, guard, prior_changes, settings = _resume_context(
                         store, connection, owner, resume_run_id, contracts)
@@ -440,6 +457,8 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
                     raise workers.CliWorkerError('DOT_RECONCILE_ASSIGNMENT_MISMATCH')
                 if row['state'] not in ('RUNNING', 'UNKNOWN', 'NEEDS_ACK'):
                     raise workers.CliWorkerError('DOT_NO_PENDING_REPLY')
+                if not dot_lease_remaining(metadata):
+                    raise workers.CliWorkerError('DOT_LEASE_EXPIRED', run_id=run_id)
             if not metadata['submitted']:
                 _finish(store, home, owner, run_id, confirmed=False, reason='DOT_NOT_SUBMITTED')
                 return {'status': 'ERROR', 'reason': 'DOT_NOT_SUBMITTED', 'requires_ack': False,
@@ -477,6 +496,7 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
             authorize_send = None
 
         response = {'run_id': run_id, 'request_id': request_id,
+                    'lease_expires_at': metadata['lease_expires_at'],
                     'delivery': 'unknown' if reconcile else 'not_sent',
                     'workspace': str(workspace), 'baseline': metadata['baseline'],
                     'requested_model': settings['model'], 'requested_reasoning_effort': settings['reasoning_effort'],
@@ -484,7 +504,10 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
                     'guarantees': {'write_scope': 'ADVISORY', 'coordination_only': 'ADVISORY', 'read_scope': 'ADVISORY'}}
         try:
             try:
-                raw = dispatch(executable, prompt, request_id, timeout, response, workspace=workspace,
+                remaining = dot_lease_remaining(metadata)
+                if not remaining:
+                    raise workers.CliWorkerError('DOT_LEASE_EXPIRED')
+                raw = dispatch(executable, prompt, request_id, min(timeout, remaining), response, workspace=workspace,
                                env=env, batch_id=run_id, reconcile=reconcile, authorize_send=authorize_send)
                 if resume_run_id:
                     result = parse_followup_reply(raw, batch, metadata.get('continuations', {}), **settings)
@@ -493,14 +516,20 @@ def _run(payload, *, workspace, owner, store, lock_base, env, home, source_root,
             except (ReviewError, BatchError, workers.CliWorkerError, KeyboardInterrupt) as exc:
                 reason = workers._adapter_failure(exc, 'DOT_REPLY_INVALID' if isinstance(exc, BatchError)
                                                   else 'DOT_TRANSPORT_INCOMPLETE')
-                submitted = reconcile or _finish(store, home, owner, run_id, confirmed=False, reason=reason)
+                if reconcile:
+                    submitted, expired = True, not dot_lease_remaining(metadata)
+                else:
+                    submitted, expired = _finish(store, home, owner, run_id, confirmed=False, reason=reason)
                 return dict(response, status='UNKNOWN' if submitted else 'ERROR',
-                            reason=reason, requires_ack=submitted)
+                            reason='DOT_LEASE_EXPIRED' if expired else reason, requires_ack=submitted and not expired)
 
             confirmed = not any(item['error'] and item['error']['code'] == 'task_state_unknown'
                                 for item in result['items'])
             reason = None if confirmed else 'DOT_ITEM_STATE_UNKNOWN'
-            _finish(store, home, owner, run_id, confirmed=confirmed, reason=reason, result=result)
+            submitted, expired = _finish(store, home, owner, run_id, confirmed=confirmed, reason=reason, result=result)
+            if expired:
+                return dict(response, status='UNKNOWN' if submitted else 'ERROR',
+                            reason='DOT_LEASE_EXPIRED', requires_ack=False)
         except workers._STATE_FAILURES:
             return dict(response, status='UNKNOWN', reason='STATE_UNAVAILABLE', requires_ack=True)
         return dict(response, status='NEEDS_ACK' if confirmed else 'UNKNOWN', reason=reason,
@@ -519,7 +548,8 @@ def _ack(payload, workspace, owner, store, home):
             row = _owned_run(store, connection, run_id, owner)
         if row['state'] != 'NEEDS_ACK' or not row['stopped']:
             raise workers.CliWorkerError('DOT_RUN_NOT_READY_FOR_ACK', run_id=run_id,
-                                         requires_ack=row['state'] in ('RUNNING', 'UNKNOWN', 'NEEDS_ACK'))
+                                         requires_ack=row['state'] in ('RUNNING', 'UNKNOWN', 'NEEDS_ACK')
+                                         and bool(dot_lease_remaining(row['metadata'])))
         try:
             scope, baseline, _ = workers._ack_metadata(json.dumps(row['metadata']), read_limit=None)
             _check_discovery(workspace, row['metadata'], scope, require_directories=False)
@@ -544,12 +574,20 @@ def _ack(payload, workspace, owner, store, home):
                         or any(guard_observed['inputs'][path] != value
                                for path, value in guard['baseline']['inputs'].items() if path not in allowed)):
                     raise workers.CliWorkerError('DOT_OUT_OF_SCOPE_CHANGES')
-            with store.transaction() as connection:
+            registry = workers._LeaseRegistry(home)
+            shared_lock = workers._admission_lock_base(home)
+            with ct_storage.locked(shared_lock, stop_at=Path(shared_lock.anchor)), store.transaction() as connection:
+                # Once the lease ends, a competing admission can remove the original registry entry.
+                current = _owned_run(store, connection, run_id, owner)
+                if (not dot_lease_remaining(current['metadata'])
+                        and not registry.contains(owner[0], run_id, owner[2], store.path)):
+                    raise workers.CliWorkerError('DOT_ACK_LEASE_SUPERSEDED')
                 store.acknowledge(connection, run_id, payload['evidence'], observed, dot_changes=changes,
                                   guard_observed=guard_observed)
-            workers._LeaseRegistry(home).delete(owner[0], run_id, store.path)
+            registry.delete(owner[0], run_id, store.path)
         except workers.CliWorkerError as exc:
-            raise workers.CliWorkerError(exc.reason, run_id=run_id, requires_ack=True) from None
+            raise workers.CliWorkerError(exc.reason, run_id=run_id,
+                                         requires_ack=exc.reason != 'DOT_ACK_LEASE_SUPERSEDED') from None
         except workers._STATE_FAILURES:
             raise workers.CliWorkerError('STATE_UNAVAILABLE', run_id=run_id, requires_ack=True) from None
     return {'status': 'ACKNOWLEDGED', 'run_id': run_id, 'requires_ack': False,

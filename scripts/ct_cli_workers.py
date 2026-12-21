@@ -25,7 +25,7 @@ import ct_storage
 import ct_worker_models
 from ct_cli_process import job_is_stopped, new_job_identity, start as process_start
 from ct_platform import chat_id_from_env, resolve_config_root, target_paths
-from ct_cli_worker_state import StateError, Store
+from ct_cli_worker_state import StateError, Store, new_dot_lease, run_holds_lease
 
 PROVIDERS = ('agy', 'claude', 'codex', 'dot')
 # Leader platform -> provider pairs with a verified adapter.
@@ -298,6 +298,12 @@ class _LeaseRegistry:
         except _STATE_FAILURES:
             pass
 
+    def contains(self, platform, run_id, workspace, store_path):
+        with self.transaction(create=False) as connection:
+            return connection is not None and connection.execute(
+                'SELECT 1 FROM leases WHERE platform=? AND run_id=? AND workspace=? AND store_path=?',
+                (platform, run_id, workspace, os.path.abspath(store_path))).fetchone() is not None
+
 
 def _inspect_lease(store_path, run_id):
     """Return 'STALE', 'ACTIVE', or 'UNVERIFIABLE' for a recorded lease row."""
@@ -318,7 +324,8 @@ def _inspect_lease(store_path, run_id):
             if connection.execute('PRAGMA user_version').fetchone()[0] != 1:
                 return 'UNVERIFIABLE'
             connection.execute('BEGIN')
-            row = connection.execute('SELECT state FROM runs WHERE run_id=?', (run_id,)).fetchone()
+            row = connection.execute('SELECT state, provider, metadata FROM runs WHERE run_id=?',
+                                     (run_id,)).fetchone()
             connection.commit()
         except BaseException:
             if connection.in_transaction:
@@ -329,24 +336,21 @@ def _inspect_lease(store_path, run_id):
             raise
         finally:
             connection.close()
+        return 'ACTIVE' if row is not None and run_holds_lease(row) else 'STALE'
     except (*_STATE_FAILURES, ValueError):
         return 'UNVERIFIABLE'
-    if row is None or row['state'] in ('ACKNOWLEDGED', 'NOT_STARTED'):
-        return 'STALE'
-    return 'ACTIVE'
 
 
 def _this_store_holders(connection, owner):
     workspace = owner[2]
-    prefix = workspace.rstrip('/\\') + '/'
     rows = connection.execute(
-        "SELECT run_id, platform, chat, workspace, provider, state FROM runs "
+        "SELECT run_id, platform, chat, workspace, provider, state, metadata FROM runs "
         "WHERE state NOT IN ('ACKNOWLEDGED','NOT_STARTED')"
     )
     holders = []
     for row in rows:
         other = row['workspace']
-        if other == workspace or other.startswith(prefix) or workspace.startswith(other.rstrip('/\\') + '/'):
+        if _workspaces_overlap(workspace, other) and run_holds_lease(row):
             holders.append({
                 'source': 'this_store',
                 'provider': row['provider'],
@@ -449,6 +453,8 @@ def _reserve_workspace(connection, home, store, owner, payload, metadata):
                 else:
                     lease_error = 'RUN_ID_USED'
         if lease_error is None:
+            if owner[3] == 'dot':
+                metadata.update(new_dot_lease())
             store.reserve(connection, owner, payload, metadata)
             leases.execute(
                 'INSERT INTO leases (run_id, platform, workspace, store_path) VALUES (?,?,?,?)',
@@ -512,7 +518,17 @@ def _context(cfg, env, home, provider, *, check_dot_profile=True):
     return adapter, lock_base, workspace, owner, Store(lock_base)
 
 
-def _dot_agent(adapter, lock_base, workspace, owner, store, env, home, dot_selection):
+def _check_dot_room(store, connection, owner, *, other_chat_only=False, handoff_run=None):
+    holder = store.dot_room_holder(connection, owner)
+    if holder and (not other_chat_only or not holder['same_chat']):
+        if holder['run_id'] == handoff_run and holder['can_handoff']:
+            store.release_dot_for_handoff(connection, handoff_run)
+            return
+        raise CliWorkerError('DOT_ROOM_BUSY', run_id=holder['run_id'], detail=holder,
+                             hint='Wait for this Dot reservation to end or expire before retrying.')
+
+
+def _dot_agent(adapter, lock_base, workspace, owner, store, env, home, dot_selection, handoff_run):
     from ct_dot_batch import valid_worker_settings
     from ct_dot_models import list_models
 
@@ -525,6 +541,7 @@ def _dot_agent(adapter, lock_base, workspace, owner, store, env, home, dot_selec
             activation = store.activation(connection, owner)
             if not activation['enabled']:
                 raise CliWorkerError('WORKER_OFF')
+            _check_dot_room(store, connection, owner, other_chat_only=True, handoff_run=handoff_run)
             models = store.dot_catalog(connection, owner, token)
             try:
                 model = models[int(model_number) - 1]
@@ -542,6 +559,7 @@ def _dot_agent(adapter, lock_base, workspace, owner, store, env, home, dot_selec
     with ct_storage.locked(lock_base), store.transaction() as connection:
         if not store.activation(connection, owner)['enabled']:
             raise CliWorkerError('WORKER_OFF')
+        _check_dot_room(store, connection, owner, other_chat_only=True, handoff_run=handoff_run)
         store.begin_dot_selection(connection, owner, token)
     try:
         executable = adapter.find_executable(workspace, env, home)
@@ -558,10 +576,12 @@ def _dot_agent(adapter, lock_base, workspace, owner, store, env, home, dot_selec
                 model_settings=settings, ready=settings is not None, availability_verified=False)
 
 
-def _set_activations(cfg, env, home, providers, *, enabled):
+def _set_activations(cfg, env, home, providers, *, enabled, handoff_run=None):
     # Disabling workers must remain possible if the Dot runtime cannot use this profile.
     _, lock_base, workspace, owner, store = _context(cfg, env, home, providers[-1], check_dot_profile=enabled)
     with ct_storage.locked(lock_base), store.transaction() as connection:
+        if enabled and 'dot' in providers:
+            _check_dot_room(store, connection, (*owner[:3], 'dot'), other_chat_only=True, handoff_run=handoff_run)
         activations = {}
         for provider in providers:
             worker_owner = (*owner[:3], provider)
@@ -576,7 +596,9 @@ def _set_activations(cfg, env, home, providers, *, enabled):
 
 
 @_boundary
-def _control_all(cfg, env, home, action, providers):
+def _control_all(cfg, env, home, action, providers, handoff_run):
+    if handoff_run is not None and (action != 'on' or 'dot' not in providers or not _identifier(handoff_run)):
+        raise CliWorkerError('INVALID_DOT_HANDOFF')
     if not providers:
         platform = cfg['platform']
         return {
@@ -587,37 +609,41 @@ def _control_all(cfg, env, home, action, providers):
             'platform': platform,
             'hint': f'{_LEADER_NAMES.get(platform, platform)} Leader has no supported CLI workers.',
         }
-    context, activations = _set_activations(cfg, env, home, providers, enabled=action == 'on')
+    context, activations = _set_activations(cfg, env, home, providers, enabled=action == 'on', handoff_run=handoff_run)
     results = {name: dict(context, provider=name, **state) for name, state in activations.items()}
     return dict(context, provider='all', action=action, providers=list(providers),
                 results=results, external_workers=activations, ok=True)
 
 
 @_boundary
-def control(cfg, env, home, provider, action, *, dot_selection=None):
+def control(cfg, env, home, provider, action, *, dot_selection=None, handoff_run=None):
+    if handoff_run is not None and ((provider, action) not in (('dot', 'on'), ('dot', 'agent'), ('all', 'on'))
+                                   or not _identifier(handoff_run)):
+        raise CliWorkerError('INVALID_DOT_HANDOFF')
     if provider == 'dot' and action == 'agent':
         adapter, lock_base, workspace, owner, store = _context(cfg, env, home, provider)
         result = _dot_agent(adapter, lock_base, workspace, owner, store,
-                            _dot_environment(cfg, env, home, workspace), home, dot_selection)
+                            _dot_environment(cfg, env, home, workspace), home, dot_selection, handoff_run)
         return dict(result, workspace=str(workspace), platform=owner[0], chat_id=owner[1], provider='dot')
     if dot_selection is not None:
         raise CliWorkerError('INVALID_DOT_SELECTION')
     if action not in ('on', 'off'):
         raise CliWorkerError('INVALID_ACTION')
     if provider == 'all':
-        return _control_all(cfg, env, home, action, providers_for(cfg['platform']))
-    context, activations = _set_activations(cfg, env, home, (provider,), enabled=action == 'on')
+        return _control_all(cfg, env, home, action, providers_for(cfg['platform']), handoff_run)
+    context, activations = _set_activations(cfg, env, home, (provider,), enabled=action == 'on',
+                                           handoff_run=handoff_run)
     return dict(context, provider=provider, **activations[provider])
 
 
 @_boundary
-def control_all(cfg, env, home, action):
+def control_all(cfg, env, home, action, *, handoff_run=None):
     if action not in ('on', 'off'):
         raise CliWorkerError('INVALID_ACTION')
     platform = cfg['platform']
     providers = providers_for(platform)
     try:
-        return _control_all(cfg, env, home, action, providers)
+        return _control_all(cfg, env, home, action, providers, handoff_run)
     except CliWorkerError as error:
         return {'provider': 'all', 'action': action, 'platform': platform,
                 'providers': list(providers), 'results': dict.fromkeys(providers, error.as_dict()), 'ok': False}
@@ -635,8 +661,9 @@ def status(cfg, env, home):
                           supported=True, workspace=str(workspace))
             if provider == 'dot':
                 settings = store.dot_settings(connection, owner)
+                holder = store.dot_room_holder(connection, owner)
                 result.update(model_settings=settings, ready=result['enabled'] and settings is not None,
-                              room_busy=store.provider_busy(connection, 'dot'),
+                              room_busy=holder is not None, room_holder=holder,
                               pending_runs=store.active_runs(connection, owner))
         if not own_busy:
             result['workspace_busy'] = _registry_busy(home, owner[2], own_store_path=store.path)
