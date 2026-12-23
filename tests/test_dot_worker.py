@@ -447,6 +447,34 @@ class DotWorkerTests(unittest.TestCase):
         self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
         self.assertFalse(self.claude_status()['workspace_busy'])
 
+    def test_new_dot_batch_can_wait_twenty_minutes(self):
+        self.fake_lease_clock()
+        self.control('dot', 'on')
+        self.payload['timeout_seconds'] = 1201
+        self.rejected('INVALID_PAYLOAD', self.run_dot)
+        self.transport.assert_not_called()
+        self.payload['timeout_seconds'] = 1200
+
+        def after_previous_limit(*args, **kwargs):
+            self.assertEqual(args[3], 1200)
+            self.lease_elapsed = 900
+            return self.deliver(*args, **kwargs)
+
+        self.transport.side_effect = after_previous_limit
+        result = self.run_dot()
+        self.assertEqual(result['status'], 'NEEDS_ACK')
+        self.assertEqual(result['lease_expires_at'], 1700001200)
+        self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
+
+    def test_legacy_dot_reservation_still_expires_at_ten_minutes(self):
+        lease = {'lease_expires_at': 1700000600, 'lease_started_tick': 1000}
+        # A backward wall-clock correction must not extend an old lease.
+        with (
+            patch.object(worker_state, 'time', return_value=1700000300),
+            patch.object(worker_state, 'monotonic', return_value=1600),
+        ):
+            self.assertEqual(worker_state.dot_lease_remaining(lease), 0)
+
     def test_account_switch_in_same_profile_cannot_extend_the_original_lease(self):
         self.fake_lease_clock()
         self.control('dot', 'on')
@@ -464,13 +492,13 @@ class DotWorkerTests(unittest.TestCase):
         with patch.dict(self.env, SIMULATED_ACCOUNT='A'):
             self.assertEqual(self.run_dot()['status'], 'UNKNOWN')
         with patch.dict(self.env, CODEX_THREAD_ID='chat-two', SIMULATED_ACCOUNT='B'):
-            self.lease_elapsed = 599
+            self.lease_elapsed = worker_state.DOT_LEASE_SECONDS - 1
             error = self.rejected('DOT_ROOM_BUSY', lambda: self.control('all', 'on'))
             self.assertEqual(error.detail['lease_remaining_seconds'], 1)
             self.assertEqual(error.detail['run_id'], 'dot-run')
             self.assertFalse(self.status()['dot']['enabled'])
             self.assertFalse(self.status()['agy']['enabled'])
-            self.lease_elapsed = 600
+            self.lease_elapsed = worker_state.DOT_LEASE_SECONDS
             self.assertFalse(self.status()['dot']['room_busy'])
             self.assertFalse(self.status()['dot']['workspace_busy'])
             self.control('dot', 'on')
@@ -492,7 +520,7 @@ class DotWorkerTests(unittest.TestCase):
             self.assertTrue(self.status()['dot']['workspace_busy'])
             other_run = {**self.payload, 'run_id': 'other-profile-run'}
             self.rejected('WORKSPACE_BUSY', lambda: self.execute('run', other_run))
-            self.lease_elapsed = 600
+            self.lease_elapsed = worker_state.DOT_LEASE_SECONDS
             self.assertFalse(self.status()['dot']['workspace_busy'])
             self.assertEqual(self.execute('run', other_run)['status'], 'NEEDS_ACK')
             self.assertEqual(self.ack(other_run['run_id'])['status'], 'ACKNOWLEDGED')
@@ -511,7 +539,7 @@ class DotWorkerTests(unittest.TestCase):
             self.rejected('DOT_ROOM_BUSY', lambda: workers.control(
                 self.cfg, self.env, self.home, 'dot', 'agent',
                 dot_selection=(picker['selection_id'], '2', '1')))
-            self.lease_elapsed = 600
+            self.lease_elapsed = worker_state.DOT_LEASE_SECONDS
             self.assertEqual(self.select_settings('2')['model'], 'gpt-6.3-astra')
 
     def test_confirmed_handoff_waits_for_the_exact_run_then_releases_before_expiry(self):
@@ -570,7 +598,7 @@ class DotWorkerTests(unittest.TestCase):
             old = pool.submit(self.run_dot)
             try:
                 self.assertTrue(sent.wait(10))
-                self.lease_elapsed = 600
+                self.lease_elapsed = worker_state.DOT_LEASE_SECONDS
                 contenders = [pool.submit(compete, chat) for chat in ('chat-two', 'chat-three')]
                 results = [contender.result(timeout=10) for contender in contenders]
             finally:
@@ -592,7 +620,7 @@ class DotWorkerTests(unittest.TestCase):
         self.control('dot', 'on')
 
         def expired_composer(*args, **kwargs):
-            self.lease_elapsed = 600
+            self.lease_elapsed = worker_state.DOT_LEASE_SECONDS
             return self.deliver(*args, **kwargs)
 
         self.transport.side_effect = expired_composer
@@ -964,7 +992,7 @@ class DotWorkerTests(unittest.TestCase):
         head = self.git('rev-parse', 'HEAD')
         self.assertEqual(self.run_dot()['status'], 'NEEDS_ACK')
         self.put('code.txt', 'round one')
-        self.lease_elapsed = 601
+        self.lease_elapsed = worker_state.DOT_LEASE_SECONDS + 1
         self.assertFalse(self.status()['dot']['room_busy'])
         self.assertEqual(self.ack()['status'], 'ACKNOWLEDGED')
 
@@ -974,7 +1002,7 @@ class DotWorkerTests(unittest.TestCase):
             payload = self.followup(run_id)
             result = self.run_dot()
             self.assertEqual(result['status'], 'NEEDS_ACK')
-            self.assertEqual(result['lease_expires_at'], 1700000000 + self.lease_elapsed + 600)
+            self.assertEqual(result['lease_expires_at'], 1700000000 + self.lease_elapsed + worker_state.DOT_LEASE_SECONDS)
             self.assertEqual(result['batch']['items'][0]['task_name'], 'review-worker')
             prompt = self.transport.call_args.args[1]
             self.assertIn('collaboration.followup_task', prompt)
@@ -1246,7 +1274,7 @@ class DotWorkerTests(unittest.TestCase):
 
         self.transport.side_effect = lose_reply
         self.assertEqual(self.run_dot()['status'], 'UNKNOWN')
-        self.lease_elapsed = 600
+        self.lease_elapsed = worker_state.DOT_LEASE_SECONDS
         self.assertFalse(self.status()['dot']['room_busy'])
         self.rejected('DOT_LEASE_EXPIRED', lambda: self.execute('reconcile', self.payload))
         self.followup('replay', predecessor='dot-run')

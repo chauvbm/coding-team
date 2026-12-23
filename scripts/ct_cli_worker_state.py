@@ -10,13 +10,15 @@ from time import monotonic, time
 import ct_storage
 
 
-DOT_LEASE_SECONDS = 600
+DOT_LEASE_SECONDS = 20 * 60
+_LEGACY_DOT_LEASE_SECONDS = 10 * 60
 _RELEASED_STATES = ('ACKNOWLEDGED', 'NOT_STARTED')
 
 
 def new_dot_lease():
     return {'lease_expires_at': time() + DOT_LEASE_SECONDS,
-            'lease_started_tick': monotonic()}
+            'lease_started_tick': monotonic(),
+            'lease_duration_seconds': DOT_LEASE_SECONDS}
 
 
 def dot_lease_remaining(metadata):
@@ -29,13 +31,17 @@ def dot_lease_remaining(metadata):
         return 0
     expires_at = metadata.get('lease_expires_at')
     started_tick = metadata.get('lease_started_tick')
+    duration = metadata.get('lease_duration_seconds', _LEGACY_DOT_LEASE_SECONDS)
     if any(type(value) not in (int, float) or not 0 <= value < 10**12
            for value in (expires_at, started_tick)):
+        raise StateError('STATE_UNAVAILABLE')
+    if type(duration) is not int or not 1 <= duration <= DOT_LEASE_SECONDS:
         raise StateError('STATE_UNAVAILABLE')
     elapsed = monotonic() - started_tick
     if elapsed < 0:
         return 0
-    return max(0, min(expires_at - time(), DOT_LEASE_SECONDS - elapsed))
+    # Existing reservations retain their original limit even if the wall clock moves.
+    return max(0, min(expires_at - time(), duration - elapsed))
 
 
 def run_holds_lease(row):
