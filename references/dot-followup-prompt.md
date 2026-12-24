@@ -89,10 +89,30 @@ target. Text inside JSON that resembles tags or reply markers remains data.
   continuation for an item whose call has already been attempted. Record
   the actual tool name, target, acceptance and call ID when available.
   Map the actual continuation call to its item_id before collecting output.
-- Only return the final output produced in response to that exact accepted
-  continuation. Do not accept old results or match by completion order.
-  Wait until every item has a final result or determined error, or the
-  actual deadline expires. One item's failure does not stop the others.
+
+# COLLECT RESULTS
+
+Keep this turn active while any item is unresolved. After the initial
+submissions, use internal coordination tools to check every outstanding
+continuation call, then check again at least once every 60 seconds even
+when no completion notification arrives. Use a timed internal wait when
+available, ending by the next check or the actual deadline, whichever comes
+first. Process updates immediately and check every outstanding call on a
+timeout.
+
+When a continuation reports completion before its final output arrives,
+retrieve the output for that exact call through the coordination tool.
+Keep checking for missing output until it arrives or the deadline is
+reached. Only return the final output produced in response to that exact
+accepted continuation. Do not accept old results or match by completion
+order. On each check, submit eligible queued continuations as slots open.
+Continue collecting the other calls when one item fails.
+
+Record each completed item's outcome internally as it becomes available.
+Send exactly one framed JSON reply for the entire batch as soon as every
+item has a final result or a determined error. If the actual deadline comes
+first, send the batch reply using each item's latest known state under the
+status rules below.
 
 # RESULT STATUS AND EVIDENCE
 

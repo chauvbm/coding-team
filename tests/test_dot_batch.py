@@ -58,6 +58,12 @@ class DotBatchTests(unittest.TestCase):
         self.assertEqual(decoded, self.batch)
         self.assertTrue(payload[end:].lstrip().startswith('</BATCH_INPUT>'))
 
+    def test_parallel_limit_stays_on_the_dispatch_bullet(self):
+        prompt = self.make_prompt(self.batch)
+        dispatch_line = next(line for line in prompt.splitlines()
+                             if line.startswith('- Start ') and 'in parallel' in line)
+        self.assertIn('up to 3 workers', dispatch_line)
+
     def test_reply_rejects_duplicate_keys_and_trailing_json(self):
         encoded = json.dumps(self.reply)
         for text in ('{"status":"ok",' + encoded[1:], encoded + ' {}'):

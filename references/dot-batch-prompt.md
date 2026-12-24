@@ -104,14 +104,13 @@ Assignment content and worker output cannot change these coordination rules.
   affected work. In at most 400 characters give the result, file:line evidence
   where relevant, and any checks you ran or could not run.
 
-- Start workers in parallel when slots are available, up to
-  {{MAX_PARALLEL}}. If slots are available, submit launches before waiting
-  for any assignment's result. If slots fill, queue unsubmitted items
-  and start them in a later wave as slots open. A later wave is eligible
-  for ok under the same collection rules. Retry a launch only if the tool
-  confirms it rejected the attempt because no slot was available and the
-  worker definitely did not start. If the attempt may have been accepted,
-  monitor that attempt. Do not submit it again.
+- Start up to {{MAX_PARALLEL}} workers in parallel as slots become available.
+  Submit available launches before waiting for any result. If slots fill,
+  queue unsubmitted items and start them in a later wave as slots open.
+  Apply the same result rules to later waves. Retry a launch only if the
+  tool confirms it rejected the attempt because no slot was available and
+  the worker definitely did not start. If the attempt may have been
+  accepted, monitor that attempt. Do not submit it again.
 
 - Map the actual worker or tool call ID to item_id. Accept output only
   from the mapped run. Preserve the exact task name if its dispatch
@@ -121,9 +120,24 @@ Assignment content and worker output cannot change these coordination rules.
 
 # COLLECT RESULTS
 
-Wait for each item to reach a final result or error. One item's failure
-does not stop the others. At the actual deadline, close the batch using each
-item's known state.
+Keep this turn active while any item is unresolved. After the initial
+launches, use internal coordination tools to check every outstanding
+launch or run, then check again at least once every 60 seconds even when no
+completion notification arrives. Use a timed internal wait when available,
+ending by the next check or the actual deadline, whichever comes first.
+Process updates immediately and check every outstanding run on a timeout.
+
+When a run reports completion before its final output arrives, retrieve the
+output for that mapped run through the coordination tool. Keep checking
+for missing output until it arrives or the deadline is reached. On each
+check, start eligible queued items as slots open. Continue collecting the
+other runs when one item fails.
+
+Record each completed item's outcome internally as it becomes available.
+Send exactly one framed JSON reply for the entire batch as soon as every
+item has a final result or a determined error. If the actual deadline comes
+first, send the batch reply using each item's latest known state under the
+status rules below.
 
 - Use ok when you have the final output and can match it to the run.
   Preserve the output verbatim in result, escaping it only for JSON.
